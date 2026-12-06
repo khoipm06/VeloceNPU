@@ -12,15 +12,7 @@ flm_rt::device npu_device_global;
 
 // Model-specific factory function for LFM3 family
 inline std::pair<std::string, std::unique_ptr<AutoModel>> get_lfm3_model(const std::string& model_tag) {
-    if (model_tag == "lfm3-vl" || model_tag == "lfm3-vl:1.7b") {
-        return {"lfm3-vl:1.7b", std::make_unique<LFM3_VL>(&npu_device_global)};
-    }
-    if (model_tag == "lfm3-audio" || model_tag == "lfm3-audio:1.7b") {
-        return {"lfm3-audio:1.7b", std::make_unique<LFM3_Audio>(&npu_device_global)};
-    }
-    if (model_tag == "lfm3-omni" || model_tag == "lfm3-omni:1.7b") {
-        return {"lfm3-omni:1.7b", std::make_unique<LFM3_Omni>(&npu_device_global)};
-    }
+    (void)model_tag;
     return {"lfm3:1.7b", std::make_unique<LFM3>(&npu_device_global)};
 }
 
