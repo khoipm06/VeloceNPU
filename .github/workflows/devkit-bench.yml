@@ -385,7 +385,8 @@ jobs:
     name: Bench ${{ matrix.key }} ${{ matrix.model }}
     needs: [resolve, npu-gate, npu-approve, docvqa]
     if: >-
-      ${{ !cancelled() && needs.resolve.outputs.bench == 'true'
+      ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true')
+      && needs.resolve.outputs.bench == 'true'
       && ((inputs.mode == 'pr' || inputs.mode == 'nightly')
           || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
           || (needs.npu-gate.result == 'success'

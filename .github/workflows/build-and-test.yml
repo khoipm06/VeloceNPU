@@ -1372,7 +1372,7 @@ jobs:
     needs: [changes, build-win-xrt, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
     if: >-
-      ${{ !cancelled()
+      ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true')
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
@@ -1699,7 +1699,8 @@ jobs:
       - test-win-xrt
       - test-win-hrx
     if: >-
-      ${{ github.event_name != 'schedule' && !cancelled() && !inputs.release
+      ${{ github.event_name != 'schedule' && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true')
+      && !cancelled() && !inputs.release
       && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1745,7 +1746,7 @@ jobs:
       - build-lin-hrx-portable
       - build-win-xrt
       - build-win-hrx
-    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' }}
+    if: ${{ github.event_name == 'schedule' && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && !cancelled() && !inputs.release && needs.changes.result == 'success' }}
     permissions:
       contents: read
       actions: read
