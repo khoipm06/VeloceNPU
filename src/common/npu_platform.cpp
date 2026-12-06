@@ -15,23 +15,7 @@ namespace utils {
 
 namespace {
 
-npu_platform detect_device_impl() {
-    if (const char* env_plat = std::getenv("VELOCE_PLATFORM")) {
-        auto parsed = parse_platform(env_plat);
-        if (parsed.has_value()) return *parsed;
-    }
-    if (const char* env_plat = std::getenv("FLM_FORCE_PLATFORM")) {
-        auto parsed = parse_platform(env_plat);
-        if (parsed.has_value()) return *parsed;
-    }
-
-#if defined(FLM_ENABLE_CORE)
-    std::string_view arch = flm::corelib::CorelibRuntime::NpuArch(get_executable_directory());
-    if (!arch.empty()) {
-        return platform_from_corelib_arch(arch);
-    }
-#endif
-
+std::string probe_linux_pci_device_id() {
 #if defined(__linux__)
     for (int i = 0; i < 4; ++i) {
         std::string pci_path = "/sys/class/accel/accel" + std::to_string(i) + "/device/device";
@@ -39,20 +23,42 @@ npu_platform detect_device_impl() {
         if (f.is_open()) {
             std::string dev_id;
             f >> dev_id;
-            if (dev_id == "0x1502") {
-                return npu_platform::aie2; // Phoenix / Hawk Point (XDNA 1)
-            }
-            if (dev_id == "0x17f0") {
-                return npu_platform::aie2p; // Strix / Strix Halo (XDNA 2)
+            if (platform_from_pci_device_id(dev_id).has_value()) {
+                return dev_id;
             }
         }
     }
 #endif
+    return {};
+}
 
-    return default_npu_platform();
+npu_platform detect_device_impl() {
+    const char* env_veloce = std::getenv("VELOCE_PLATFORM");
+    const char* env_force = std::getenv("FLM_FORCE_PLATFORM");
+    std::string_view corelib_arch;
+#if defined(FLM_ENABLE_CORE)
+    corelib_arch = flm::corelib::CorelibRuntime::NpuArch(get_executable_directory());
+#endif
+    const std::string pci_id = probe_linux_pci_device_id();
+    return resolve_platform(
+        env_veloce ? std::string_view(env_veloce) : std::string_view{},
+        env_force ? std::string_view(env_force) : std::string_view{},
+        corelib_arch,
+        pci_id);
 }
 
 }  // namespace
+
+npu_platform resolve_platform(std::string_view env_veloce,
+                              std::string_view env_force,
+                              std::string_view corelib_arch,
+                              std::string_view pci_device_id) {
+    if (auto parsed = parse_platform(env_veloce); parsed.has_value()) return *parsed;
+    if (auto parsed = parse_platform(env_force); parsed.has_value()) return *parsed;
+    if (!corelib_arch.empty()) return platform_from_corelib_arch(corelib_arch);
+    if (auto pci_plat = platform_from_pci_device_id(pci_device_id); pci_plat.has_value()) return *pci_plat;
+    return default_npu_platform();
+}
 
 npu_platform get_device() {
     static const npu_platform platform = detect_device_impl();

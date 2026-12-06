@@ -22,6 +22,7 @@ constexpr const char* kCoreTag = "phi4-mini-it-core:4b";
 
 /// \brief every generation the build knows about, for the catalog sweep
 const std::set<std::string> kAllPlatforms = {
+    std::string(utils::platform_id(utils::npu_platform::aie2)),
     std::string(utils::platform_id(utils::npu_platform::aie2p)),
     std::string(utils::platform_id(utils::npu_platform::dev04))};
 
@@ -928,25 +929,49 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
     }
 }
 
+void test_aie2_catalog_only_admits_explicit_aie2_models() {
+    auto models = open_catalog("aie2", {"flm"});
+    TEST_REQUIRE(models.is_model_supported("lfm3:1.7b"));
+    // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
+    TEST_REQUIRE(!models.is_model_supported(kPhiTag));
+}
+
 void test_platform_helpers() {
+    TEST_REQUIRE(utils::parse_platform("aie2") == utils::npu_platform::aie2);
     TEST_REQUIRE(utils::parse_platform("aie2p") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::parse_platform("dev04") == utils::npu_platform::dev04);
     TEST_REQUIRE(!utils::parse_platform("not-a-platform").has_value());
     TEST_REQUIRE(!utils::parse_platform("stx").has_value());
+    TEST_REQUIRE(utils::parse_platform(utils::platform_id(utils::npu_platform::aie2)) ==
+                 utils::npu_platform::aie2);
     TEST_REQUIRE(utils::parse_platform(utils::platform_id(utils::npu_platform::dev04)) ==
                  utils::npu_platform::dev04);
     TEST_REQUIRE(utils::default_npu_platform() == utils::npu_platform::aie2p);
 
-    // corelib names the NPU; only its npu_aiem is dev04, and anything else,
-    // no NPU included, is the default.
+    // corelib names the NPU; npu_aiem -> dev04, npu_aie2 -> aie2, anything else -> default.
     TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aiem") == utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aie2") == utils::npu_platform::aie2);
     TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aie2p") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::platform_from_corelib_arch("") == utils::npu_platform::aie2p);
 
-    // This hardware-free target does not define FLM_ENABLE_CORE, so the
-    // compile-time stand-in is the shipping aie2p generation.
-    TEST_REQUIRE(utils::get_device() == utils::default_npu_platform());
-    TEST_REQUIRE(utils::get_device() == utils::get_device());
+    // PCI device ID mapping (Linux /sys/class/accel/accel*/device/device).
+    TEST_REQUIRE(utils::platform_from_pci_device_id("0x1502") == utils::npu_platform::aie2);
+    TEST_REQUIRE(utils::platform_from_pci_device_id("0x17f0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(!utils::platform_from_pci_device_id("0x9999").has_value());
+    TEST_REQUIRE(!utils::platform_from_pci_device_id("").has_value());
+
+    // Resolution precedence: VELOCE_PLATFORM > FLM_FORCE_PLATFORM > corelib > PCI > default.
+    TEST_REQUIRE(utils::resolve_platform("aie2", "dev04", "npu_aiem", "0x17f0") == utils::npu_platform::aie2);
+    TEST_REQUIRE(utils::resolve_platform("invalid", "dev04", "npu_aie2", "0x1502") == utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::resolve_platform("", "bad", "npu_aiem", "0x1502") == utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::resolve_platform("", "", "", "0x1502") == utils::npu_platform::aie2);
+    TEST_REQUIRE(utils::resolve_platform("", "", "", "0x17f0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::resolve_platform("", "", "", "") == utils::default_npu_platform());
+
+    // Live detection is idempotent and returns a recognized platform id.
+    const auto detected = utils::get_device();
+    TEST_REQUIRE(detected == utils::get_device());
+    TEST_REQUIRE(utils::parse_platform(utils::platform_id(detected)) == detected);
 }
 
 void test_shipped_catalog_is_well_formed() {
@@ -1060,6 +1085,8 @@ int main() {
             "overlay preferred_source selects available providers");
     RunTest(test_provider_inventory_preserves_all_implicit_builtin_models,
             "provider inventory preserves all implicit built-in models");
+    RunTest(test_aie2_catalog_only_admits_explicit_aie2_models,
+            "aie2 catalog only admits explicit aie2 models");
     RunTest(test_platform_helpers, "platform helpers");
     RunTest(test_shipped_catalog_is_well_formed,
             "shipped catalog is well formed");

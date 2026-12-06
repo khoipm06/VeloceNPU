@@ -379,3 +379,18 @@ jobs:
       - name: Build and run the oga-hipep tests
         shell: powershell
         run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+
+  # Platform detection (src/common/npu_platform.cpp) and catalog filtering (src/include/model_list.hpp):
+  # aie2/aie2p/dev04 precedence, explicit supported_platforms filtering, and shipped catalog well-formedness.
+  model-list-platform:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model_list platform test
+        run: |
+          cmake -S src/test/model_list_platform -B build-model-list-platform -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-list-platform -j"$(nproc)"
+          ctest --test-dir build-model-list-platform --output-on-failure
