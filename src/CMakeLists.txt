@@ -137,6 +137,7 @@ set(FLM_ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/lib/${FLM_RUNTIME_NAME}")
 # always compiled in -- no probe/gate/macro needed.
 # Gemma4e can be built from source here; the other engines stay prebuilt.
 option(FLM_BUILD_GEMMA4E "Build the Gemma4e engine from src/detail instead of using the prebuilt" OFF)
+option(FLM_BUILD_LFM3 "Build the LFM3 engine from flm-dev-kit instead of using the prebuilt" OFF)
 option(FLM_ENGINE_NATIVE_ARCH "Build the from-source engine with -march=native (host-specific, not redistributable)" OFF)
 set(FLM_ENGINE_VERBOSE 0 CACHE STRING "VERBOSE level for the from-source engine")
 set(FLM_ENGINE_DEBUG_LEVEL 0 CACHE STRING "DEBUG_LEVEL for the from-source engine")
@@ -593,6 +594,9 @@ endif()
 if(FLM_BUILD_GEMMA4E)
     add_subdirectory(detail)
 endif()
+if(FLM_BUILD_LFM3)
+    include(cmake/lfm3_source.cmake)
+endif()
 
 set(FLM_ENGINE_LINK_LIBS
     q4_npu_eXpress
@@ -754,7 +758,7 @@ endif()
 
 # The source-built engine sits in the build tree rather than lib/<backend>, and
 # has to precede it: a prebuilt of the same name is still sitting there.
-if(FLM_BUILD_GEMMA4E AND NOT WIN32)
+if((FLM_BUILD_GEMMA4E OR FLM_BUILD_LFM3) AND NOT WIN32)
     get_target_property(_flm_build_rpath flm BUILD_RPATH)
     if(NOT _flm_build_rpath)
         set(_flm_build_rpath "")
@@ -900,6 +904,11 @@ else()
         list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/libgemma4e_npu\\.so[^/]*$")
         set_target_properties(gemma4e_npu PROPERTIES INSTALL_RPATH "${FLM_ENGINE_INSTALL_RPATH}")
         install(TARGETS gemma4e_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
+    endif()
+    if(FLM_BUILD_LFM3)
+        list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/liblfm3_npu\\.so[^/]*$")
+        set_target_properties(lfm3_npu PROPERTIES INSTALL_RPATH "${FLM_ENGINE_INSTALL_RPATH}")
+        install(TARGETS lfm3_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     endif()
     install(FILES ${_flm_prebuilt_libs} DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     set_target_properties(flm PROPERTIES INSTALL_RPATH "${FLM_FLM_INSTALL_RPATH}")
@@ -1184,3 +1193,6 @@ install(FILES
 # xclbins, which are loaded by shared libraries need to be in location
 # relative to the executable, so we install them relative to the binary.
 install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/xclbins_aie2")
+    install(DIRECTORY xclbins_aie2 DESTINATION "${FLM_SHARE_DESTINATION}")
+endif()
