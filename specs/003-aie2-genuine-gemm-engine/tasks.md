@@ -6,7 +6,7 @@ Each task corresponds to one atomic git commit.
 
 - [x] **T009**: Author Spec 003 specification, plan, and task breakdown (`specs/003-aie2-genuine-gemm-engine/`).
   - Verify: `python3 .github/script/ci/check_internal_refs.py` passes.
-- [ ] **T010**: Add reproducible 16-core AIE2 BF16->FP32 GEMM builder (`aie2-kernels/gemm_bf16/`) and compile/verify the 5 overlays into `src/xclbins_aie2/`.
+- [x] **T010**: Add reproducible 16-core AIE2 BF16->FP32 GEMM builder (`aie2-kernels/gemm_bf16/`) and compile/verify the 5 overlays into `src/xclbins_aie2/`.
   - Verify: Every compiled `.xclbin`/`.bin` pair executes on `/dev/accel/accel0` with cosine >= `0.99999` vs FP32 reference.
 - [ ] **T011**: Implement reusable `flm-dev-kit/FLM_DLL/include/modules/aie2_gemm.hpp` and standalone unit/silicon test suite `src/test/aie2_gemm/` wired into `.github/workflows/cpu-tests.yml`.
   - Verify: CPU planner tests pass via `ctest` and real silicon tests pass on `/dev/accel/accel0` across all LFM3 shapes with cosine >= `0.99999`.

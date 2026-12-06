@@ -11,7 +11,7 @@ Prior AIE2 (`NPU1` / Hawk Point / Phoenix, 4 compute columns × 4 rows = 16 AIE2
 
 1. **Reproducible 16-Core AIE2 BF16->FP32 GEMM Overlays**:
    - Provide an MLIR-AIE / IRON generator (`aie2-kernels/gemm_bf16/build_aie2_gemm.py`) targeting `NPU1` (4 compute columns × 4 rows) computing `C[M, N] = A[M, K] @ B[N, K]^T` with `bf16` inputs and `float32` outputs.
-   - Ship a compact, verified overlay set in `src/xclbins_aie2/` (`128x512x512`, `128x2048x2048`, `256x512x2048`, `256x2048x512`, `256x2048x2048`, ~110 KB total) outside AIE2P `src/xclbins/`.
+   - Ship a compact, verified overlay set in `src/xclbins_aie2/` (`128x512x512`, `128x2048x2048`, `256x512x2048`, `256x2048x512`, `256x2048x2048`, ~467 KB total) outside AIE2P `src/xclbins/`.
    - Every compiled overlay achieves cosine similarity >= `0.99999` vs FP32 reference on `/dev/accel/accel0`.
 2. **Deep Reusable C++ GEMM Module (`flm-dev-kit/FLM_DLL/include/modules/aie2_gemm.hpp`)**:
    - Model-agnostic interface (`gemm_bf16_tiled` with caller-supplied weight tile filler + `gemm_bf16` dense overload) supporting arbitrary `(M, K, N)` where `K % 512 == 0` and `N % 512 == 0`, with zero-padded `M` tiling and full FP32 K-accumulation (rounding to BF16 once at output).
