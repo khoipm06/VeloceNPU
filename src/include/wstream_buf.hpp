@@ -120,6 +120,11 @@ struct wstream_buf : std::streambuf {
         xsputn(&c, 1);
         return ch;
     }
+
+    int sync() override {
+        os.flush();
+        return 0;
+    }
 };
 
 class nullbuf : public std::streambuf {
