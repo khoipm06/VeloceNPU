@@ -20,23 +20,47 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         this->MAX_L = m;
     }
 
-    // NPU prefill stages: LFM3_PREFILL = host | mm | mm+attn | mm+attn+swa (default: all of them when a device is given)
+    // NPU prefill stages: LFM3_PREFILL = host | aie2 | mm | mm+attn | mm+attn+swa (default: auto by device generation)
     if (npu_instance) {
-        std::string mode = "mm+attn+swa";
+        const bool is_aie2 = (npu_instance->get_device_gen() == npu_device::device_npu1);
+        std::string mode = is_aie2 ? "aie2" : "mm+attn+swa";
         if (const char* e = std::getenv("LFM3_PREFILL")) mode = e;
-        if (const char* e = std::getenv("LFM3_PREFILL_MIN")) npu_prefill_min = std::atoi(e);
+        if (const char* e = std::getenv("LFM3_PREFILL_MIN")) {
+            npu_prefill_min = std::atoi(e);
+            aie2_prefill_min = std::max(1, std::atoi(e));
+        }
+        if (const char* e = std::getenv("LFM3_VERIFY")) aie2_verify = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("LFM3_PROFILE")) aie2_profile = (std::atoi(e) != 0);
+
         if (mode != "host") {
-            const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-            bool present = true;
-            for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
-                present = present && std::filesystem::exists(utils::path_join(dir, f));
-            if (!present) {
-                header_print("FLM", "lfm3: mm/dequant/attn xclbins not found in " + dir + ", running prefill on the host");
+            if (is_aie2 || mode == "aie2") {
+                std::string aie2_dir = utils::path_join(config.exec_path, "xclbins_aie2");
+                if (!std::filesystem::is_directory(aie2_dir)) {
+                    const std::string share_dir = utils::path_join(config.exec_path, "..", "share", "flm", "xclbins_aie2");
+                    if (std::filesystem::is_directory(share_dir)) aie2_dir = share_dir;
+                }
+                auto eng = std::make_unique<flm::aie2::GemmEngine>();
+                if (eng->init(npu_instance->get_device(), aie2_dir, aie2_profile)) {
+                    aie2_gemm = std::move(eng);
+                    header_print("FLM", "lfm3 prefill: AIE2 16-core BF16->FP32 GEMM (" +
+                                 std::to_string(aie2_gemm->overlay_count()) + " overlays, min_tokens=" +
+                                 std::to_string(aie2_prefill_min) + ")");
+                } else {
+                    header_print("FLM", "lfm3: xclbins_aie2 overlays not available in " + aie2_dir + ", running prefill on the host");
+                }
             } else {
-                pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L);
-                stage_attn_full = mode.find("attn") != std::string::npos;
-                stage_attn_swa = mode.find("swa") != std::string::npos;
-                header_print("FLM", "lfm3 prefill stages: mm" + std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
+                const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+                bool present = true;
+                for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
+                    present = present && std::filesystem::exists(utils::path_join(dir, f));
+                if (!present) {
+                    header_print("FLM", "lfm3: mm/dequant/attn xclbins not found in " + dir + ", running prefill on the host");
+                } else {
+                    pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L);
+                    stage_attn_full = mode.find("attn") != std::string::npos;
+                    stage_attn_swa = mode.find("swa") != std::string::npos;
+                    header_print("FLM", "lfm3 prefill stages: mm" + std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
+                }
             }
         }
     }
@@ -136,18 +160,55 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
 // blocks
 // ---------------------------------------------------------------------------------------------------------------
 
+void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag) {
+    if (aie2_gemm && aie2_gemm->ready() && n >= aie2_prefill_min &&
+        aie2_gemm->supports_dims(n, W.cols, W.rows)) {
+        const bool ok = aie2_gemm->gemm_bf16_tiled(
+            n, W.cols, W.rows, x, ldx, y, ldy,
+            [&W](uint16_t* dst, int n0, int k0, int n_tile, int k_tile) {
+                dequant_submatrix_bf16(dst, W, n0, k0, n_tile, k_tile);
+            });
+        if (ok) {
+            if (aie2_verify) {
+                std::vector<uint16_t> ref((size_t)n * (size_t)W.rows);
+                matmul(ref.data(), W.rows, W, x, ldx, n);
+                double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+                for (int r = 0; r < n; r++) {
+                    for (int c = 0; c < W.rows; c++) {
+                        const double a = (double)bf2f(y[(size_t)r * ldy + c]);
+                        const double b = (double)bf2f(ref[(size_t)r * W.rows + c]);
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                        max_abs = std::max(max_abs, std::fabs(a - b));
+                    }
+                }
+                const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+                aie2_worst_cosine = std::min(aie2_worst_cosine, cos);
+                aie2_verified_count++;
+                if (cos < 0.9999 || aie2_profile) {
+                    std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
+                                 tag, n, W.cols, W.rows, cos, max_abs);
+                }
+            }
+            return;
+        }
+    }
+    matmul(y, ldy, W, x, ldx, n);
+}
+
 void lfm3_npu::Impl::ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
     const int D = desc.D, I = desc.intermediate_size;
     std::vector<uint16_t> a((size_t)n * I), b((size_t)n * I);
-    matmul(a.data(), I, w.w1, h, D, n);          // gate
-    matmul(b.data(), I, w.w3, h, D, n);          // up
+    linear_proj(a.data(), I, w.w1, h, D, n, "w1");          // gate
+    linear_proj(b.data(), I, w.w3, h, D, n, "w3");          // up
     // g = bf16( bf16(silu(a)) * b )
     #pragma omp parallel for num_threads(host_threads()) schedule(static)
     for (long i = 0; i < (long)n * I; i++) {
         const uint16_t s = f2bf(siluf(bf2f(a[i])));
         a[i] = f2bf(bf2f(s) * bf2f(b[i]));
     }
-    matmul(out, D, w.w2, a.data(), I, n);
+    linear_proj(out, D, w.w2, a.data(), I, n, "w2");
 }
 
 /// conv block core on the host: bcx = in_proj output [n][3D] (B | C | x); writes y = C * conv(B * x) [n][D] and advances the history
@@ -181,9 +242,9 @@ void lfm3_npu::Impl::conv_core(int layer, const lfm3_layer_weights& w, const uin
 void lfm3_npu::Impl::conv_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
     const int D = desc.D;
     std::vector<uint16_t> bcx((size_t)n * 3 * D), y((size_t)n * D);
-    matmul(bcx.data(), 3 * D, w.conv_in, h, D, n);
+    linear_proj(bcx.data(), 3 * D, w.conv_in, h, D, n, "conv_in");
     conv_core(layer, w, bcx.data(), y.data(), n);
-    matmul(out, D, w.conv_out, y.data(), D, n);
+    linear_proj(out, D, w.conv_out, y.data(), D, n, "conv_out");
 }
 
 /// q/k norm + RoPE for the n new tokens (q: [n][DQ], k: [n][DK], rows contiguous) and the K/V rows into the cache
@@ -345,9 +406,9 @@ void lfm3_npu::Impl::attn_host_core_emu(int layer, const lfm3_layer_weights& w, 
 void lfm3_npu::Impl::attention_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n, int pos0) {
     const int D = desc.D, nh = desc.num_heads, DQ = desc.DQ, DK = desc.DK;
     std::vector<uint16_t> q((size_t)n * DQ), k((size_t)n * DK), v((size_t)n * DK), g((size_t)n * nh), o((size_t)n * DQ);
-    matmul(q.data(), DQ, w.q_proj, h, D, n);
-    matmul(k.data(), DK, w.k_proj, h, D, n);
-    matmul(v.data(), DK, w.v_proj, h, D, n);
+    linear_proj(q.data(), DQ, w.q_proj, h, D, n, "q_proj");
+    linear_proj(k.data(), DK, w.k_proj, h, D, n, "k_proj");
+    linear_proj(v.data(), DK, w.v_proj, h, D, n, "v_proj");
     // accuracy study: LFM3_NOISE_QK / LFM3_NOISE_V = relative sigma of multiplicative noise on the q, k / v projections
     {
         static const float nqk = std::getenv("LFM3_NOISE_QK") ? (float)std::atof(std::getenv("LFM3_NOISE_QK")) : 0.0f;
@@ -374,7 +435,7 @@ void lfm3_npu::Impl::attention_block(int layer, const lfm3_layer_weights& w, con
     static const int emu = std::getenv("LFM3_ATTN_EMU") ? std::atoi(std::getenv("LFM3_ATTN_EMU")) : 0;
     if (emu) attn_host_core_emu(layer, w, q.data(), g.data(), o.data(), n, pos0, emu);
     else attn_host_core(layer, w, q.data(), g.data(), o.data(), n, pos0);
-    matmul(out, D, w.o_proj, o.data(), DQ, n);
+    linear_proj(out, D, w.o_proj, o.data(), DQ, n, "o_proj");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -443,6 +504,12 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     ensure_conv_host();
     kv_to_host();
     if (pctx && (int)ids.size() >= npu_prefill_min) return prefill_npu(ids);
+    const auto t_prefill = std::chrono::steady_clock::now();
+    if (aie2_gemm && aie2_gemm->ready()) {
+        aie2_gemm->reset_stats();
+        aie2_worst_cosine = 1.0;
+        aie2_verified_count = 0;
+    }
     const int total = (int)ids.size();
     buffer<bf16> logits;
     for (int begin = 0; begin < total; begin += CHUNK) {
@@ -450,6 +517,24 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
         const bool last = begin + n == total;
         buffer<bf16> r = run(ids.data() + begin, n, last);
         if (last) logits = std::move(r);   // move: copy-assigning a buffer makes a non-owning view (XRT build)
+    }
+    if (aie2_gemm && aie2_gemm->ready()) {
+        const auto& st = aie2_gemm->stats();
+        if (aie2_verify && aie2_verified_count > 0) {
+            std::fprintf(stderr, "[aie2-verify] summary: projections=%llu worst_cosine=%.8f\n",
+                         static_cast<unsigned long long>(aie2_verified_count), aie2_worst_cosine);
+        }
+        if (aie2_profile && st.calls > 0) {
+            const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill).count();
+            const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
+            std::fprintf(stderr,
+                         "[aie2-profile] tokens=%d prefill_ms=%.1f npu_calls=%llu dispatches=%llu "
+                         "npu_ms=%.1f (wait=%.1f prep=%.1f) effective_gflops=%.1f\n",
+                         total, wall_ms,
+                         static_cast<unsigned long long>(st.calls),
+                         static_cast<unsigned long long>(st.dispatches),
+                         st.total_ms, st.wait_ms, st.prep_ms, gflops);
+        }
     }
     return logits;
 }

@@ -15,6 +15,10 @@ using namespace lfm3_cpu;
 
 void lfm3_npu::Impl::init_decode() {
     if (!npu) return;
+    if (npu->get_device_gen() == npu_device::device_npu1) {
+        header_print("FLM", "lfm3 decode: AIE2 (NPU1) detected, running single-token decode on the host");
+        return;
+    }
     // LFM3_DECODE: host | conv (conv layers + lm_head on the NPU, attention on the host) | full (default: attention too)
     std::string mode = "full";
     if (const char* e = std::getenv("LFM3_DECODE")) mode = e;

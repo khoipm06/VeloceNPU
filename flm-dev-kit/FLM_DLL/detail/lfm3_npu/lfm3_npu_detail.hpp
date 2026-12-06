@@ -7,6 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
+#include "modules/aie2_gemm.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -56,6 +57,13 @@ struct lfm3_npu::Impl {
 
     // ---- NPU prefill stages ----
     std::unique_ptr<lfm3_prefill_ctx> pctx;  ///< null: everything runs on the host
+    std::unique_ptr<flm::aie2::GemmEngine> aie2_gemm; ///< non-null on AIE2 (NPU1): 16-core BF16->FP32 GEMM prefill
+    int aie2_prefill_min = 64;               ///< minimum prefill chunk length to dispatch to AIE2 GEMM
+    bool aie2_verify = false;                ///< LFM3_VERIFY=1: compare every AIE2 projection against host reference
+    bool aie2_profile = false;               ///< LFM3_PROFILE=1: print AIE2 NPU timing and effective GFLOP/s
+    double aie2_worst_cosine = 1.0;          ///< lowest cosine similarity observed across verified projections
+    uint64_t aie2_verified_count = 0;
+    void linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag);
     bool stage_attn_full = false;            ///< full-attention layers on attn.xclbin
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)

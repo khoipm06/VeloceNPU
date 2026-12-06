@@ -152,6 +152,73 @@ inline void dequant_block_row(float* dst, const qmat& m, int rb) {
     }
 }
 
+/// \brief Round 16 fp32 lanes to bf16 (round-to-nearest-even) using portable AVX-512F/BW.
+inline __m256i f2bf_512(__m512 v) {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb)), 16);
+    return _mm512_cvtepi32_epi16(rounded);
+}
+
+/// \brief Dequantize submatrix W[n0..n0+n_tile, k0..k0+k_tile] directly to row-major bf16 dst[n_tile][k_tile].
+/// \pre n0, n_tile are multiples of QB_ROWS (32); k0, k_tile are multiples of QB_COLS (256).
+inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile) {
+    assert(n0 % QB_ROWS == 0 && n_tile % QB_ROWS == 0);
+    assert(k0 % QB_COLS == 0 && k_tile % QB_COLS == 0);
+    const int rb0 = n0 / QB_ROWS;
+    const int rb_cnt = n_tile / QB_ROWS;
+    const int cb0 = k0 / QB_COLS;
+    const int cb_cnt = k_tile / QB_COLS;
+
+    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    for (int rbi = 0; rbi < rb_cnt; rbi++) {
+        const int rb = rb0 + rbi;
+        const __m128i nib = _mm_set1_epi8(0x0F);
+        const __m512i eight = _mm512_set1_epi32(8);
+        alignas(64) uint16_t tile[16][32];
+        for (int cbi = 0; cbi < cb_cnt; cbi++) {
+            const uint8_t* blk = m.block(rb, cb0 + cbi);
+            const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
+            const uint16_t* mins = scale + 8 * 32;
+            const uint8_t* qs = blk + 1024;
+            for (int g = 0; g < 8; g++) {
+                __m512 s[2], z[2];
+                for (int p = 0; p < 2; p++) {
+                    __m256i sb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + p * 16));
+                    __m256i zb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32 + p * 16));
+                    s[p] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb), 16));
+                    z[p] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb), 16));
+                }
+                for (int half = 0; half < 2; half++) {
+                    const int c_base = g * QB_GROUP + half * 16;
+                    for (int j = 0; j < 16; j++) {
+                        const int c = c_base + j;
+                        for (int p = 0; p < 2; p++) {
+                            __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + ((size_t)p * QB_COLS + c) * 8));
+                            __m128i lo = _mm_and_si128(b8, nib);
+                            __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), nib);
+                            __m128i rows16 = _mm_unpacklo_epi8(lo, hi);
+                            __m512i q = _mm512_cvtepu8_epi32(rows16);
+                            if (m.is_signed) {
+                                q = _mm512_sub_epi32(_mm512_xor_si512(q, eight), eight);
+                            }
+                            __m512 w = _mm512_fmadd_ps(_mm512_cvtepi32_ps(q), s[p], z[p]);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(&tile[j][p * 16]), f2bf_512(w));
+                        }
+                    }
+                    const size_t col_off = (size_t)cbi * QB_COLS + (size_t)c_base;
+                    for (int r = 0; r < QB_ROWS; r++) {
+                        uint16_t* row_dst = dst + ((size_t)rbi * QB_ROWS + (size_t)r) * (size_t)k_tile + col_off;
+                        for (int j = 0; j < 16; j++) {
+                            row_dst[j] = tile[j][r];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// \brief y[l][n] = bf16( sum_k x[l][k] * W[n][k] ) for l < L, n < W.rows. x and y are bf16 in u16 storage.
 /// \note Each 32-row band is dequantized once and reused for every one of the L rows, so the weight traffic is one pass
 ///       over the weights however large L is.

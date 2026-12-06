@@ -27,7 +27,7 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
 int main(int argc, char** argv) {
     std::string pkg, ids_file, logits_out;
     int greedy = 0, max_length = 4096;
-    bool split_prefill = false, use_npu = false;
+    bool split_prefill = false, use_npu = false, use_aie2 = false;
     std::string xroot, teacher_file, trace_out;
     int grow_to = 0;
     bool ckpt_test = false, state_test = false;
@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
         else if (a == "--teacher") teacher_file = next();             // after the prompt, feed these token ids through decode (forward) and ...
         else if (a == "--logits-trace") trace_out = next();           // ... write the logits of every step (float32, V per step) here
         else if (a == "--npu") use_npu = true;                     // run the NPU prefill stages (LFM3_PREFILL selects them)
+        else if (a == "--aie2") { use_npu = true; use_aie2 = true; } // target AIE2 (device_npu1) overlays in xclbins_aie2/
         else if (a == "--xclbin-root") xroot = next();            // directory that holds xclbins/<package name>/
         else if (a == "--split-prefill") split_prefill = true;   // prefill in two calls (prefix-cache style) to test continuation
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
@@ -69,7 +70,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<npu_xclbin_manager> npu;
     if (use_npu) {
         device = std::make_unique<flm_rt::device>(0);
-        npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device.get(), false);
+        const npu_device gen = use_aie2 ? npu_device::device_npu1 : npu_device::device_npu2;
+        npu = std::make_unique<npu_xclbin_manager>(gen, device.get(), false);
     }
     lfm3_npu engine(cfg, npu.get(), max_length);
     engine.load_weights(q4nx);
