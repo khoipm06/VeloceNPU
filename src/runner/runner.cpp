@@ -386,8 +386,10 @@ void Runner::run() {
 
             this->auto_chat_engine->stop_ttft_timer();
             
-            // Use harmony filter for gpt-oss models, or think filter for models with thinking enabled
-            if (this->auto_chat_engine->get_current_model().find("gpt-oss") != std::string::npos) { // contains gpt-oss:20b and gpt-oss
+            // Use harmony filter for Harmony models (gpt-oss), or think filter when the model format has reasoning
+            const chat_format_spec& chat_fmt = this->auto_chat_engine->get_chat_format();
+            if (chat_fmt.kind == chat_format_kind::HARMONY ||
+                this->auto_chat_engine->get_current_model().find("gpt-oss") != std::string::npos) {
                 cli_harmony_filter harmony_filter_ostream(std::cout);
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, harmony_filter_ostream);
@@ -397,16 +399,22 @@ void Runner::run() {
                     this->auto_chat_engine->clear_context();
                     continue;
                 }
-            } else if (this->auto_chat_engine->thinking_enabled()) {
-                cli_think_filter think_filter_ostream(std::cout, true);
+            } else if (chat_fmt.has_reasoning()) {
+                const std::string prefill = chat_format_prefill(
+                    chat_fmt, meta_info.prompt_tail, meta_info.continue_final_message);
+                const bool start_in_think = !prefill.empty() && prefill == chat_fmt.reasoning_start;
+                cli_think_filter think_filter_ostream(
+                    base_ostream, chat_fmt.reasoning_start, chat_fmt.reasoning_end, start_in_think, true);
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, think_filter_ostream);
                 }
                 catch (const std::exception& e) {
+                    think_filter_ostream.finish();
                     header_print("ERROR", "Generation error: " + std::string(e.what()));
                     this->auto_chat_engine->clear_context();
                     continue;
                 }
+                think_filter_ostream.finish();
             } else {
                 try {
                     this->auto_chat_engine->generate(meta_info, this->generate_limit, base_ostream);
