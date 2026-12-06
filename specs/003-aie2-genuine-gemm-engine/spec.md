@@ -1,7 +1,7 @@
 # Feature Specification: Genuine 16-Core AIE2 BF16->FP32 GEMM Engine for LFM3
 
 **Spec ID**: `003-aie2-genuine-gemm-engine`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
@@ -30,3 +30,19 @@ Prior AIE2 (`NPU1` / Hawk Point / Phoenix, 4 compute columns × 4 rows = 16 AIE2
 5. **Empirical Verification**:
    - Standalone C++ unit tests in `src/test/aie2_gemm/` (CPU tiling planner tests run in hosted `.github/workflows/cpu-tests.yml`, plus live `/dev/accel/accel0` silicon accuracy & multi-K tests when hardware is present).
    - End-to-end verification on real `FastFlowLM/LFM3-1.7B-NPU2` weights via `lfm3_engine_run` and `flm`: per-projection cosine >= `0.9999`, greedy decode token agreement with CPU reference, non-zero NPU active time delta, and measured CPU vs AIE2 prefill benchmarks.
+
+## Empirical Verification Results (AMD Ryzen 7 8845H, XDNA 1 / AIE2)
+
+- **Raw Overlay Silicon Throughput (`build_aie2_gemm.py --verify --iters 20`)**:
+  - `128x512x512`: `0.148 ms` (`454.1 GFLOP/s`), cosine `1.00000012`, `99.99%` BF16 exact
+  - `128x2048x2048`: `0.594 ms` (`1808.6 GFLOP/s`), cosine `0.99999988`, `99.98%` BF16 exact
+  - `256x512x2048`: `0.370 ms` (`1451.3 GFLOP/s`), cosine `1.00000012`, `99.99%` BF16 exact
+  - `256x2048x512`: `0.368 ms` (`1458.5 GFLOP/s`), cosine `1.00000012`, `99.98%` BF16 exact
+  - `256x2048x2048`: `1.056 ms` (`2033.9 GFLOP/s`), cosine `1.00000036`, `99.97%` BF16 exact
+- **Full `LFM3-1.7B-NPU2` End-to-End Prefill (142 linear projections across 24 layers)**:
+  - Per-projection inline verification (`LFM3_VERIFY=1`, 256 tokens): 142/142 projections verified, worst cosine = `0.99999739`.
+  - `128` tokens: CPU `745 ms` vs AIE2 NPU `724 ms` (`1.03x`), final logit cosine `0.99989950`, 16/16 greedy token match, `550.9 GFLOP/s` effective.
+  - `256` tokens: CPU `1483 ms` vs AIE2 NPU `938 ms` (`1.58x`), final logit cosine `0.99991478`, 16/16 greedy token match, `875.1 GFLOP/s` effective.
+  - `512` tokens: CPU `3022 ms` vs AIE2 NPU `1904 ms` (`1.59x`), final logit cosine `0.99992869`, 16/16 greedy token match, `867.3 GFLOP/s` effective.
+  - `--split-prefill --ckpt-test`: `CKPT_OK` with identical greedy tokens across split prefix continuation.
+  - `flm run lfm3:1.7b` (`FLM_BUILD_LFM3=ON`): resolved `xclbins_aie2/` automatically, dispatched 142 projections / 528 NPU jobs on a 75-token prompt, and streamed `<think>...</think>` with clean ANSI formatting.

@@ -36,8 +36,20 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
             if (is_aie2 || mode == "aie2") {
                 std::string aie2_dir = utils::path_join(config.exec_path, "xclbins_aie2");
                 if (!std::filesystem::is_directory(aie2_dir)) {
-                    const std::string share_dir = utils::path_join(config.exec_path, "..", "share", "flm", "xclbins_aie2");
-                    if (std::filesystem::is_directory(share_dir)) aie2_dir = share_dir;
+                    const std::filesystem::path xcl_p(utils::path_join(config.exec_path, "xclbins"));
+                    std::error_code ec;
+                    const std::filesystem::path canon_xcl = std::filesystem::weakly_canonical(xcl_p, ec);
+                    const std::vector<std::filesystem::path> candidates = {
+                        ec ? std::filesystem::path() : (canon_xcl.parent_path() / "xclbins_aie2"),
+                        std::filesystem::path(config.exec_path) / ".." / "share" / "flm" / "xclbins_aie2",
+                        std::filesystem::path(config.exec_path) / ".." / "xclbins_aie2",
+                    };
+                    for (const auto& c : candidates) {
+                        if (!c.empty() && std::filesystem::is_directory(c, ec)) {
+                            aie2_dir = c.string();
+                            break;
+                        }
+                    }
                 }
                 auto eng = std::make_unique<flm::aie2::GemmEngine>();
                 if (eng->init(npu_instance->get_device(), aie2_dir, aie2_profile)) {
