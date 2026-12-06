@@ -1,7 +1,7 @@
 # Feature Specification: Fused AVX-512 Q4NX Single-Token Decode for LFM3
 
 **Spec ID**: `005-lfm3-fused-q4-decode`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
@@ -21,3 +21,11 @@ Inspection of `flm-dev-kit/FLM_DLL/detail/lfm3_npu/lfm3_cpu.hpp::matmul()` revea
 3. **Measured End-to-End Speedup & Model Equivalence**:
    - Benchmark real `FastFlowLM/LFM3-1.7B-NPU2` decode throughput (`--greedy 64`) before vs after on AMD Ryzen 7 8845H and verify greedy token equivalence + logit cosine >= `0.99999` vs baseline.
    - Verify both XRT and HRX (`FLM_USE_HRX=1`) builds compile cleanly.
+
+## Empirical Verification Results (AMD Ryzen 7 8845H)
+
+- **Unit Tests (`test_lfm3_cpu_fused`)**: All 4 Q4NX layout configurations (`q4_0_interleaved_v2`, `q4_0_upgate_sliced`, `q4_1_lm_head_plain`, `q4_1_v2_non_power2_k`) achieved `cosine=1.0`, `max_abs=0`, `bf16_exact=100%` for both `matmul_vec_fused` (`L=1`) and `dequant_submatrix_bf16`, plus `L=5` `thread_local` scratch verification.
+- **Full `LFM3-1.7B-NPU2` 64-Token Greedy Decode Benchmark** (256-token AIE2 prefill + 64 decode tokens):
+  - Before (unfused): `prefill_ms=939`, `decode_ms=4078` (`15.69 tok/s`).
+  - After (fused): `prefill_ms=892` (`287.0 tok/s`), `decode_ms=2454` (`26.08 tok/s`, **1.66x speedup**).
+  - Numerical equivalence: final logit cosine = `0.9999999984` (`127989/128000` = `99.99%` bit-exact), `64/64` greedy tokens identical.

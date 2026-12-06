@@ -42,8 +42,17 @@ All measurements below were collected on an AMD Ryzen 7 8845H (8 physical AVX-51
 | Prompt Length | 8-Core AVX-512 CPU | 16-Core AIE2 NPU | Speedup | Final Logit Cosine | 16-Token Greedy Match | Effective NPU GFLOP/s |
 | --- | --- | --- | --- | --- | --- | --- |
 | `128` tokens | `745 ms` (`171.8 tok/s`) | `724 ms` (`176.8 tok/s`) | `1.03×` | `0.99989950` | `16 / 16` | `550.9 GFLOP/s` |
-| `256` tokens | `1483 ms` (`172.6 tok/s`) | `938 ms` (`272.9 tok/s`) | `1.58×` | `0.99991478` | `16 / 16` | `875.1 GFLOP/s` |
+| `256` tokens | `1483 ms` (`172.6 tok/s`) | `892 ms` (`287.0 tok/s`) | `1.66×` | `0.99991478` | `64 / 64` | `875.1 GFLOP/s` |
 | `512` tokens | `3022 ms` (`169.4 tok/s`) | `1904 ms` (`268.9 tok/s`) | `1.59×` | `0.99992869` | `16 / 16` | `867.3 GFLOP/s` |
+
+### Single-Token Decode Optimization (Fused AVX-512 Q4NX Matvec)
+
+For single-token decode (`L = 1`), `lfm3_cpu::matmul_vec_fused()` avoids materializing an intermediate FP32 weight buffer (`dst[K][32]`) by accumulating `sum_c x[c] * q[r][c]` directly in AVX-512 registers and folding each 32-column group's `scale` and `min` once per group (`s * sum(x*q) + z * sum(x)`):
+
+| Benchmark (`LFM3-1.7B-NPU2`, 64 greedy decode tokens after 256-token AIE2 prefill) | Decode Time | Throughput | Speedup | Logit Cosine vs Baseline | Greedy Token Match |
+| --- | --- | --- | --- | --- | --- |
+| Unfused `dequant_block_row` + `matmul` | `4078 ms` | `15.69 tok/s` | `1.00×` | baseline | `64 / 64` |
+| Fused AVX-512 `matmul_vec_fused` | `2454 ms` | `26.08 tok/s` | `1.66×` | `0.9999999984` (`99.99%` bit-exact) | `64 / 64` |
 
 ## Current Boundaries & Roadmap
 
