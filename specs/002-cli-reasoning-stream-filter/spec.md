@@ -1,7 +1,7 @@
 # Feature Specification: CLI Reasoning Stream Filter
 
 **Spec ID**: `002-cli-reasoning-stream-filter`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 

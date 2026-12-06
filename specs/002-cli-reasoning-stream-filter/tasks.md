@@ -10,5 +10,5 @@ Each task corresponds to one atomic git commit.
   - Verify: `ninja -C src/build-xrt flm` builds cleanly.
 - [x] **T007**: Wire `cli_think_filter` in `src/runner/runner.cpp` using `AutoModel::get_chat_format()` and `chat_format_prefill()`.
   - Verify: `ninja -C src/build-xrt flm` builds cleanly and `flm validate` runs cleanly.
-- [ ] **T008**: Add standalone unit test suite `src/test/think_filter/` and wire into `.github/workflows/cpu-tests.yml`.
+- [x] **T008**: Add standalone unit test suite `src/test/think_filter/` and wire into `.github/workflows/cpu-tests.yml`.
   - Verify: `cmake -S src/test/think_filter -B /tmp/flm-test-think && cmake --build /tmp/flm-test-think -j && ctest --test-dir /tmp/flm-test-think --output-on-failure` passes 100%, and CI YAML validates.

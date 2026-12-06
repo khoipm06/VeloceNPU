@@ -394,3 +394,18 @@ jobs:
           cmake -S src/test/model_list_platform -B build-model-list-platform -DCMAKE_BUILD_TYPE=Release
           cmake --build build-model-list-platform -j"$(nproc)"
           ctest --test-dir build-model-list-platform --output-on-failure
+
+  # Streaming CLI reasoning filter (src/include/think_filter.hpp) and chat_format_prefill integration:
+  # per-token flushes, split tags, empty blocks, custom markers, and UTF-8 preservation. CPU only, no NPU.
+  think-filter:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the think_filter test
+        run: |
+          cmake -S src/test/think_filter -B build-think-filter -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-think-filter -j"$(nproc)"
+          ctest --test-dir build-think-filter --output-on-failure
