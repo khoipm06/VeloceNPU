@@ -424,3 +424,18 @@ jobs:
           cmake -S src/test/aie2_gemm -B build-aie2-gemm -DCMAKE_BUILD_TYPE=Release
           cmake --build build-aie2-gemm -j"$(nproc)"
           ctest --test-dir build-aie2-gemm --output-on-failure
+
+  # Fused AVX-512 Q4NX matvec and submatrix BF16 dequant (flm-dev-kit/FLM_DLL/detail/lfm3_npu/lfm3_cpu.hpp).
+  # CPU-only; runtime CPUID guards execution on non-AVX-512 runners.
+  lfm3-cpu-fused:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the lfm3_cpu_fused test
+        run: |
+          cmake -S src/test/lfm3_cpu_fused -B build-lfm3-cpu-fused -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-lfm3-cpu-fused -j"$(nproc)"
+          ctest --test-dir build-lfm3-cpu-fused --output-on-failure

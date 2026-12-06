@@ -1,0 +1,184 @@
+/// \file fused_kernel_checks.cpp
+/// \brief Numerical equivalence tests for lfm3_cpu::matmul_vec_fused and dequant_submatrix_bf16.
+
+#include "lfm3_cpu.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace lfm3_cpu;
+
+namespace {
+
+int g_failures = 0;
+
+void check_true(bool cond, const std::string& label) {
+    if (!cond) {
+        std::cerr << "FAIL [" << label << "]\n";
+        ++g_failures;
+    }
+}
+
+/// Build a synthetic qmat in valid Q4NX device layout (plain, interleaved vblocks=2, or sliced band).
+std::vector<uint8_t> make_synthetic_q4nx(qmat& m, int rows, int cols, bool is_signed, int vblocks, int slice_rb, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> scale_dist(0.005f, 0.08f);
+    std::uniform_real_distribution<float> min_dist(-0.3f, 0.3f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    m.rows = rows;
+    m.cols = cols;
+    m.is_signed = is_signed;
+    m.vblocks = vblocks;
+    m.slice_rb = slice_rb;
+
+    const int rbs = rows / QB_ROWS;
+    const int cbs = cols / QB_COLS;
+    size_t total_bytes = 0;
+    if (slice_rb > 0) {
+        const int num_slices = rbs / slice_rb;
+        const size_t one_slice = static_cast<size_t>(slice_rb) * cbs * QB_BYTES;
+        m.slice_stride = 2 * one_slice; // interleaved up/gate band
+        total_bytes = static_cast<size_t>(num_slices) * m.slice_stride;
+    } else {
+        m.slice_stride = 0;
+        total_bytes = static_cast<size_t>(rbs) * cbs * QB_BYTES;
+    }
+
+    std::vector<uint8_t> buf(total_bytes, 0);
+    m.base = buf.data();
+
+    for (int rb = 0; rb < rbs; ++rb) {
+        for (int cb = 0; cb < cbs; ++cb) {
+            uint8_t* blk = const_cast<uint8_t*>(m.block(rb, cb));
+            uint16_t* sc = reinterpret_cast<uint16_t*>(blk);
+            uint16_t* mn = sc + 8 * 32;
+            uint8_t* qs = blk + 1024;
+            for (int i = 0; i < 8 * 32; ++i) {
+                sc[i] = f2bf(scale_dist(rng));
+                mn[i] = is_signed ? f2bf(0.0f) : f2bf(min_dist(rng));
+            }
+            for (int i = 0; i < 4096; ++i) {
+                qs[i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+    }
+    return buf;
+}
+
+/// Reference unfused matmul using dequant_block_row directly (the pre-fusion oracle).
+void matmul_reference(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+    const int K = W.cols;
+    const int rbs = W.rows / QB_ROWS;
+    std::vector<float> dst(static_cast<size_t>(K) * QB_ROWS + 16);
+    for (int rb = 0; rb < rbs; ++rb) {
+        dequant_block_row(dst.data(), W, rb);
+        for (int l = 0; l < L; ++l) {
+            for (int r = 0; r < QB_ROWS; ++r) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    acc += bf2f(x[static_cast<size_t>(l) * ldx + k]) * dst[static_cast<size_t>(k) * QB_ROWS + r];
+                }
+                y[static_cast<size_t>(l) * ldy + rb * QB_ROWS + r] = f2bf(acc);
+            }
+        }
+    }
+}
+
+void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice_rb, const std::string& tag) {
+    qmat W{};
+    auto storage = make_synthetic_q4nx(W, rows, cols, is_signed, vblocks, slice_rb, 100 + rows + cols);
+
+    std::mt19937 rng(777 + rows);
+    std::normal_distribution<float> xdist(0.0f, 0.5f);
+
+    // 1. Verify L == 1 fused matvec vs reference.
+    std::vector<uint16_t> x(static_cast<size_t>(cols));
+    for (auto& e : x) e = f2bf(xdist(rng));
+    std::vector<uint16_t> y_fused(static_cast<size_t>(rows), 0);
+    std::vector<uint16_t> y_ref(static_cast<size_t>(rows), 0);
+
+    matmul(y_fused.data(), rows, W, x.data(), cols, 1);
+    matmul_reference(y_ref.data(), rows, W, x.data(), cols, 1);
+
+    double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+    size_t exact = 0;
+    for (int i = 0; i < rows; ++i) {
+        const double a = bf2f(y_fused[i]);
+        const double b = bf2f(y_ref[i]);
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+        max_abs = std::max(max_abs, std::fabs(a - b));
+        if (y_fused[i] == y_ref[i]) ++exact;
+    }
+    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+    const double exact_pct = 100.0 * static_cast<double>(exact) / static_cast<double>(rows);
+    std::cout << "  " << tag << " (L=1 fused): cosine=" << cos << " max_abs=" << max_abs
+              << " bf16_exact=" << exact_pct << "%\n";
+    check_true(cos >= 0.999999, tag + ": L=1 cosine >= 0.999999");
+    check_true(exact_pct >= 99.0, tag + ": L=1 bf16_exact >= 99.0%");
+
+    // 2. Verify dequant_submatrix_bf16 bit-exact equivalence against dequant_block_row + f2bf.
+    std::vector<uint16_t> sub(static_cast<size_t>(rows) * cols, 0);
+    dequant_submatrix_bf16(sub.data(), W, 0, 0, rows, cols);
+    std::vector<float> row_f(static_cast<size_t>(cols) * QB_ROWS + 16);
+    bool sub_exact = true;
+    for (int rb = 0; rb < rows / QB_ROWS; ++rb) {
+        dequant_block_row(row_f.data(), W, rb);
+        for (int r = 0; r < QB_ROWS; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const uint16_t ref_bf = f2bf(row_f[static_cast<size_t>(c) * QB_ROWS + r]);
+                const uint16_t got_bf = sub[static_cast<size_t>(rb * QB_ROWS + r) * cols + c];
+                if (got_bf != ref_bf) {
+                    sub_exact = false;
+                    break;
+                }
+            }
+            if (!sub_exact) break;
+        }
+        if (!sub_exact) break;
+    }
+    check_true(sub_exact, tag + ": dequant_submatrix_bf16 bit-exact vs dequant_block_row");
+
+    // 3. Verify L = 5 path (covers both 4-row unroll + 1-row tail with thread_local buffers).
+    const int L = 5;
+    std::vector<uint16_t> x5(static_cast<size_t>(L) * cols);
+    for (auto& e : x5) e = f2bf(xdist(rng));
+    std::vector<uint16_t> y5_got(static_cast<size_t>(L) * rows, 0);
+    std::vector<uint16_t> y5_ref(static_cast<size_t>(L) * rows, 0);
+    matmul(y5_got.data(), rows, W, x5.data(), cols, L);
+    matmul_reference(y5_ref.data(), rows, W, x5.data(), cols, L);
+    double d5 = 0.0, a5 = 0.0, b5 = 0.0;
+    for (size_t i = 0; i < y5_got.size(); ++i) {
+        const double u = bf2f(y5_got[i]);
+        const double v = bf2f(y5_ref[i]);
+        d5 += u * v;
+        a5 += u * u;
+        b5 += v * v;
+    }
+    const double cos5 = d5 / (std::sqrt(a5 * b5) + 1e-30);
+    check_true(cos5 >= 0.999999, tag + ": L=5 cosine >= 0.999999");
+}
+
+} // namespace
+
+int run_lfm3_fused_avx512_tests() {
+    verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
+    verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
+    verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");
+    verify_qmat_case(128, 768, false, 2, 0, "q4_1_v2_non_power2_k");
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "test_lfm3_cpu_fused: all checks passed\n";
+    return EXIT_SUCCESS;
+}

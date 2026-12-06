@@ -21,8 +21,10 @@
 #include <omp.h>
 #endif
 #include <immintrin.h>
+#ifndef FLM_LFM3_CPU_STANDALONE
 #include "typedef.hpp"
 #include "buffer.hpp"
+#endif
 
 namespace lfm3_cpu {
 
@@ -46,8 +48,10 @@ inline uint16_t f2bf(float f) {
     return (uint16_t)(u >> 16);
 }
 
+#ifndef FLM_LFM3_CPU_STANDALONE
 inline uint16_t* u16p(bf16* p) { return reinterpret_cast<uint16_t*>(p); }
 inline const uint16_t* u16p(const bf16* p) { return reinterpret_cast<const uint16_t*>(p); }
+#endif
 
 /// Threads for the host kernels: one per physical core (SMT siblings add no FMA throughput). FLM_PREFILL_THREADS overrides.
 inline int host_threads() {
@@ -219,19 +223,117 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
     }
 }
 
+/// \brief Fused single-token (L=1) Q4NX matvec: y[n] = bf16(sum_k x[k] * W[n][k]).
+/// Avoids materializing an intermediate fp32 dequantized weight matrix by accumulating
+/// sum_c x[c] * q[r][c] in AVX-512 registers and folding scale/min once per 32-column group.
+inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
+    const int K = W.cols;
+    const int cbs = K / QB_COLS;
+    const int row_blocks = W.rows / QB_ROWS;
+    static thread_local std::vector<float> xf;
+    if ((int)xf.size() < K) xf.resize((size_t)K);
+    for (int k = 0; k < K; k++) xf[k] = bf2f(x[k]);
+    const float* xr = xf.data();
+
+    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    for (int rb = 0; rb < row_blocks; rb++) {
+        const __m128i nib = _mm_set1_epi8(0x0F);
+        const __m512i eight = _mm512_set1_epi32(8);
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        for (int cb = 0; cb < cbs; cb++) {
+            const uint8_t* blk = W.block(rb, cb);
+            const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
+            const uint16_t* mins = scale + 8 * 32;
+            const uint8_t* qs = blk + 1024;
+            const float* xb = xr + (size_t)cb * QB_COLS;
+            for (int g = 0; g < 8; g++) {
+                __m256i sb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32));
+                __m256i sb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + 16));
+                __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb0), 16));
+                __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb1), 16));
+                __m256i zb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32));
+                __m256i zb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32 + 16));
+                __m512 z0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb0), 16));
+                __m512 z1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb1), 16));
+
+                __m512 ga0 = _mm512_setzero_ps();
+                __m512 ga1 = _mm512_setzero_ps();
+                float x_gsum = 0.0f;
+                const float* xg = xb + g * QB_GROUP;
+                const uint8_t* q0 = qs + (size_t)g * QB_GROUP * 8;
+                const uint8_t* q1 = q0 + (size_t)QB_COLS * 8;
+
+                if (W.is_signed) {
+                    for (int c = 0; c < QB_GROUP; c++) {
+                        const float xval = xg[c];
+                        x_gsum += xval;
+                        const __m512 xv = _mm512_set1_ps(xval);
+
+                        __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + c * 8));
+                        __m128i r0 = _mm_unpacklo_epi8(_mm_and_si128(b0, nib), _mm_and_si128(_mm_srli_epi16(b0, 4), nib));
+                        __m512i i0 = _mm512_cvtepu8_epi32(r0);
+                        i0 = _mm512_sub_epi32(_mm512_xor_si512(i0, eight), eight);
+                        ga0 = _mm512_fmadd_ps(xv, _mm512_cvtepi32_ps(i0), ga0);
+
+                        __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + c * 8));
+                        __m128i r1 = _mm_unpacklo_epi8(_mm_and_si128(b1, nib), _mm_and_si128(_mm_srli_epi16(b1, 4), nib));
+                        __m512i i1 = _mm512_cvtepu8_epi32(r1);
+                        i1 = _mm512_sub_epi32(_mm512_xor_si512(i1, eight), eight);
+                        ga1 = _mm512_fmadd_ps(xv, _mm512_cvtepi32_ps(i1), ga1);
+                    }
+                } else {
+                    for (int c = 0; c < QB_GROUP; c++) {
+                        const float xval = xg[c];
+                        x_gsum += xval;
+                        const __m512 xv = _mm512_set1_ps(xval);
+
+                        __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + c * 8));
+                        __m128i r0 = _mm_unpacklo_epi8(_mm_and_si128(b0, nib), _mm_and_si128(_mm_srli_epi16(b0, 4), nib));
+                        ga0 = _mm512_fmadd_ps(xv, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0)), ga0);
+
+                        __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + c * 8));
+                        __m128i r1 = _mm_unpacklo_epi8(_mm_and_si128(b1, nib), _mm_and_si128(_mm_srli_epi16(b1, 4), nib));
+                        ga1 = _mm512_fmadd_ps(xv, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r1)), ga1);
+                    }
+                }
+
+                a0 = _mm512_fmadd_ps(ga0, s0, a0);
+                a1 = _mm512_fmadd_ps(ga1, s1, a1);
+                const __m512 xgv = _mm512_set1_ps(x_gsum);
+                a0 = _mm512_fmadd_ps(xgv, z0, a0);
+                a1 = _mm512_fmadd_ps(xgv, z1, a1);
+            }
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)rb * 32), f2bf_512(a0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)rb * 32 + 16), f2bf_512(a1));
+    }
+}
+
 /// \brief y[l][n] = bf16( sum_k x[l][k] * W[n][k] ) for l < L, n < W.rows. x and y are bf16 in u16 storage.
 /// \note Each 32-row band is dequantized once and reused for every one of the L rows, so the weight traffic is one pass
-///       over the weights however large L is.
+///       over the weights however large L is. For L == 1, delegates to matmul_vec_fused() with zero intermediate buffer.
 inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+    if (L == 1) {
+        (void)ldy;
+        (void)ldx;
+        matmul_vec_fused(y, W, x);
+        return;
+    }
     const int K = W.cols;
     const int row_blocks = W.rows / QB_ROWS;
-    std::vector<float> xf((size_t)L * K);
+    static thread_local std::vector<float> xf;
+    const size_t x_need = (size_t)L * (size_t)K;
+    if (xf.size() < x_need) xf.resize(x_need);
     for (int l = 0; l < L; l++)
         for (int k = 0; k < K; k++) xf[(size_t)l * K + k] = bf2f(x[(size_t)l * ldx + k]);
+    const float* xf_ptr = xf.data();
 
     #pragma omp parallel num_threads(host_threads())
     {
-        std::vector<float> dst((size_t)K * QB_ROWS + 16);
+        static thread_local std::vector<float> dst;
+        const size_t dst_need = (size_t)K * QB_ROWS + 16;
+        if (dst.size() < dst_need) dst.resize(dst_need);
         #pragma omp for schedule(static)
         for (int rb = 0; rb < row_blocks; rb++) {
             dequant_block_row(dst.data(), W, rb);
@@ -240,7 +342,7 @@ inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int l
                 __m512 a0[4], a1[4];
                 for (int j = 0; j < 4; j++) { a0[j] = _mm512_setzero_ps(); a1[j] = _mm512_setzero_ps(); }
                 const float* xr[4];
-                for (int j = 0; j < 4; j++) xr[j] = &xf[(size_t)(l + j) * K];
+                for (int j = 0; j < 4; j++) xr[j] = &xf_ptr[(size_t)(l + j) * K];
                 for (int k = 0; k < K; k++) {
                     const __m512 w0 = _mm512_loadu_ps(&dst[(size_t)k * QB_ROWS]);
                     const __m512 w1 = _mm512_loadu_ps(&dst[(size_t)k * QB_ROWS + 16]);
@@ -251,24 +353,20 @@ inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int l
                     }
                 }
                 for (int j = 0; j < 4; j++) {
-                    alignas(64) float o[32];
-                    _mm512_store_ps(o, a0[j]);
-                    _mm512_store_ps(o + 16, a1[j]);
-                    for (int r = 0; r < 32; r++) y[(size_t)(l + j) * ldy + rb * 32 + r] = f2bf(o[r]);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)(l + j) * ldy + rb * 32), f2bf_512(a0[j]));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)(l + j) * ldy + rb * 32 + 16), f2bf_512(a1[j]));
                 }
             }
             for (; l < L; l++) {
                 __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-                const float* xr = &xf[(size_t)l * K];
+                const float* xr = &xf_ptr[(size_t)l * K];
                 for (int k = 0; k < K; k++) {
                     const __m512 xv = _mm512_set1_ps(xr[k]);
                     a0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(&dst[(size_t)k * QB_ROWS]), a0);
                     a1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(&dst[(size_t)k * QB_ROWS + 16]), a1);
                 }
-                alignas(64) float o[32];
-                _mm512_store_ps(o, a0);
-                _mm512_store_ps(o + 16, a1);
-                for (int r = 0; r < 32; r++) y[(size_t)l * ldy + rb * 32 + r] = f2bf(o[r]);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)l * ldy + rb * 32), f2bf_512(a0));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + (size_t)l * ldy + rb * 32 + 16), f2bf_512(a1));
             }
         }
     }
@@ -276,7 +374,7 @@ inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int l
 
 /// y[l][n] = bf16(sum_k x[l][k] * W[n][k]) for a small dense bf16 matrix W[N][K] (the 16-row attention gate)
 inline void matmul_dense(uint16_t* y, int ldy, const uint16_t* W, int N, int K, const uint16_t* x, int ldx, int L) {
-    #pragma omp parallel for num_threads(host_threads()) schedule(static) collapse(2)
+    #pragma omp parallel for if((long)L * N >= 128) num_threads(host_threads()) schedule(static) collapse(2)
     for (int l = 0; l < L; l++) {
         for (int n = 0; n < N; n++) {
             float acc = 0.0f;
