@@ -7,7 +7,7 @@
 
 #include <device_runtime.hpp>
 
-enum class npu_device { device_npu2 };
+enum class npu_device { device_npu1, device_npu2 };
 
 class npu_xclbin_manager {
 public:

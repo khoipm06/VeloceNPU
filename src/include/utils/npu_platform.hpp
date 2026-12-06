@@ -12,6 +12,8 @@
 ///        and nothing a user has downloaded is named after it.
 #pragma once
 
+#include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -67,12 +69,53 @@ npu_platform get_device();
 /// \brief parse a catalog platform id
 /// \param text the id, e.g. "aie2", "aie2p", or "dev04"
 /// \return the platform, or nullopt when the id is unknown
-std::optional<npu_platform> parse_platform(std::string_view text);
+inline std::optional<npu_platform> parse_platform(std::string_view text) {
+    if (text == platform_id(npu_platform::aie2)) return npu_platform::aie2;
+    if (text == platform_id(npu_platform::aie2p)) return npu_platform::aie2p;
+    if (text == platform_id(npu_platform::dev04)) return npu_platform::dev04;
+    return std::nullopt;
+}
 
 /// \brief pure platform resolution used by get_device() and unit tests
-npu_platform resolve_platform(std::string_view env_veloce,
-                              std::string_view env_force,
-                              std::string_view corelib_arch,
-                              std::string_view pci_device_id);
+inline npu_platform resolve_platform(std::string_view env_veloce,
+                                     std::string_view env_force,
+                                     std::string_view corelib_arch,
+                                     std::string_view pci_device_id) {
+    if (auto parsed = parse_platform(env_veloce); parsed.has_value()) return *parsed;
+    if (auto parsed = parse_platform(env_force); parsed.has_value()) return *parsed;
+    if (!corelib_arch.empty()) return platform_from_corelib_arch(corelib_arch);
+    if (auto pci_plat = platform_from_pci_device_id(pci_device_id); pci_plat.has_value()) return *pci_plat;
+    return default_npu_platform();
+}
+
+/// \brief probe Linux accel sysfs for a recognized AMD NPU PCI device id
+inline std::string probe_linux_pci_device_id() {
+#if defined(__linux__)
+    for (int i = 0; i < 4; ++i) {
+        std::string pci_path = "/sys/class/accel/accel" + std::to_string(i) + "/device/device";
+        std::ifstream f(pci_path);
+        if (f.is_open()) {
+            std::string dev_id;
+            f >> dev_id;
+            if (platform_from_pci_device_id(dev_id).has_value()) {
+                return dev_id;
+            }
+        }
+    }
+#endif
+    return {};
+}
+
+/// \brief header-only check for AIE2 (NPU1) hosts, usable without linking npu_platform.cpp
+inline bool is_aie2_host() {
+    const char* env_veloce = std::getenv("VELOCE_PLATFORM");
+    const char* env_force = std::getenv("FLM_FORCE_PLATFORM");
+    const std::string pci_id = probe_linux_pci_device_id();
+    return resolve_platform(
+               env_veloce ? std::string_view(env_veloce) : std::string_view{},
+               env_force ? std::string_view(env_force) : std::string_view{},
+               std::string_view{},
+               pci_id) == npu_platform::aie2;
+}
 
 }  // namespace utils
