@@ -1,136 +1,101 @@
-# ⚡ VeloceNPU
+# VeloceNPU
 
-<p align="center">
-  <img src="https://img.shields.io/badge/AMD-Ryzen™%20AI%20NPU-red" />
-  <img src="https://img.shields.io/badge/Architecture-XDNA%201%20%7C%20XDNA%202-blue" />
-  <img src="https://img.shields.io/badge/C%2B%2B-20-blue" />
-  <img src="https://img.shields.io/badge/License-MIT-green" />
-</p>
+VeloceNPU is a C++20 local LLM inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a 16-core BF16->FP32 GEMM prefill engine for `LFM3-1.7B`.
 
-**VeloceNPU** is a lightweight, high-performance inference engine built for **AMD Ryzen™ AI NPUs**. It enables fast, private, and energy-efficient local execution of large language and multimodal models across **XDNA 1** and **XDNA 2** silicon without relying on discrete GPUs.
+## Platform Support
 
-Forked from and built on the foundation of [FastFlowLM](https://github.com/ROCm/FastFlowLM) (ROCm), **VeloceNPU** introduces automated hardware autodetection for AIE2 architectures (Phoenix and Hawk Point), hybrid CPU/NPU execution fallbacks, and first-class support for multimodal model families including **Liquid Foundation Models (LFM3)**.
+| Platform | Silicon | Status |
+| --- | --- | --- |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for `lfm3:1.7b` (16-core AIE2 NPU prefill via XRT + AVX-512 host decode) |
+| `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
+| `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
----
+See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architecture, overlay design, measured benchmarks, and the roadmap for multimodal LFM3-2B encoders and additional AIE2 models.
 
-## 🚀 Key Features
+## Quick Start (Linux XRT — AIE2 & AIE2P)
 
-- **Broad NPU Generation Support**:
-  - **XDNA 1 / AIE2**: Phoenix and Hawk Point (4 compute columns + 1 memory column) with automatic PCI ID (`0x1502`) detection.
-  - **XDNA 2 / AIE2P**: Strix, Strix Halo, and Krackan Point (8 columns) with full native bitstream acceleration.
-- **Hybrid Execution Engine**:
-  - Automatically identifies column topologies and seamlessly falls back to optimized AVX2/AVX-512 FMA vectorization when column-specific NPU bitstreams are not mapped, preventing hardware dispatch hangs.
-- **Multimodal Pipeline Support**:
-  - Full support for text, vision, and speech processing, including **LFM3-1.7B**, **LFM3-VL**, **LFM3-Audio**, and **LFM3-Omni**.
-- **Minimal Footprint & Zero Overhead**:
-  - Self-contained C++20 runtime (~17 MB) with no heavy Python runtime dependencies during inference.
-- **Unified CLI & Server**:
-  - Straightforward command-line interface for hardware validation, interactive chat, multimodal input processing, and OpenAI-compatible REST server serving.
+### Prerequisites
 
----
+- Linux kernel with `amdxdna` driver (`accel0`) and XRT (`libxrt_coreutil`)
+- CMake >= 3.22, C++20 compiler (GCC >= 12 or Clang >= 15), Ninja, Boost, libcurl, libedit, OpenMP
 
-## 🛠️ Quick Start
+### Build
 
-### 1. Prerequisites
-
-- **Linux** (Kernel 6.10+ recommended with `amdxdna` driver) or **Windows 11** with AMD NPU driver.
-- **CMake** (>= 3.22), **C++20** compatible compiler (GCC >= 12, Clang >= 15, or MSVC).
-- **Boost** libraries (`boost-devel` / `brew install boost`).
-- **Ninja** or GNU Make.
-
-### 2. Clone and Build
+To enable the in-tree AIE2-capable `lfm3_npu` engine alongside the compiled AIE2 overlays in `src/xclbins_aie2/`, pass `-DFLM_BUILD_LFM3=ON`:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git
 cd VeloceNPU
 
-# Fetch runtime dependencies
-./hrx-integration/fetch-hrx-release.sh
+cmake -S src -B build-xrt -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFLM_BUILD_LFM3=ON
 
-# Configure and build
-cmake -B build -S src -G Ninja \
+ninja -C build-xrt flm
+```
+
+For HRX runtime builds (AIE2P / upstream SDK packaging):
+
+```bash
+./hrx-integration/fetch-hrx-release.sh
+cmake -S src -B build-hrx -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DFLM_USE_HRX=ON \
   -DFLM_PORTABLE_BUILD=ON
-
-ninja -C build flm
+ninja -C build-hrx flm
 ```
 
-### 3. Verify Hardware
-
-Check your NPU hardware, column topology, firmware, and driver stack:
+### Validate Hardware
 
 ```bash
-./build/flm validate
+./build-xrt/flm validate
 ```
 
-Example output on an AMD Hawk Point (XDNA 1) system:
+Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
+
 ```text
-[Linux]  Kernel: 7.x.x
+[Linux]  Kernel: 7.x
 [Linux]  NPU: /dev/accel/accel0 with 5 columns
-[Linux]  NPU FW Version: 1.5.x
+[Linux]  NPU FW Version: 1.5.5.391
 [Linux]  amdxdna version: 0.10
 [Linux]  NPU platform: aie2
 ```
 
----
-
-## 💬 Running Models
-
-### List Available Models
+### Run & Serve
 
 ```bash
-./build/flm list
+# List models supported on the detected NPU platform
+./build-xrt/flm list
+
+# Interactive CLI chat (pulls lfm3:1.7b automatically if absent)
+./build-xrt/flm run lfm3:1.7b
+
+# OpenAI-compatible HTTP server
+./build-xrt/flm serve lfm3:1.7b --port 52625
 ```
 
-### Text Inference
+## Environment Variables
 
-```bash
-./build/flm run lfm3:1.7b
-```
+| Variable | Values / Default | Purpose |
+| --- | --- | --- |
+| `VELOCE_PLATFORM` / `FLM_FORCE_PLATFORM` | `aie2`, `aie2p`, `dev04` | Override detected NPU platform |
+| `FLM_MODEL_PATH` | default `~/.config/flm/models` | Directory for downloaded model weights |
+| `FLM_XCLBIN_PATH` | asset root path | Override directory containing `xclbins/` and `xclbins_aie2/` |
+| `LFM3_PREFILL` | `aie2` (on `aie2`), `mm+attn+swa` (on `aie2p`), `host` | Select LFM3 prefill backend |
+| `LFM3_PREFILL_MIN` | default `64` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
+| `LFM3_DECODE` | `host` (on `aie2`), `conv`, `full` (on `aie2p`) | Select LFM3 decode backend |
+| `LFM3_VERIFY` | `0` / `1` | Compare every AIE2 NPU linear projection against CPU FP32 reference |
+| `LFM3_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s |
+| `FLM_PREFILL_THREADS` | positive integer | Override OpenMP thread count for host CPU stages |
 
-### Vision, Audio & Multimodal
+## Architecture & Development
 
-For vision and audio-enabled models, media files can be passed via `/input` in interactive mode:
+- [docs/aie2-architecture.md](docs/aie2-architecture.md) — AIE2 16-core GEMM design, hardware constraints, verified benchmarks, and expansion roadmap
+- [aie2-kernels/gemm_bf16/README.md](aie2-kernels/gemm_bf16/README.md) — Reproducible MLIR-AIE / IRON overlay generator for `src/xclbins_aie2/`
+- [flm-dev-kit/README.md](flm-dev-kit/README.md) — Upstream engine and AIE2P kernel developer kit
 
-```bash
-# Vision-Language (LFM3-VL)
-./build/flm run lfm3-vl:1.7b
->>> /input path/to/image.png Describe what is in this image.
+## License
 
-# Audio (LFM3-Audio)
-./build/flm run lfm3-audio:1.7b
->>> /input path/to/audio.wav Summarize this recording.
-
-# Multimodal Omni (LFM3-Omni)
-./build/flm run lfm3-omni:1.7b
->>> /input path/to/image.png Describe this scene.
-```
-
-### Serve via API
-
-Start an OpenAI-compatible REST API server:
-
-```bash
-./build/flm serve lfm3:1.7b --port 52625
-```
-
----
-
-## ⚙️ Environment Variables
-
-| Variable | Description |
-| :--- | :--- |
-| `VELOCE_PLATFORM` / `FLM_FORCE_PLATFORM` | Override detected platform (`aie2`, `aie2p`, `dev04`). |
-| `FLM_MODEL_PATH` | Path to downloaded models directory (default: `~/.config/flm/models`). |
-| `LFM3_PREFILL` | Prefill backend override (`host`, `npu`). |
-| `LFM3_DECODE` | Decode backend override (`host`, `npu`). |
-
----
-
-## 📄 License & Attribution
-
-- Orchestration code, frontend interfaces, and CLI tools are licensed under the [MIT License](./LICENSE_RUNTIME.txt).
-- Binary kernel runtimes are subject to the [FastFlowLM NPU Binary License](./LICENSE_BINARY.txt).
-- Developer kit tools in [`flm-dev-kit/`](./flm-dev-kit/) are licensed under the [MIT License](./LICENSE_RUNTIME.txt).
-- Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM).
+- Runtime orchestration, CLI, REST server, and `flm-dev-kit/` sources: [LICENSE_RUNTIME.txt](LICENSE_RUNTIME.txt) (MIT)
+- Prebuilt NPU binaries and kernel packages: [LICENSE_BINARY.txt](LICENSE_BINARY.txt)
+- Third-party notices: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
