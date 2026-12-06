@@ -1,0 +1,622 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+#ifndef __FLM_AIE2_GEMM_HPP__
+#define __FLM_AIE2_GEMM_HPP__
+
+/// \file aie2_gemm.hpp
+/// \brief Model-agnostic 16-core AIE2 (NPU1) BF16->FP32 tiled GEMM engine.
+///
+/// Computes Y[M, N] = bf16(X[M, K] @ B[N, K]^T) for arbitrary M > 0 and K, N multiples of 512,
+/// decomposing matrices across up to five compiled NPU1 overlays in `xclbins_aie2/` with
+/// double-buffered asynchronous XRT execution and FP32 K-tile accumulation.
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+#if !defined(_WIN32) && !defined(FLM_USE_HRX) && !defined(FLM_AIE2_CPU_ONLY)
+#define FLM_AIE2_HAS_XRT 1
+#include <xrt/xrt_bo.h>
+#include <xrt/xrt_device.h>
+#include <xrt/xrt_kernel.h>
+#else
+#define FLM_AIE2_HAS_XRT 0
+#endif
+
+namespace flm {
+namespace aie2 {
+
+constexpr int kTileUnitK = 512;
+constexpr int kTileUnitN = 512;
+constexpr int kLargeTileK = 2048;
+constexpr int kLargeTileN = 2048;
+
+struct OverlayShape {
+    int M = 0;
+    int K = 0;
+    int N = 0;
+    double est_ms = 1.0;
+};
+
+struct TileJob {
+    int overlay_idx = -1;
+    int m0 = 0;
+    int m_valid = 0;
+    int k0 = 0;
+    int n0 = 0;
+    int k_len = 0;
+    int n_len = 0;
+};
+
+struct GemmStats {
+    uint64_t calls = 0;
+    uint64_t dispatches = 0;
+    double total_flops = 0.0;
+    double total_ms = 0.0;
+    double wait_ms = 0.0;
+    double prep_ms = 0.0;
+
+    void reset() {
+        calls = 0;
+        dispatches = 0;
+        total_flops = 0.0;
+        total_ms = 0.0;
+        wait_ms = 0.0;
+        prep_ms = 0.0;
+    }
+};
+
+/// \brief Canonical catalog of compiled 16-core AIE2 overlays.
+/// Index 0 (`128x512x512`) is the mandatory universal base tile; remaining entries are
+/// opportunistic high-throughput tiles loaded in priority order as hw_context slots permit.
+inline std::vector<OverlayShape> default_overlay_catalog() {
+    return {
+        {128, 512, 512, 0.148},
+        {256, 2048, 2048, 1.056},
+        {128, 2048, 2048, 0.594},
+        {256, 2048, 512, 0.368},
+        {256, 512, 2048, 0.370},
+    };
+}
+
+inline std::string overlay_stem(const OverlayShape& s) {
+    return "gemm_bf16_" + std::to_string(s.M) + "x" + std::to_string(s.K) + "x" + std::to_string(s.N);
+}
+
+inline uint16_t float_to_bf16_rne_scalar(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float bf16_to_float_scalar(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline void convert_fp32_to_bf16_row(uint16_t* dst, const float* src, int count) {
+    int i = 0;
+#if defined(__AVX512F__)
+    const __m512i bias_base = _mm512_set1_epi32(0x7FFF);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
+    const __m512i qnan_bit = _mm512_set1_epi32(0x0040);
+    for (; i + 16 <= count; i += 16) {
+        __m512i u = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+        __mmask16 is_nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, abs_mask), inf_bits);
+        __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), one);
+        __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(bias_base, lsb)), 16);
+        __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(u, 16), qnan_bit);
+        __m512i res = _mm512_mask_blend_epi32(is_nan, rounded, nan_val);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi32_epi16(res));
+    }
+#endif
+    for (; i < count; ++i) {
+        dst[i] = float_to_bf16_rne_scalar(src[i]);
+    }
+}
+
+inline void accum_fp32_row(float* dst, const float* src, int count) {
+    int i = 0;
+#if defined(__AVX512F__)
+    for (; i + 16 <= count; i += 16) {
+        __m512 a = _mm512_loadu_ps(dst + i);
+        __m512 b = _mm512_loadu_ps(src + i);
+        _mm512_storeu_ps(dst + i, _mm512_add_ps(a, b));
+    }
+#endif
+    for (; i < count; ++i) {
+        dst[i] += src[i];
+    }
+}
+
+/// \brief Pure deterministic tile planner: decomposes (M, K, N) into overlay dispatches.
+///
+/// Guarantees every output element (m, n) and every K coordinate is covered exactly once.
+/// Returns an empty vector if dimensions are unsupported or no valid tiling exists.
+inline std::vector<TileJob> plan_gemm_tiles(
+    int M, int K, int N, const std::vector<OverlayShape>& overlays) {
+    std::vector<TileJob> jobs;
+    if (M <= 0 || K <= 0 || N <= 0 || overlays.empty()) {
+        return jobs;
+    }
+    if ((K % kTileUnitK) != 0 || (N % kTileUnitN) != 0) {
+        return jobs;
+    }
+
+    bool has_m256 = false;
+    for (const auto& ov : overlays) {
+        if (ov.M >= 256) {
+            has_m256 = true;
+            break;
+        }
+    }
+
+    // Partition K and N into coarse 2048 blocks + 512 remainder blocks.
+    std::vector<std::pair<int, int>> k_blocks;
+    for (int k0 = 0; k0 < K;) {
+        const int kl = (K - k0 >= kLargeTileK) ? kLargeTileK : kTileUnitK;
+        k_blocks.emplace_back(k0, kl);
+        k0 += kl;
+    }
+    std::vector<std::pair<int, int>> n_blocks;
+    for (int n0 = 0; n0 < N;) {
+        const int nl = (N - n0 >= kLargeTileN) ? kLargeTileN : kTileUnitN;
+        n_blocks.emplace_back(n0, nl);
+        n0 += nl;
+    }
+
+    // Partition M into 256-row strips (when M > 128 and an M=256 overlay exists) and <=128-row tail.
+    for (int m0 = 0; m0 < M;) {
+        const int rem_m = M - m0;
+        const int strip_m = (has_m256 && rem_m > 128) ? std::min(256, rem_m) : std::min(128, rem_m);
+
+        std::vector<TileJob> strip_jobs;
+        for (const auto& [k0, k_blk] : k_blocks) {
+            for (const auto& [n0, n_blk] : n_blocks) {
+                int best_idx = -1;
+                double best_cost = std::numeric_limits<double>::infinity();
+                for (int oi = 0; oi < static_cast<int>(overlays.size()); ++oi) {
+                    const auto& ov = overlays[oi];
+                    if (ov.M <= 0 || ov.K <= 0 || ov.N <= 0) {
+                        continue;
+                    }
+                    if ((k_blk % ov.K) != 0 || (n_blk % ov.N) != 0) {
+                        continue;
+                    }
+                    const int m_iters = (strip_m + ov.M - 1) / ov.M;
+                    const int k_iters = k_blk / ov.K;
+                    const int n_iters = n_blk / ov.N;
+                    const double cost = static_cast<double>(m_iters * k_iters * n_iters) * ov.est_ms;
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_idx = oi;
+                    }
+                }
+                if (best_idx < 0) {
+                    return {};
+                }
+                const auto& ov = overlays[best_idx];
+                for (int dm = 0; dm < strip_m; dm += ov.M) {
+                    const int mv = std::min(ov.M, strip_m - dm);
+                    for (int dk = 0; dk < k_blk; dk += ov.K) {
+                        for (int dn = 0; dn < n_blk; dn += ov.N) {
+                            strip_jobs.push_back(TileJob{
+                                best_idx,
+                                m0 + dm,
+                                mv,
+                                k0 + dk,
+                                n0 + dn,
+                                ov.K,
+                                ov.N,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Group jobs within the strip by overlay_idx (preserving relative (m0, k0, n0) locality)
+        // so double-buffered execution runs consecutive jobs on the same overlay back-to-back.
+        std::stable_sort(strip_jobs.begin(), strip_jobs.end(),
+                         [](const TileJob& a, const TileJob& b) {
+                             return a.overlay_idx < b.overlay_idx;
+                         });
+        jobs.insert(jobs.end(), strip_jobs.begin(), strip_jobs.end());
+        m0 += strip_m;
+    }
+
+    return jobs;
+}
+
+/// \brief Callback filling a contiguous row-major BF16 weight tile B[n_tile, k_tile]
+/// corresponding to rows [n0, n0 + n_tile) and columns [k0, k0 + k_tile).
+using TileBFiller = std::function<void(uint16_t* dst, int n0, int k0, int n_tile, int k_tile)>;
+
+/// \brief Multi-overlay asynchronous 16-core AIE2 BF16->FP32 GEMM executor.
+class GemmEngine {
+public:
+    GemmEngine() = default;
+    ~GemmEngine() = default;
+
+    GemmEngine(const GemmEngine&) = delete;
+    GemmEngine& operator=(const GemmEngine&) = delete;
+
+    bool ready() const {
+        return !shapes_.empty();
+    }
+
+    size_t overlay_count() const {
+        return shapes_.size();
+    }
+
+    const std::vector<OverlayShape>& loaded_shapes() const {
+        return shapes_;
+    }
+
+    const GemmStats& stats() const {
+        return stats_;
+    }
+
+    void reset_stats() {
+        stats_.reset();
+    }
+
+    bool supports_dims(int M, int K, int N) const {
+        return ready() && M > 0 && K > 0 && N > 0 &&
+               (K % kTileUnitK) == 0 && (N % kTileUnitN) == 0;
+    }
+
+#if FLM_AIE2_HAS_XRT
+    /// \brief Initialize overlays from `overlay_dir` sharing an existing `xrt::device*`.
+    /// Returns true if at least the mandatory universal base tile (`128x512x512`) loaded.
+    bool init(xrt::device* shared_device, const std::string& overlay_dir, bool verbose = false) {
+        shapes_.clear();
+        overlays_.clear();
+        stats_.reset();
+        device_ = shared_device;
+        if (!device_ || overlay_dir.empty()) {
+            return false;
+        }
+
+        const auto catalog = default_overlay_catalog();
+        for (size_t i = 0; i < catalog.size(); ++i) {
+            const auto& shape = catalog[i];
+            const std::string stem = overlay_stem(shape);
+            const std::filesystem::path xclbin_p = std::filesystem::path(overlay_dir) / (stem + ".xclbin");
+            const std::filesystem::path insts_p = std::filesystem::path(overlay_dir) / (stem + ".bin");
+            if (!std::filesystem::exists(xclbin_p) || !std::filesystem::exists(insts_p)) {
+                if (i == 0) {
+                    return false;
+                }
+                continue;
+            }
+            try {
+                auto rt = std::make_unique<OverlayRuntime>();
+                rt->shape = shape;
+                if (!load_overlay(*rt, xclbin_p, insts_p)) {
+                    if (i == 0) {
+                        shapes_.clear();
+                        overlays_.clear();
+                        return false;
+                    }
+                    continue;
+                }
+                shapes_.push_back(shape);
+                overlays_.push_back(std::move(rt));
+            } catch (const std::exception& e) {
+                if (verbose) {
+                    std::fprintf(stderr, "[aie2_gemm] skipping optional overlay %s: %s\n",
+                                 stem.c_str(), e.what());
+                }
+                if (i == 0) {
+                    shapes_.clear();
+                    overlays_.clear();
+                    return false;
+                }
+            }
+        }
+        return !shapes_.empty();
+    }
+
+    /// \brief Compute Y[M, N] = bf16(X[M, K] @ B[N, K]^T) using caller-supplied tile filler.
+    bool gemm_bf16_tiled(int M,
+                         int K,
+                         int N,
+                         const uint16_t* X,
+                         int ldx,
+                         uint16_t* Y,
+                         int ldy,
+                         const TileBFiller& fill_b) {
+        if (!supports_dims(M, K, N) || !X || !Y || !fill_b) {
+            return false;
+        }
+        const auto t_start = std::chrono::steady_clock::now();
+        const std::vector<TileJob> jobs = plan_gemm_tiles(M, K, N, shapes_);
+        if (jobs.empty()) {
+            return false;
+        }
+
+        // Check whether any output coordinate receives contributions from >1 K-tile.
+        bool needs_k_accum = false;
+        for (const auto& j : jobs) {
+            if (j.k_len < K) {
+                needs_k_accum = true;
+                break;
+            }
+        }
+
+        if (needs_k_accum) {
+            const size_t total_out = static_cast<size_t>(M) * static_cast<size_t>(N);
+            if (accum_buf_.size() < total_out) {
+                accum_buf_.resize(total_out);
+            }
+            std::memset(accum_buf_.data(), 0, total_out * sizeof(float));
+        }
+
+        // Execute contiguous runs of jobs that share the same overlay with double-buffered overlap.
+        size_t i = 0;
+        while (i < jobs.size()) {
+            const int oi = jobs[i].overlay_idx;
+            size_t j = i + 1;
+            while (j < jobs.size() && jobs[j].overlay_idx == oi) {
+                ++j;
+            }
+            if (!run_overlay_batch(*overlays_[oi], jobs, i, j, X, ldx, Y, ldy, N, needs_k_accum, fill_b)) {
+                return false;
+            }
+            i = j;
+        }
+
+        if (needs_k_accum) {
+            for (int r = 0; r < M; ++r) {
+                convert_fp32_to_bf16_row(Y + static_cast<size_t>(r) * ldy,
+                                         accum_buf_.data() + static_cast<size_t>(r) * N, N);
+            }
+        }
+
+        const auto t_end = std::chrono::steady_clock::now();
+        stats_.calls += 1;
+        stats_.dispatches += jobs.size();
+        stats_.total_flops += 2.0 * static_cast<double>(M) * static_cast<double>(K) * static_cast<double>(N);
+        stats_.total_ms += std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        return true;
+    }
+
+    /// \brief Dense BF16 convenience wrapper: Y[M, N] = bf16(X[M, K] @ B[N, K]^T).
+    bool gemm_bf16(int M,
+                   int K,
+                   int N,
+                   const uint16_t* X,
+                   int ldx,
+                   const uint16_t* B,
+                   int ldb,
+                   uint16_t* Y,
+                   int ldy) {
+        if (!B) {
+            return false;
+        }
+        return gemm_bf16_tiled(
+            M, K, N, X, ldx, Y, ldy,
+            [B, ldb](uint16_t* dst, int n0, int k0, int n_tile, int k_tile) {
+                for (int r = 0; r < n_tile; ++r) {
+                    std::memcpy(dst + static_cast<size_t>(r) * k_tile,
+                                B + static_cast<size_t>(n0 + r) * ldb + k0,
+                                static_cast<size_t>(k_tile) * sizeof(uint16_t));
+                }
+            });
+    }
+
+private:
+    struct OverlayRuntime {
+        OverlayShape shape;
+        xrt::hw_context hw_ctx;
+        xrt::kernel kernel;
+        xrt::bo instr_bo;
+        uint32_t ninstr = 0;
+        xrt::bo a_bo[2];
+        xrt::bo b_bo[2];
+        xrt::bo c_bo[2];
+        uint16_t* a_map[2] = {nullptr, nullptr};
+        uint16_t* b_map[2] = {nullptr, nullptr};
+        float* c_map[2] = {nullptr, nullptr};
+        xrt::run run[2];
+    };
+
+    bool load_overlay(OverlayRuntime& rt,
+                      const std::filesystem::path& xclbin_p,
+                      const std::filesystem::path& insts_p) {
+        std::ifstream ifs(insts_p, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        const std::streamsize insts_bytes = ifs.tellg();
+        if (insts_bytes <= 0 || (insts_bytes % 4) != 0) {
+            return false;
+        }
+        ifs.seekg(0, std::ios::beg);
+        std::vector<uint32_t> insts(static_cast<size_t>(insts_bytes / 4));
+        if (!ifs.read(reinterpret_cast<char*>(insts.data()), insts_bytes)) {
+            return false;
+        }
+
+        xrt::xclbin xb(xclbin_p.string());
+        const auto uuid = device_->register_xclbin(xb);
+        rt.hw_ctx = xrt::hw_context(*device_, uuid);
+        rt.kernel = xrt::kernel(rt.hw_ctx, "MLIR_AIE");
+        rt.ninstr = static_cast<uint32_t>(insts.size());
+
+        rt.instr_bo = xrt::bo(*device_, static_cast<size_t>(insts_bytes),
+                              xrt::bo::flags::cacheable, rt.kernel.group_id(1));
+        std::memcpy(rt.instr_bo.map<void*>(), insts.data(), static_cast<size_t>(insts_bytes));
+        rt.instr_bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        const size_t a_bytes = static_cast<size_t>(rt.shape.M) * rt.shape.K * sizeof(uint16_t);
+        const size_t b_bytes = static_cast<size_t>(rt.shape.N) * rt.shape.K * sizeof(uint16_t);
+        const size_t c_bytes = static_cast<size_t>(rt.shape.M) * rt.shape.N * sizeof(float);
+
+        for (int s = 0; s < 2; ++s) {
+            rt.a_bo[s] = xrt::bo(*device_, a_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(3));
+            rt.b_bo[s] = xrt::bo(*device_, b_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(4));
+            rt.c_bo[s] = xrt::bo(*device_, c_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(5));
+            rt.a_map[s] = rt.a_bo[s].map<uint16_t*>();
+            rt.b_map[s] = rt.b_bo[s].map<uint16_t*>();
+            rt.c_map[s] = rt.c_bo[s].map<float*>();
+
+            rt.run[s] = xrt::run(rt.kernel);
+            rt.run[s].set_arg(0, uint32_t{3});
+            rt.run[s].set_arg(1, rt.instr_bo);
+            rt.run[s].set_arg(2, rt.ninstr);
+            rt.run[s].set_arg(3, rt.a_bo[s]);
+            rt.run[s].set_arg(4, rt.b_bo[s]);
+            rt.run[s].set_arg(5, rt.c_bo[s]);
+        }
+        return true;
+    }
+
+    void prepare_slot(OverlayRuntime& rt,
+                      int slot,
+                      const TileJob& job,
+                      int loaded_m0[2],
+                      int loaded_mv[2],
+                      int loaded_k0[2],
+                      const uint16_t* X,
+                      int ldx,
+                      const TileBFiller& fill_b) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (loaded_m0[slot] != job.m0 || loaded_mv[slot] != job.m_valid || loaded_k0[slot] != job.k0) {
+            uint16_t* a_dst = rt.a_map[slot];
+            for (int r = 0; r < job.m_valid; ++r) {
+                std::memcpy(a_dst + static_cast<size_t>(r) * job.k_len,
+                            X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
+                            static_cast<size_t>(job.k_len) * sizeof(uint16_t));
+            }
+            if (job.m_valid < rt.shape.M) {
+                std::memset(a_dst + static_cast<size_t>(job.m_valid) * job.k_len,
+                            0,
+                            static_cast<size_t>(rt.shape.M - job.m_valid) * job.k_len * sizeof(uint16_t));
+            }
+            rt.a_bo[slot].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            loaded_m0[slot] = job.m0;
+            loaded_mv[slot] = job.m_valid;
+            loaded_k0[slot] = job.k0;
+        }
+
+        fill_b(rt.b_map[slot], job.n0, job.k0, job.n_len, job.k_len);
+        rt.b_bo[slot].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        const auto t1 = std::chrono::steady_clock::now();
+        stats_.prep_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    bool run_overlay_batch(OverlayRuntime& rt,
+                           const std::vector<TileJob>& jobs,
+                           size_t begin,
+                           size_t end,
+                           const uint16_t* X,
+                           int ldx,
+                           uint16_t* Y,
+                           int ldy,
+                           int N_total,
+                           bool needs_k_accum,
+                           const TileBFiller& fill_b) {
+        int loaded_m0[2] = {-1, -1};
+        int loaded_mv[2] = {-1, -1};
+        int loaded_k0[2] = {-1, -1};
+
+        prepare_slot(rt, 0, jobs[begin], loaded_m0, loaded_mv, loaded_k0, X, ldx, fill_b);
+        rt.run[0].start();
+
+        for (size_t idx = begin; idx < end; ++idx) {
+            const int cur = static_cast<int>((idx - begin) & 1u);
+            const int nxt = cur ^ 1;
+            const bool has_next = (idx + 1 < end);
+
+            if (has_next) {
+                prepare_slot(rt, nxt, jobs[idx + 1], loaded_m0, loaded_mv, loaded_k0, X, ldx, fill_b);
+            }
+
+            const auto tw0 = std::chrono::steady_clock::now();
+            const ert_cmd_state state = rt.run[cur].wait();
+            const auto tw1 = std::chrono::steady_clock::now();
+            stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+            if (state != ERT_CMD_STATE_COMPLETED) {
+                std::fprintf(stderr, "[aie2_gemm] XRT execution failed (overlay %dx%dx%d, state=%d)\n",
+                             rt.shape.M, rt.shape.K, rt.shape.N, static_cast<int>(state));
+                return false;
+            }
+
+            if (has_next) {
+                rt.run[nxt].start();
+            }
+
+            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+            const float* c_src = rt.c_map[cur];
+            const TileJob& job = jobs[idx];
+
+            if (needs_k_accum) {
+                for (int r = 0; r < job.m_valid; ++r) {
+                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                   c_src + static_cast<size_t>(r) * job.n_len,
+                                   job.n_len);
+                }
+            } else {
+                for (int r = 0; r < job.m_valid; ++r) {
+                    convert_fp32_to_bf16_row(Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
+                                             c_src + static_cast<size_t>(r) * job.n_len,
+                                             job.n_len);
+                }
+            }
+        }
+        return true;
+    }
+
+    xrt::device* device_ = nullptr;
+    std::vector<std::unique_ptr<OverlayRuntime>> overlays_;
+    std::vector<float> accum_buf_;
+#else
+    template <typename DeviceT>
+    bool init(DeviceT*, const std::string&, bool = false) {
+        return false;
+    }
+
+    bool gemm_bf16_tiled(int, int, int, const uint16_t*, int, uint16_t*, int, const TileBFiller&) {
+        return false;
+    }
+
+    bool gemm_bf16(int, int, int, const uint16_t*, int, const uint16_t*, int, uint16_t*, int) {
+        return false;
+    }
+#endif
+
+private:
+    std::vector<OverlayShape> shapes_;
+    GemmStats stats_;
+};
+
+} // namespace aie2
+} // namespace flm
+
+#endif // __FLM_AIE2_GEMM_HPP__

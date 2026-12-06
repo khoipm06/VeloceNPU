@@ -409,3 +409,18 @@ jobs:
           cmake -S src/test/think_filter -B build-think-filter -DCMAKE_BUILD_TYPE=Release
           cmake --build build-think-filter -j"$(nproc)"
           ctest --test-dir build-think-filter --output-on-failure
+
+  # AIE2 tiled GEMM planner, BF16 RNE conversion, and shipped overlay integrity (flm-dev-kit/FLM_DLL/include/modules/aie2_gemm.hpp).
+  # CPU-only on hosted runners; live /dev/accel/accel0 tests enable with -DFLM_TEST_ENABLE_XRT=ON.
+  aie2-gemm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the aie2_gemm test
+        run: |
+          cmake -S src/test/aie2_gemm -B build-aie2-gemm -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-aie2-gemm -j"$(nproc)"
+          ctest --test-dir build-aie2-gemm --output-on-failure

@@ -1,0 +1,302 @@
+/// \file test_aie2_gemm.cpp
+/// \brief Unit tests for flm::aie2::plan_gemm_tiles, BF16 RNE conversion, and live NPU1 silicon GEMM.
+
+#include "modules/aie2_gemm.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace flm::aie2;
+
+int g_failures = 0;
+
+void check_true(bool cond, const std::string& label) {
+    if (!cond) {
+        std::cerr << "FAIL [" << label << "]\n";
+        ++g_failures;
+    }
+}
+
+void verify_exact_coverage(int M, int K, int N, const std::vector<OverlayShape>& overlays, const std::string& tag) {
+    const auto jobs = plan_gemm_tiles(M, K, N, overlays);
+    check_true(!jobs.empty(), tag + ": non-empty plan");
+    if (jobs.empty()) {
+        return;
+    }
+
+    const int kb = K / kTileUnitK;
+    const int nb = N / kTileUnitN;
+    std::vector<int> cover(static_cast<size_t>(M) * kb * nb, 0);
+
+    for (const auto& j : jobs) {
+        check_true(j.overlay_idx >= 0 && j.overlay_idx < static_cast<int>(overlays.size()), tag + ": valid overlay_idx");
+        const auto& ov = overlays[j.overlay_idx];
+        check_true(j.m_valid > 0 && j.m_valid <= ov.M, tag + ": valid m_valid");
+        check_true(j.m0 >= 0 && j.m0 + j.m_valid <= M, tag + ": valid m range");
+        check_true(j.k_len == ov.K && j.k0 >= 0 && j.k0 + j.k_len <= K && (j.k0 % kTileUnitK) == 0, tag + ": valid k range");
+        check_true(j.n_len == ov.N && j.n0 >= 0 && j.n0 + j.n_len <= N && (j.n0 % kTileUnitN) == 0, tag + ": valid n range");
+
+        for (int m = j.m0; m < j.m0 + j.m_valid; ++m) {
+            for (int k = j.k0 / kTileUnitK; k < (j.k0 + j.k_len) / kTileUnitK; ++k) {
+                for (int n = j.n0 / kTileUnitN; n < (j.n0 + j.n_len) / kTileUnitN; ++n) {
+                    cover[(static_cast<size_t>(m) * kb + k) * nb + n] += 1;
+                }
+            }
+        }
+    }
+
+    bool all_once = true;
+    for (int c : cover) {
+        if (c != 1) {
+            all_once = false;
+            break;
+        }
+    }
+    check_true(all_once, tag + ": every (m, k_blk, n_blk) covered exactly once");
+}
+
+void test_tile_planner() {
+    const auto full_catalog = default_overlay_catalog();
+    const std::vector<int> ms = {1, 63, 64, 128, 129, 200, 256, 300, 384, 512};
+    const std::vector<std::pair<int, int>> kns = {
+        {512, 512},
+        {2048, 512},
+        {2048, 2048},
+        {2048, 6144},
+        {2048, 7680},
+        {7680, 2048},
+        {7680, 7680},
+        {4096, 14336},
+    };
+
+    for (int m : ms) {
+        for (const auto& [k, n] : kns) {
+            const std::string tag = "full_" + std::to_string(m) + "x" + std::to_string(k) + "x" + std::to_string(n);
+            verify_exact_coverage(m, k, n, full_catalog, tag);
+        }
+    }
+
+    // Graceful degradation: only base 128x512x512 overlay available.
+    const std::vector<OverlayShape> base_only = {full_catalog[0]};
+    verify_exact_coverage(73, 2048, 7680, base_only, "base_only_73x2048x7680");
+    verify_exact_coverage(256, 7680, 2048, base_only, "base_only_256x7680x2048");
+
+    // Verify fast-path selection on full catalog: 256x2048x2048 must dispatch 1 job!
+    const auto single_large = plan_gemm_tiles(256, 2048, 2048, full_catalog);
+    check_true(single_large.size() == 1 && full_catalog[single_large[0].overlay_idx].M == 256 &&
+                   full_catalog[single_large[0].overlay_idx].K == 2048 &&
+                   full_catalog[single_large[0].overlay_idx].N == 2048,
+               "256x2048x2048 picks 1x 256x2048x2048 overlay");
+
+    // 128x2048x2048 must prefer 128x2048x2048 over 256x2048x2048!
+    const auto single_128 = plan_gemm_tiles(128, 2048, 2048, full_catalog);
+    check_true(single_128.size() == 1 && full_catalog[single_128[0].overlay_idx].M == 128,
+               "128x2048x2048 picks 1x 128x2048x2048 overlay");
+
+    // 256x7680x2048 (LFM3 down_proj) must dispatch 6 jobs (3x 256x2048x2048 + 3x 256x512x2048).
+    const auto lfm3_down = plan_gemm_tiles(256, 7680, 2048, full_catalog);
+    check_true(lfm3_down.size() == 6, "256x7680x2048 dispatches 6 jobs");
+
+    // Invalid inputs must return empty plans.
+    check_true(plan_gemm_tiles(0, 2048, 2048, full_catalog).empty(), "reject M=0");
+    check_true(plan_gemm_tiles(128, 500, 512, full_catalog).empty(), "reject K%512!=0");
+    check_true(plan_gemm_tiles(128, 512, 700, full_catalog).empty(), "reject N%512!=0");
+    check_true(plan_gemm_tiles(128, 512, 512, {}).empty(), "reject empty overlays");
+}
+
+void test_bf16_conversion_and_accum() {
+    std::vector<float> vals = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1.5f, -3.25f, 1e-38f, 3.38953139e38f,
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(),
+    };
+    // Add tie-to-even boundary cases.
+    for (int i = 0; i < 64; ++i) {
+        uint32_t bits = 0x3F800000u + (static_cast<uint32_t>(i) << 15);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        vals.push_back(f);
+        vals.push_back(-f);
+    }
+
+    for (int count : {0, 1, 7, 15, 16, 17, 31, 32, 33, static_cast<int>(vals.size())}) {
+        std::vector<uint16_t> got(static_cast<size_t>(count), 0);
+        convert_fp32_to_bf16_row(got.data(), vals.data(), count);
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            const uint16_t ref = float_to_bf16_rne_scalar(vals[i]);
+            if (std::isnan(vals[i])) {
+                if ((got[i] & 0x7FFFu) <= 0x7F80u) ok = false;
+            } else if (got[i] != ref) {
+                ok = false;
+            }
+        }
+        check_true(ok, "convert_fp32_to_bf16_row count=" + std::to_string(count));
+    }
+
+    std::vector<float> dst(37, 1.25f);
+    std::vector<float> add(37, -0.5f);
+    accum_fp32_row(dst.data(), add.data(), 37);
+    bool acc_ok = true;
+    for (float v : dst) {
+        if (std::fabs(v - 0.75f) > 1e-6f) acc_ok = false;
+    }
+    check_true(acc_ok, "accum_fp32_row count=37");
+}
+
+void test_shipped_overlays_present() {
+    const std::filesystem::path dir(FLM_TEST_XCLBINS_AIE2_DIR);
+    check_true(std::filesystem::is_directory(dir), "src/xclbins_aie2 directory exists");
+    for (const auto& shape : default_overlay_catalog()) {
+        const std::string stem = overlay_stem(shape);
+        const auto xp = dir / (stem + ".xclbin");
+        const auto bp = dir / (stem + ".bin");
+        check_true(std::filesystem::exists(xp) && std::filesystem::file_size(xp) > 1024,
+                   "overlay xclbin exists: " + stem);
+        check_true(std::filesystem::exists(bp) && std::filesystem::file_size(bp) > 0 &&
+                       (std::filesystem::file_size(bp) % 4) == 0,
+                   "overlay bin valid: " + stem);
+    }
+}
+
+#if FLM_AIE2_HAS_XRT
+int64_t read_npu_active_ms() {
+    std::ifstream f("/sys/class/accel/accel0/device/power/runtime_active_time");
+    int64_t v = -1;
+    if (f >> v) return v;
+    return -1;
+}
+
+void verify_silicon_shape(GemmEngine& eng, int M, int K, int N, int extra_ldx = 0, int extra_ldy = 0) {
+    const int ldx = K + extra_ldx;
+    const int ldy = N + extra_ldy;
+    std::mt19937 rng(42 + M * 13 + K * 7 + N);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    std::vector<uint16_t> X(static_cast<size_t>(M) * ldx, 0x7E00);
+    std::vector<uint16_t> B(static_cast<size_t>(N) * K, 0);
+    const uint16_t kCanary = 0xBEEF;
+    std::vector<uint16_t> Y(static_cast<size_t>(M) * ldy, kCanary);
+
+    for (int r = 0; r < M; ++r) {
+        for (int c = 0; c < K; ++c) {
+            X[static_cast<size_t>(r) * ldx + c] = float_to_bf16_rne_scalar(dist(rng));
+        }
+    }
+    for (int r = 0; r < N; ++r) {
+        for (int c = 0; c < K; ++c) {
+            B[static_cast<size_t>(r) * K + c] = float_to_bf16_rne_scalar(dist(rng));
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = eng.gemm_bf16(M, K, N, X.data(), ldx, B.data(), K, Y.data(), ldy);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const std::string tag = "silicon_" + std::to_string(M) + "x" + std::to_string(K) + "x" + std::to_string(N);
+    check_true(ok, tag + ": gemm_bf16 returned true");
+    if (!ok) return;
+
+    // Verify stride padding was untouched.
+    if (extra_ldy > 0) {
+        bool canary_ok = true;
+        for (int r = 0; r < M; ++r) {
+            for (int c = N; c < ldy; ++c) {
+                if (Y[static_cast<size_t>(r) * ldy + c] != kCanary) canary_ok = false;
+            }
+        }
+        check_true(canary_ok, tag + ": ldy stride canary untouched");
+    }
+
+    // Spot-check up to 16 rows (all rows if M <= 16, strided otherwise) against exact FP32 reference.
+    const int step = std::max(1, M / 16);
+    double dot = 0.0, n_npu = 0.0, n_ref = 0.0;
+    double max_abs = 0.0;
+    size_t checked = 0, exact = 0;
+    for (int r = 0; r < M; r += step) {
+        for (int n = 0; n < N; ++n) {
+            float ref_f = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                ref_f += bf16_to_float_scalar(X[static_cast<size_t>(r) * ldx + k]) *
+                         bf16_to_float_scalar(B[static_cast<size_t>(n) * K + k]);
+            }
+            const uint16_t ref_bf = float_to_bf16_rne_scalar(ref_f);
+            const uint16_t npu_bf = Y[static_cast<size_t>(r) * ldy + n];
+            const double a = static_cast<double>(bf16_to_float_scalar(npu_bf));
+            const double b = static_cast<double>(bf16_to_float_scalar(ref_bf));
+            dot += a * b;
+            n_npu += a * a;
+            n_ref += b * b;
+            max_abs = std::max(max_abs, std::fabs(a - b));
+            if (npu_bf == ref_bf) ++exact;
+            ++checked;
+        }
+    }
+    const double cosine = dot / (std::sqrt(n_npu * n_ref) + 1e-30);
+    const double exact_pct = 100.0 * static_cast<double>(exact) / static_cast<double>(checked);
+    const double gflops = (2.0 * M * K * N) / (ms * 1e-3) / 1e9;
+    std::cout << "  " << tag << ": " << ms << " ms (" << gflops << " GFLOP/s), cosine="
+              << cosine << ", max_abs=" << max_abs << ", bf16_exact=" << exact_pct << "%\n";
+    check_true(cosine >= 0.99995, tag + ": cosine >= 0.99995");
+    check_true(exact_pct >= 99.0, tag + ": bf16_exact >= 99.0%");
+}
+
+void test_live_silicon() {
+    if (!std::filesystem::exists("/dev/accel/accel0")) {
+        std::cout << "  [skip] /dev/accel/accel0 not present\n";
+        return;
+    }
+    xrt::device dev(0);
+    GemmEngine eng;
+    const bool inited = eng.init(&dev, FLM_TEST_XCLBINS_AIE2_DIR, true);
+    check_true(inited && eng.ready(), "GemmEngine::init succeeded on /dev/accel/accel0");
+    if (!inited) return;
+    std::cout << "Loaded " << eng.overlay_count() << " AIE2 GEMM overlays on /dev/accel/accel0\n";
+    check_true(eng.overlay_count() == 5, "all 5 overlays loaded");
+
+    const int64_t active_before = read_npu_active_ms();
+    verify_silicon_shape(eng, 73, 2048, 512, 16, 16);
+    verify_silicon_shape(eng, 128, 2048, 6144);
+    verify_silicon_shape(eng, 200, 7680, 2048);
+    verify_silicon_shape(eng, 256, 2048, 7680);
+    verify_silicon_shape(eng, 256, 7680, 2048);
+    verify_silicon_shape(eng, 384, 2048, 2048);
+    const int64_t active_after = read_npu_active_ms();
+
+    if (active_before >= 0 && active_after >= 0) {
+        std::cout << "  NPU runtime_active_time delta: " << (active_after - active_before) << " ms\n";
+        check_true(active_after > active_before, "NPU runtime_active_time increased during GEMM");
+    }
+    const auto& st = eng.stats();
+    std::cout << "  Engine stats: calls=" << st.calls << ", dispatches=" << st.dispatches
+              << ", total_ms=" << st.total_ms << ", wait_ms=" << st.wait_ms
+              << ", prep_ms=" << st.prep_ms << "\n";
+}
+#endif
+
+} // namespace
+
+int main() {
+    test_tile_planner();
+    test_bf16_conversion_and_accum();
+    test_shipped_overlays_present();
+#if FLM_AIE2_HAS_XRT
+    test_live_silicon();
+#endif
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "test_aie2_gemm: all checks passed\n";
+    return EXIT_SUCCESS;
+}

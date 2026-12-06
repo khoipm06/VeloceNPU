@@ -8,7 +8,7 @@ Each task corresponds to one atomic git commit.
   - Verify: `python3 .github/script/ci/check_internal_refs.py` passes.
 - [x] **T010**: Add reproducible 16-core AIE2 BF16->FP32 GEMM builder (`aie2-kernels/gemm_bf16/`) and compile/verify the 5 overlays into `src/xclbins_aie2/`.
   - Verify: Every compiled `.xclbin`/`.bin` pair executes on `/dev/accel/accel0` with cosine >= `0.99999` vs FP32 reference.
-- [ ] **T011**: Implement reusable `flm-dev-kit/FLM_DLL/include/modules/aie2_gemm.hpp` and standalone unit/silicon test suite `src/test/aie2_gemm/` wired into `.github/workflows/cpu-tests.yml`.
+- [x] **T011**: Implement reusable `flm-dev-kit/FLM_DLL/include/modules/aie2_gemm.hpp` and standalone unit/silicon test suite `src/test/aie2_gemm/` wired into `.github/workflows/cpu-tests.yml`.
   - Verify: CPU planner tests pass via `ctest` and real silicon tests pass on `/dev/accel/accel0` across all LFM3 shapes with cosine >= `0.99999`.
 - [ ] **T012**: Integrate `aie2_gemm` natively inside `flm-dev-kit/FLM_DLL/detail/lfm3_npu/` (prefill linear projections, AVX-512 submatrix Q4->BF16 dequant, `LFM3_VERIFY`/`LFM3_PROFILE`, `lfm3_engine_run --aie2`).
   - Verify: `liblfm3_npu.so` and `lfm3_engine_run` compile cleanly on XRT and `liblfm3_npu.so` compiles cleanly under `FLM_USE_HRX=1`; `devkit_check.py` passes.
