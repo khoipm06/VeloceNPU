@@ -420,8 +420,11 @@ void AutoModel::_shared_initialize_legacy_npu(bool enable_preemption) {
         header_print("ERROR", "NPU device instance is nullptr");
         exit(1);
     }
+    const npu_device dev_gen = (utils::get_device() == utils::npu_platform::aie2)
+        ? npu_device::device_npu1
+        : npu_device::device_npu2;
     this->npu = std::make_unique<npu_xclbin_manager>(
-        npu_device::device_npu2, this->npu_device_inst, enable_preemption);
+        dev_gen, this->npu_device_inst, enable_preemption);
     this->enable_preemption = enable_preemption;
 }
 

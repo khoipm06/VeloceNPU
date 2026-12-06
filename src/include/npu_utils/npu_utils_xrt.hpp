@@ -603,6 +603,14 @@ public:
         return this->enable_preemption;
     }
 
+    inline npu_device get_device_gen() const {
+        return this->npu_gen;
+    }
+
+    inline xrt::device* get_device() const {
+        return this->device;
+    }
+
     #ifndef __WINDOWS__
     ///@brief print the npu information
     ///@note The function will print the npu version, clock frequency, column count, row count, core info, mem info, shim info.
