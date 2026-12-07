@@ -22,7 +22,7 @@
 - Writes to `<output>.tmp.<pid>` and atomically renames to `<output>` upon flush.
 
 ### 3. ABI-Safe Multimodal Payload & AIE2-Accelerated Encoders (`lfm3_multimodal_payload.hpp`, `lfm3_vision.hpp`, `lfm3_audio.hpp`)
-- Define `lfm3_multimodal_payload_t` (with `kMagic`, `image_token_id`, `audio_token_id`, `images`, `audios`) passed via the existing `void* payload` parameter of `lfm3_npu::prefill()`. Zero ABI or vtable changes to `lfm3_npu.hpp`.
+- Define `flm::lfm3::MultimodalPayload` (with `kMagic`, `image_token_id`, `audio_token_id`, `images`, `audios`) passed via the existing `void* payload` parameter of `lfm3_npu::prefill()`. Zero ABI or vtable changes to `lfm3_npu.hpp`.
 - **Vision Encoder (`Lfm3VisionEncoder`)**:
   - Patchifier BF16 matmul `[N, 1536] -> [N, 1024]` + `RMSNorm(1024, eps=1e-5)`.
   - 2D axial RoPE (`head_dim=64, spatial_dim=32, theta=1e6`, merge-block `(h, w)` layout).
