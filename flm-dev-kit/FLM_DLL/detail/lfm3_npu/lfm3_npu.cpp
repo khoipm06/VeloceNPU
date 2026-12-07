@@ -9,6 +9,71 @@
 
 using namespace lfm3_cpu;
 
+namespace {
+
+template <class Caches>
+void host_kv_zero(Caches& kv_caches, const kv_row_layout& l, size_t from, size_t to, const std::vector<bool>* attn) {
+    if (!l.valid() || to <= from) return;
+    const size_t rows = to - from;
+    for (size_t i = 0; i < kv_caches.size(); i++) {
+        if (!kv_rows_layer(attn, i)) continue;
+        bf16* kv = kv_caches[i].data();
+        if (l.striped) {
+            const size_t stride = l.stride();
+            for (size_t plane : {size_t(0), l.k47, l.v03, l.v47}) {
+                std::memset(kv + plane + from * stride, 0, rows * stride * sizeof(bf16));
+            }
+        } else {
+            std::memset(kv + from * l.DK, 0, rows * l.DK * sizeof(bf16));
+            std::memset(kv + l.v_offset + from * l.DV, 0, rows * l.DV * sizeof(bf16));
+        }
+    }
+}
+
+template <class Caches>
+int host_kv_read(hybrid_engine_state& st, Caches& kv_caches, const kv_row_layout& l, int length, int kv_from,
+                 int general_token_idx, const std::vector<bool>* attn) {
+    if (!l.valid()) return -1;
+    kv_from = std::clamp(kv_from, 0, length);
+    const size_t rows = static_cast<size_t>(length - kv_from);
+    const size_t layers = kv_caches.size();
+    st.state.assign(layers, buffer<bf16>());
+    st.kv_k.resize(layers);
+    st.kv_v.resize(layers);
+    for (size_t i = 0; i < layers; i++) {
+        if (rows == 0 || !kv_rows_layer(attn, i)) {
+            st.kv_k[i] = buffer<bf16>();
+            st.kv_v[i] = buffer<bf16>();
+            continue;
+        }
+        if (st.kv_k[i].size() != rows * l.DK) st.kv_k[i] = buffer<bf16>(rows * l.DK);
+        if (st.kv_v[i].size() != rows * l.DV) st.kv_v[i] = buffer<bf16>(rows * l.DV);
+        kv_rows_copy(kv_caches[i].data(), l, static_cast<size_t>(kv_from), rows,
+                     st.kv_k[i].data(), st.kv_v[i].data(), true);
+    }
+    st.filled = true;
+    st.context_length = length;
+    st.kv_from = kv_from;
+    st.general_token_idx = general_token_idx >= 0 ? general_token_idx : length;
+    return length;
+}
+
+template <class Caches>
+int host_kv_write(const hybrid_engine_state& st, Caches& kv_caches, const kv_row_layout& l, size_t max_length,
+                  const std::vector<bool>* attn) {
+    if (!kv_rows_fits(st, kv_caches, l, max_length, attn)) return -1;
+    const size_t rows = static_cast<size_t>(st.context_length - st.kv_from);
+    if (rows == 0) return st.context_length;
+    for (size_t i = 0; i < kv_caches.size(); i++) {
+        if (!kv_rows_layer(attn, i)) continue;
+        kv_rows_copy(kv_caches[i].data(), l, static_cast<size_t>(st.kv_from), rows,
+                     const_cast<bf16*>(st.kv_k[i].data()), const_cast<bf16*>(st.kv_v[i].data()), false);
+    }
+    return st.context_length;
+}
+
+} // namespace
+
 lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L)
     : config(config), npu(npu_instance) {
     this->desc.build(config);
@@ -560,9 +625,13 @@ void lfm3_npu::Impl::clear_context() {
     conv_state = conv_where::host;
     for (auto& h : conv_hist) h.memset((bf16)0.0f);
     // a cleared context must look like a fresh engine: zero the K/V rows what earlier requests left behind
-    if (kv_on_device() && dirty_rows > 0) {
-        kv_to_dev();
-        kv_rows_zero(kv_cache, kv_layout(), 0, dirty_rows, &attn_mask);
+    if (dirty_rows > 0) {
+        if (kv_on_device()) {
+            kv_to_dev();
+            kv_rows_zero(kv_cache, kv_layout(), 0, dirty_rows, &attn_mask);
+        } else {
+            host_kv_zero(kv_cache, kv_layout(), 0, dirty_rows, &attn_mask);
+        }
     }
     dirty_rows = 0;
     std::fill(kv_owner.begin(), kv_owner.end(), 0);
@@ -656,17 +725,20 @@ kv_row_layout lfm3_npu::Impl::kv_layout() const {
 }
 
 std::unique_ptr<hybrid_engine_state> lfm3_npu::Impl::new_state() {
-    if (!kv_on_device()) return nullptr;       // the shared row helpers sync device buffers
     const size_t conv_layers = desc.num_conv_layers();
     return kv_rows_new_state(desc.num_attn_layers(), kv_layout(), conv_layers * (size_t)(desc.conv_kernel - 1) * desc.D * sizeof(bf16));
 }
 
 int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
-    if (!kv_on_device()) return -1;
     header_print_r("FLM", "Reading state at context length " + std::to_string(ctx) + ", K/V rows from " + std::to_string(kv_from));
     ensure_conv_host();                        // the conv history lives in the device ring after NPU decode steps
-    kv_to_dev();                               // rows the host wrote since the last sync reach the device; the helpers read the device copy
-    const int length = kv_rows_read(state, kv_cache, kv_layout(), ctx, kv_from, -1, &attn_mask);
+    int length = -1;
+    if (kv_on_device()) {
+        kv_to_dev();                           // rows the host wrote since the last sync reach the device; the helpers read the device copy
+        length = kv_rows_read(state, kv_cache, kv_layout(), ctx, kv_from, -1, &attn_mask);
+    } else {
+        length = host_kv_read(state, kv_cache, kv_layout(), ctx, kv_from, -1, &attn_mask);
+    }
     if (length < 0) return -1;
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
         if (attn_mask[i]) continue;
@@ -678,20 +750,26 @@ int lfm3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from) {
 }
 
 int lfm3_npu::Impl::write_state_kv(const hybrid_engine_state& state) {
-    if (!kv_on_device()) return -1;
-    kv_to_dev();
-    return kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
+    if (kv_on_device()) {
+        kv_to_dev();
+        return kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
+    }
+    return host_kv_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask);
 }
 
 int lfm3_npu::Impl::write_state(const hybrid_engine_state& state) {
-    if (!kv_on_device()) return -1;
     // check the conv blobs before anything is written
     bool ok = state.state.size() == kv_cache.size();
     for (uint32_t i = 0; ok && i < desc.num_hidden_layers; i++) {
         if (!attn_mask[i] && state.state[i].size() != conv_hist[conv_index[i]].size()) ok = false;
     }
-    kv_to_dev();
-    const int length = ok ? kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask) : -1;
+    int length = -1;
+    if (kv_on_device()) {
+        kv_to_dev();
+        length = ok ? kv_rows_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask) : -1;
+    } else {
+        length = ok ? host_kv_write(state, kv_cache, kv_layout(), MAX_L, &attn_mask) : -1;
+    }
     if (length < 0) {
         header_print_r("FLM", "No valid state to write");
         return -1;
@@ -704,7 +782,11 @@ int lfm3_npu::Impl::write_state(const hybrid_engine_state& state) {
     }
     conv_state = conv_where::host;
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine
-    kv_rows_zero(kv_cache, kv_layout(), static_cast<size_t>(length), dirty_rows, &attn_mask);
+    if (kv_on_device()) {
+        kv_rows_zero(kv_cache, kv_layout(), static_cast<size_t>(length), dirty_rows, &attn_mask);
+    } else {
+        host_kv_zero(kv_cache, kv_layout(), static_cast<size_t>(length), dirty_rows, &attn_mask);
+    }
     dirty_rows = static_cast<size_t>(length);
     set_context_length(length);
     return length;
