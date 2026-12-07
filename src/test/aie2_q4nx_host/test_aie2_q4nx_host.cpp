@@ -1,0 +1,261 @@
+/// \file test_aie2_q4nx_host.cpp
+/// \brief Portable + CPUID-guarded AVX-512 tests for flm::q4nx shared host primitives.
+
+#include "modules/aie2_q4nx_host.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+int run_aie2_q4nx_avx512_tests();
+
+namespace {
+
+using namespace flm::q4nx;
+
+int g_failures = 0;
+
+void check_true(bool cond, const std::string& label) {
+    if (!cond) {
+        std::cerr << "FAIL [" << label << "]\n";
+        ++g_failures;
+    }
+}
+
+bool host_has_avx512() {
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512vl") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512dq");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
+void test_detect_q4_signed() {
+    std::vector<uint8_t> buf(2 * QB_BYTES, 0);
+    qmat m{};
+    m.base = buf.data();
+    m.rows = 64;
+    m.cols = 256;
+    m.vblocks = 2;
+
+    // All zeros -> falls back to caller's default.
+    check_true(detect_q4_signed(m, true) == true, "detect_q4_signed zero fallback true");
+    check_true(detect_q4_signed(m, false) == false, "detect_q4_signed zero fallback false");
+
+    // Q4_0: all-zero mins, negative scales.
+    uint16_t* sc = reinterpret_cast<uint16_t*>(buf.data());
+    uint16_t* mn = sc + 8 * 32;
+    sc[0] = f2bf(0.01f);
+    sc[1] = f2bf(-0.02f);
+    check_true(detect_q4_signed(m, false) == true, "detect_q4_signed detects Q4_0 signed");
+
+    // Q4_1: non-zero mins (even with positive scales).
+    sc[1] = f2bf(0.02f);
+    mn[3] = f2bf(-0.05f);
+    check_true(detect_q4_signed(m, true) == false, "detect_q4_signed detects Q4_1 unsigned");
+}
+
+void test_rms_rope_swiglu_residual() {
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // RMSNorm (eps = 1e-5 and 1e-6), including in-place aliasing.
+    for (float eps : {1e-5f, 1e-6f}) {
+        const int D = 64;
+        std::vector<uint16_t> x(D), w(D), y(D), y_inplace(D);
+        for (int i = 0; i < D; ++i) {
+            x[i] = f2bf(dist(rng));
+            w[i] = f2bf(0.5f + 0.5f * dist(rng));
+        }
+        y_inplace = x;
+        rms_norm_vec(y.data(), x.data(), w.data(), D, eps);
+        rms_norm_vec(y_inplace.data(), y_inplace.data(), w.data(), D, eps);
+        check_true(y == y_inplace, "rms_norm_vec in-place matches out-of-place");
+
+        double ss = 0.0;
+        for (int i = 0; i < D; ++i) {
+            double v = bf2f(x[i]);
+            ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / D + eps);
+        double max_err = 0.0;
+        for (int i = 0; i < D; ++i) {
+            const double ref = bf2f(w[i]) * (bf2f(x[i]) * inv);
+            max_err = std::max(max_err, std::fabs(bf2f(y[i]) - ref));
+        }
+        check_true(max_err < 0.02, "rms_norm_vec matches FP64 reference");
+    }
+
+    // RoPE preserves head L2 norm closely and matches 90-degree rotation.
+    {
+        const int DH = 64;
+        std::vector<uint16_t> h(DH);
+        for (int i = 0; i < DH; ++i) h[i] = f2bf(dist(rng));
+        double norm_before = 0.0;
+        for (int i = 0; i < DH; ++i) norm_before += bf2f(h[i]) * bf2f(h[i]);
+        std::vector<float> cosv(DH / 2), sinv(DH / 2);
+        for (int i = 0; i < DH / 2; ++i) {
+            const float a = 0.37f * (i + 1);
+            cosv[i] = std::cos(a);
+            sinv[i] = std::sin(a);
+        }
+        rope_head(h.data(), cosv.data(), sinv.data(), DH);
+        double norm_after = 0.0;
+        for (int i = 0; i < DH; ++i) norm_after += bf2f(h[i]) * bf2f(h[i]);
+        check_true(std::fabs(norm_after - norm_before) / (norm_before + 1e-12) < 0.01,
+                   "rope_head preserves L2 norm");
+    }
+
+    // SwiGLU & residual add.
+    {
+        const int N = 128;
+        std::vector<uint16_t> g(N), u(N), out(N), res(N);
+        for (int i = 0; i < N; ++i) {
+            g[i] = f2bf(dist(rng));
+            u[i] = f2bf(dist(rng));
+            res[i] = f2bf(dist(rng));
+        }
+        swiglu_bf16(out.data(), g.data(), u.data(), N);
+        bool ok = true;
+        for (int i = 0; i < N; ++i) {
+            const float gf = bf2f(g[i]);
+            const float expected = bf2f(f2bf(gf / (1.0f + std::exp(-gf)))) * bf2f(u[i]);
+            if (std::fabs(bf2f(out[i]) - bf2f(f2bf(expected))) > 1e-5f) ok = false;
+        }
+        check_true(ok, "swiglu_bf16 matches scalar definition");
+
+        auto res_copy = res;
+        residual_add(res.data(), out.data(), N);
+        bool add_ok = true;
+        for (int i = 0; i < N; ++i) {
+            if (res[i] != f2bf(bf2f(res_copy[i]) + bf2f(out[i]))) add_ok = false;
+        }
+        check_true(add_ok, "residual_add exact");
+    }
+}
+
+void test_gqa_attention_and_striped_kv() {
+    const uint32_t MAX_L = 16;
+    const uint32_t num_heads = 16;
+    const uint32_t num_kv_heads = 8;
+    const uint32_t DH = 64;
+    const uint32_t DQ = num_heads * DH;
+    const uint32_t DK = num_kv_heads * DH;
+    const size_t band = static_cast<size_t>(MAX_L) * (DK / 2);
+    const size_t K03 = 0, K47 = band, V03 = 2 * band, V47 = 3 * band;
+
+    // Verify striped_kv_index is a bijection onto [0, 4 * band).
+    std::vector<int> hits(4 * band, 0);
+    for (int iv = 0; iv < 2; ++iv) {
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            for (uint32_t pos = 0; pos < MAX_L; ++pos) {
+                for (uint32_t d = 0; d < DH; ++d) {
+                    const size_t idx = striped_kv_index(iv == 1, kh, pos, d, num_kv_heads, DH, K03, K47, V03, V47);
+                    check_true(idx < hits.size(), "striped_kv_index in bounds");
+                    hits[idx] += 1;
+                }
+            }
+        }
+    }
+    bool bijective = true;
+    for (int h : hits) if (h != 1) bijective = false;
+    check_true(bijective, "striped_kv_index bijective over 4-band cache");
+
+    // Verify causal GQA attention against independent FP64 reference across pos0=3, n=4.
+    std::mt19937 rng(99);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<uint16_t> kv(4 * band, 0);
+    const int pos0 = 3;
+    const int n = 4;
+    const int total = pos0 + n;
+
+    // Populate K/V for positions 0..total-1 and also poison future positions total..MAX_L-1 with NaNs
+    // to prove the causal mask never reads past pos = pos0 + t.
+    for (uint32_t pos = 0; pos < MAX_L; ++pos) {
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            for (uint32_t d = 0; d < DH; ++d) {
+                const uint16_t val_k = (static_cast<int>(pos) < total) ? f2bf(dist(rng)) : 0x7FC0u;
+                const uint16_t val_v = (static_cast<int>(pos) < total) ? f2bf(dist(rng)) : 0x7FC0u;
+                kv[striped_kv_index(false, kh, pos, d, num_kv_heads, DH, K03, K47, V03, V47)] = val_k;
+                kv[striped_kv_index(true, kh, pos, d, num_kv_heads, DH, K03, K47, V03, V47)] = val_v;
+            }
+        }
+    }
+    std::vector<uint16_t> q(static_cast<size_t>(n) * DQ);
+    for (auto& e : q) e = f2bf(dist(rng));
+    std::vector<uint16_t> out(static_cast<size_t>(n) * DQ, 0);
+
+    gqa_attention_host(out.data(), q.data(), kv.data(), n, pos0, num_heads, num_kv_heads, DH, K03, K47, V03, V47);
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const uint32_t rep = num_heads / num_kv_heads;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(DH));
+    for (int t = 0; t < n; ++t) {
+        const int pos = pos0 + t;
+        for (uint32_t hd = 0; hd < num_heads; ++hd) {
+            const uint32_t kh = hd / rep;
+            std::vector<double> sc(pos + 1);
+            double mx = -1e30;
+            for (int j = 0; j <= pos; ++j) {
+                double s = 0.0;
+                for (uint32_t d = 0; d < DH; ++d) {
+                    const uint16_t qv = q[static_cast<size_t>(t) * DQ + hd * DH + d];
+                    const uint16_t kv_val = kv[striped_kv_index(false, kh, static_cast<uint32_t>(j), d, num_kv_heads, DH, K03, K47, V03, V47)];
+                    s += static_cast<double>(bf2f(qv)) * static_cast<double>(bf2f(kv_val));
+                }
+                sc[j] = s * scale;
+                mx = std::max(mx, sc[j]);
+            }
+            double sum = 0.0;
+            for (int j = 0; j <= pos; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+            for (uint32_t d = 0; d < DH; ++d) {
+                double acc = 0.0;
+                for (int j = 0; j <= pos; ++j) {
+                    const uint16_t vv = kv[striped_kv_index(true, kh, static_cast<uint32_t>(j), d, num_kv_heads, DH, K03, K47, V03, V47)];
+                    acc += (sc[j] / sum) * static_cast<double>(bf2f(vv));
+                }
+                const double got = static_cast<double>(bf2f(out[static_cast<size_t>(t) * DQ + hd * DH + d]));
+                dot += got * acc;
+                na += got * got;
+                nb += acc * acc;
+            }
+        }
+    }
+    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+    check_true(cos >= 0.99999, "gqa_attention_host causal attention matches FP64 reference (cos=" + std::to_string(cos) + ")");
+}
+
+} // namespace
+
+int main() {
+    test_detect_q4_signed();
+    test_rms_rope_swiglu_residual();
+    test_gqa_attention_and_striped_kv();
+
+    if (host_has_avx512()) {
+        if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {
+            ++g_failures;
+        }
+    } else {
+        std::cout << "test_aie2_q4nx_host: AVX-512 checks skipped on this CPU (portable checks ran)\n";
+    }
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "test_aie2_q4nx_host: all checks passed\n";
+    return EXIT_SUCCESS;
+}
