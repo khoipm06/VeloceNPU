@@ -15,7 +15,7 @@ target_include_directories(lfm3_fused_checks PRIVATE
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/lfm3_npu")
 target_compile_definitions(lfm3_fused_checks PRIVATE FLM_LFM3_CPU_STANDALONE=1)
 if(NOT MSVC)
-    target_compile_options(lfm3_fused_checks PRIVATE -O3 -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma)
+    target_compile_options(lfm3_fused_checks PRIVATE -O3 -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -ffast-math)
 else()
     target_compile_options(lfm3_fused_checks PRIVATE /arch:AVX512 /O2)
 endif()

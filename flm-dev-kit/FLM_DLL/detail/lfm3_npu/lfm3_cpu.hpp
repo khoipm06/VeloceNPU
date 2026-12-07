@@ -156,12 +156,43 @@ inline void dequant_block_row(float* dst, const qmat& m, int rb) {
     }
 }
 
-/// \brief Round 16 fp32 lanes to bf16 (round-to-nearest-even) using portable AVX-512F/BW.
+/// \brief Round 16 fp32 lanes to bf16 (round-to-nearest-even, IEEE NaN-preserving) using portable AVX-512F/BW.
 inline __m256i f2bf_512(__m512 v) {
     const __m512i u = _mm512_castps_si512(v);
+    const __mmask16 is_nan = _mm512_cmpgt_epu32_mask(
+        _mm512_and_si512(u, _mm512_set1_epi32(0x7FFFFFFF)),
+        _mm512_set1_epi32(0x7F800000));
     const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
     const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb)), 16);
-    return _mm512_cvtepi32_epi16(rounded);
+    const __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x0040));
+    return _mm512_cvtepi32_epi16(_mm512_mask_blend_epi32(is_nan, rounded, nan_val));
+}
+
+/// \brief In-register 16x16 uint16_t transpose writing 16 contiguous 16-element rows spaced by `stride`.
+inline void transpose_16x16_u16_store(uint16_t* dst, size_t stride, const __m256i in[16]) {
+    __m256i t0[16], t1[16], t2[16];
+    for (int k = 0; k < 8; k++) {
+        t0[2 * k]     = _mm256_unpacklo_epi16(in[2 * k], in[2 * k + 1]);
+        t0[2 * k + 1] = _mm256_unpackhi_epi16(in[2 * k], in[2 * k + 1]);
+    }
+    for (int q = 0; q < 4; q++) {
+        t1[4 * q + 0] = _mm256_unpacklo_epi32(t0[4 * q + 0], t0[4 * q + 2]);
+        t1[4 * q + 1] = _mm256_unpackhi_epi32(t0[4 * q + 0], t0[4 * q + 2]);
+        t1[4 * q + 2] = _mm256_unpacklo_epi32(t0[4 * q + 1], t0[4 * q + 3]);
+        t1[4 * q + 3] = _mm256_unpackhi_epi32(t0[4 * q + 1], t0[4 * q + 3]);
+    }
+    for (int h = 0; h < 2; h++) {
+        for (int b = 0; b < 4; b++) {
+            t2[8 * h + 2 * b + 0] = _mm256_unpacklo_epi64(t1[8 * h + b], t1[8 * h + 4 + b]);
+            t2[8 * h + 2 * b + 1] = _mm256_unpackhi_epi64(t1[8 * h + b], t1[8 * h + 4 + b]);
+        }
+    }
+    for (int r = 0; r < 8; r++) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)r * stride),
+                            _mm256_permute2x128_si256(t2[r], t2[8 + r], 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)(r + 8) * stride),
+                            _mm256_permute2x128_si256(t2[r], t2[8 + r], 0x31));
+    }
 }
 
 /// \brief Dequantize submatrix W[n0..n0+n_tile, k0..k0+k_tile] directly to row-major bf16 dst[n_tile][k_tile].
@@ -179,44 +210,53 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
         const int rb = rb0 + rbi;
         const __m128i nib = _mm_set1_epi8(0x0F);
         const __m512i eight = _mm512_set1_epi32(8);
-        alignas(64) uint16_t tile[16][32];
+        __m256i cols_p0[16];
+        __m256i cols_p1[16];
         for (int cbi = 0; cbi < cb_cnt; cbi++) {
             const uint8_t* blk = m.block(rb, cb0 + cbi);
             const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
             const uint16_t* mins = scale + 8 * 32;
             const uint8_t* qs = blk + 1024;
             for (int g = 0; g < 8; g++) {
-                __m512 s[2], z[2];
-                for (int p = 0; p < 2; p++) {
-                    __m256i sb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + p * 16));
-                    __m256i zb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32 + p * 16));
-                    s[p] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb), 16));
-                    z[p] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb), 16));
-                }
+                __m256i sb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32));
+                __m256i sb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + 16));
+                __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb0), 16));
+                __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb1), 16));
+                __m256i zb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32));
+                __m256i zb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32 + 16));
+                __m512 z0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb0), 16));
+                __m512 z1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(zb1), 16));
                 for (int half = 0; half < 2; half++) {
                     const int c_base = g * QB_GROUP + half * 16;
-                    for (int j = 0; j < 16; j++) {
-                        const int c = c_base + j;
-                        for (int p = 0; p < 2; p++) {
-                            __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + ((size_t)p * QB_COLS + c) * 8));
-                            __m128i lo = _mm_and_si128(b8, nib);
-                            __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), nib);
-                            __m128i rows16 = _mm_unpacklo_epi8(lo, hi);
-                            __m512i q = _mm512_cvtepu8_epi32(rows16);
-                            if (m.is_signed) {
-                                q = _mm512_sub_epi32(_mm512_xor_si512(q, eight), eight);
-                            }
-                            __m512 w = _mm512_fmadd_ps(_mm512_cvtepi32_ps(q), s[p], z[p]);
-                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(&tile[j][p * 16]), f2bf_512(w));
+                    const uint8_t* qp0 = qs + (size_t)c_base * 8;
+                    const uint8_t* qp1 = qp0 + (size_t)QB_COLS * 8;
+                    if (m.is_signed) {
+                        for (int j = 0; j < 16; j++) {
+                            __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp0 + j * 8));
+                            __m128i r0 = _mm_unpacklo_epi8(_mm_and_si128(b0, nib), _mm_and_si128(_mm_srli_epi16(b0, 4), nib));
+                            __m512i q0 = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r0), eight), eight);
+                            cols_p0[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(q0), s0, z0));
+
+                            __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp1 + j * 8));
+                            __m128i r1 = _mm_unpacklo_epi8(_mm_and_si128(b1, nib), _mm_and_si128(_mm_srli_epi16(b1, 4), nib));
+                            __m512i q1 = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r1), eight), eight);
+                            cols_p1[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(q1), s1, z1));
+                        }
+                    } else {
+                        for (int j = 0; j < 16; j++) {
+                            __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp0 + j * 8));
+                            __m128i r0 = _mm_unpacklo_epi8(_mm_and_si128(b0, nib), _mm_and_si128(_mm_srli_epi16(b0, 4), nib));
+                            cols_p0[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0)), s0, z0));
+
+                            __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp1 + j * 8));
+                            __m128i r1 = _mm_unpacklo_epi8(_mm_and_si128(b1, nib), _mm_and_si128(_mm_srli_epi16(b1, 4), nib));
+                            cols_p1[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r1)), s1, z1));
                         }
                     }
                     const size_t col_off = (size_t)cbi * QB_COLS + (size_t)c_base;
-                    for (int r = 0; r < QB_ROWS; r++) {
-                        uint16_t* row_dst = dst + ((size_t)rbi * QB_ROWS + (size_t)r) * (size_t)k_tile + col_off;
-                        for (int j = 0; j < 16; j++) {
-                            row_dst[j] = tile[j][r];
-                        }
-                    }
+                    uint16_t* block_dst = dst + (size_t)rbi * QB_ROWS * (size_t)k_tile + col_off;
+                    transpose_16x16_u16_store(block_dst, (size_t)k_tile, cols_p0);
+                    transpose_16x16_u16_store(block_dst + (size_t)16 * (size_t)k_tile, (size_t)k_tile, cols_p1);
                 }
             }
         }

@@ -91,6 +91,39 @@ void matmul_reference(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, in
     }
 }
 
+void test_f2bf_512_edge_bits() {
+    const uint32_t test_bits[16] = {
+        0x7F800001u, // smallest +sNaN
+        0x7F800002u, // +sNaN
+        0x7FFF8000u, // +qNaN carry-wrap boundary
+        0x7FFFFFFFu, // max +qNaN
+        0xFF800001u, // -sNaN
+        0xFFFF8000u, // -qNaN wrap-to-zero boundary
+        0xFFFFFFFFu, // max -qNaN
+        0x7F800000u, // +Inf
+        0xFF800000u, // -Inf
+        0x7F7FFFFFu, // FLT_MAX -> +Inf
+        0x00000000u, // +0.0
+        0x80000000u, // -0.0
+        0x3F800000u, // 1.0
+        0x3F808000u, // tie-to-even (even LSB)
+        0x3F818000u, // tie-to-even (odd LSB)
+        0xBF818000u, // negative tie-to-even (odd LSB)
+    };
+    alignas(64) float fv[16];
+    std::memcpy(fv, test_bits, sizeof(fv));
+    const __m256i res = f2bf_512(_mm512_load_ps(fv));
+    uint16_t got[16];
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(got), res);
+    for (int i = 0; i < 16; ++i) {
+        const uint16_t ref = f2bf(fv[i]);
+        const bool is_nan = (test_bits[i] & 0x7FFFFFFFu) > 0x7F800000u;
+        const bool got_nan = (got[i] & 0x7FFFu) > 0x7F80u;
+        check_true(is_nan ? got_nan : (got[i] == ref),
+                   "f2bf_512 edge bits lane " + std::to_string(i));
+    }
+}
+
 void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice_rb, const std::string& tag) {
     qmat W{};
     auto storage = make_synthetic_q4nx(W, rows, cols, is_signed, vblocks, slice_rb, 100 + rows + cols);
@@ -147,6 +180,27 @@ void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice
     }
     check_true(sub_exact, tag + ": dequant_submatrix_bf16 bit-exact vs dequant_block_row");
 
+    // 2b. Verify non-zero (n0, k0) submatrix slice equivalence.
+    if (rows >= 2 * QB_ROWS && cols >= 2 * QB_COLS) {
+        const int n0 = QB_ROWS;
+        const int k0 = QB_COLS;
+        const int n_tile = rows - QB_ROWS;
+        const int k_tile = cols - QB_COLS;
+        std::vector<uint16_t> slice_got(static_cast<size_t>(n_tile) * k_tile, 0);
+        dequant_submatrix_bf16(slice_got.data(), W, n0, k0, n_tile, k_tile);
+        bool slice_exact = true;
+        for (int r = 0; r < n_tile && slice_exact; ++r) {
+            for (int c = 0; c < k_tile; ++c) {
+                if (slice_got[static_cast<size_t>(r) * k_tile + c] !=
+                    sub[static_cast<size_t>(n0 + r) * cols + (k0 + c)]) {
+                    slice_exact = false;
+                    break;
+                }
+            }
+        }
+        check_true(slice_exact, tag + ": dequant_submatrix_bf16 non-zero (n0, k0) slice bit-exact");
+    }
+
     // 3. Verify L = 5 path (covers both 4-row unroll + 1-row tail with thread_local buffers).
     const int L = 5;
     std::vector<uint16_t> x5(static_cast<size_t>(L) * cols);
@@ -170,6 +224,7 @@ void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice
 } // namespace
 
 int run_lfm3_fused_avx512_tests() {
+    test_f2bf_512_edge_bits();
     verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
     verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
     verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");
