@@ -140,6 +140,10 @@ void qwen3_npu::Impl::_aie2_build_views()
 buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
 {
     using namespace flm::q4nx;
+    if (n <= 0) return buffer<bf16>();
+    if (static_cast<uint32_t>(current_context_length + n) > MAX_L) {
+        throw std::runtime_error("qwen3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
+    }
     const int D = static_cast<int>(desc.D);
     const int DQ = static_cast<int>(desc.DQ);
     const int DK = static_cast<int>(desc.DK);
@@ -150,21 +154,29 @@ buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
     const float eps = this->aie2_rms_eps;
     const int pos0 = this->current_context_length;
 
-    std::vector<uint16_t> x_buf(static_cast<size_t>(n) * D);
+    auto ensure_cap = [](std::vector<uint16_t>& buf, size_t need) {
+        if (buf.size() < need) buf.resize(need);
+    };
+    auto& sc = this->aie2_scratch;
+    ensure_cap(sc.x_buf, static_cast<size_t>(n) * D);
+    ensure_cap(sc.h_buf, static_cast<size_t>(n) * D);
+    ensure_cap(sc.mix_buf, static_cast<size_t>(n) * D);
+    ensure_cap(sc.q, static_cast<size_t>(n) * DQ);
+    ensure_cap(sc.k, static_cast<size_t>(n) * DK);
+    ensure_cap(sc.v, static_cast<size_t>(n) * DK);
+    ensure_cap(sc.attn_o, static_cast<size_t>(n) * DQ);
+    ensure_cap(sc.up_buf, static_cast<size_t>(n) * I);
+    ensure_cap(sc.gate_buf, static_cast<size_t>(n) * I);
+
     for (int t = 0; t < n; t++) {
-        buffer<bf16> row(reinterpret_cast<bf16*>(&x_buf[static_cast<size_t>(t) * D]), static_cast<size_t>(D));
+        if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= desc.vocab_size) {
+            throw std::runtime_error("qwen3_npu: token id out of range");
+        }
+        buffer<bf16> row(reinterpret_cast<bf16*>(&sc.x_buf[static_cast<size_t>(t) * D]), static_cast<size_t>(D));
         this->embedding->forward(ids[t], row);
     }
 
-    std::vector<uint16_t> h_buf(static_cast<size_t>(n) * D);
-    std::vector<uint16_t> mix_buf(static_cast<size_t>(n) * D);
-    std::vector<uint16_t> q(static_cast<size_t>(n) * DQ);
-    std::vector<uint16_t> k(static_cast<size_t>(n) * DK);
-    std::vector<uint16_t> v(static_cast<size_t>(n) * DK);
-    std::vector<uint16_t> attn_o(static_cast<size_t>(n) * DQ);
-    std::vector<uint16_t> up_buf(static_cast<size_t>(n) * I);
-    std::vector<uint16_t> gate_buf(static_cast<size_t>(n) * I);
-
+    const int half_dh = DH / 2;
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto& wd = *desc.weight_desc[li];
         const auto& lv = aie2_layers[li];
@@ -175,65 +187,77 @@ buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
         const uint16_t* q_norm_w = reinterpret_cast<const uint16_t*>(rr_base + wd.attn_q_norm.offset);
         const uint16_t* k_norm_w = reinterpret_cast<const uint16_t*>(rr_base + wd.attn_k_norm.offset);
 
+        #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
         for (int t = 0; t < n; t++) {
-            rms_norm_vec(&h_buf[static_cast<size_t>(t) * D], &x_buf[static_cast<size_t>(t) * D], pre_norm, D, eps);
+            rms_norm_vec(&sc.h_buf[static_cast<size_t>(t) * D], &sc.x_buf[static_cast<size_t>(t) * D], pre_norm, D, eps);
         }
 
-        aie2_runner->linear(q.data(), DQ, lv.q_proj, h_buf.data(), D, n, "q_proj");
-        aie2_runner->linear(k.data(), DK, lv.k_proj, h_buf.data(), D, n, "k_proj");
-        aie2_runner->linear(v.data(), DK, lv.v_proj, h_buf.data(), D, n, "v_proj");
+        aie2_runner->linear(sc.q.data(), DQ, lv.q_proj, sc.h_buf.data(), D, n, "q_proj");
+        aie2_runner->linear(sc.k.data(), DK, lv.k_proj, sc.h_buf.data(), D, n, "k_proj");
+        aie2_runner->linear(sc.v.data(), DK, lv.v_proj, sc.h_buf.data(), D, n, "v_proj");
 
         uint16_t* kv = u16p(kv_caches[li].data());
-        #pragma omp parallel num_threads(host_threads())
+        #pragma omp parallel if(n >= 4) num_threads(host_threads())
         {
-            std::vector<float> cosv(static_cast<size_t>(DH / 2));
-            std::vector<float> sinv(static_cast<size_t>(DH / 2));
+            float cos_stack[256];
+            float sin_stack[256];
+            std::vector<float> cos_dyn;
+            std::vector<float> sin_dyn;
+            float* cosv = cos_stack;
+            float* sinv = sin_stack;
+            if (half_dh > 256) {
+                cos_dyn.resize(static_cast<size_t>(half_dh));
+                sin_dyn.resize(static_cast<size_t>(half_dh));
+                cosv = cos_dyn.data();
+                sinv = sin_dyn.data();
+            }
             #pragma omp for schedule(static)
             for (int t = 0; t < n; t++) {
                 const int pos = pos0 + t;
-                for (int j = 0; j < DH / 2; j++) {
+                for (int j = 0; j < half_dh; j++) {
                     cosv[j] = std::cos(desc.inv_freq[j] * pos);
                     sinv[j] = std::sin(desc.inv_freq[j] * pos);
                 }
                 for (int hd = 0; hd < nh; hd++) {
-                    uint16_t* qh = &q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
+                    uint16_t* qh = &sc.q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
                     rms_norm_vec(qh, qh, q_norm_w, DH, eps);
-                    rope_head(qh, cosv.data(), sinv.data(), DH);
+                    rope_head(qh, cosv, sinv, DH);
                 }
                 for (int kh = 0; kh < nkv; kh++) {
-                    uint16_t* kk = &k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH];
+                    uint16_t* kk = &sc.k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH];
                     rms_norm_vec(kk, kk, k_norm_w, DH, eps);
-                    rope_head(kk, cosv.data(), sinv.data(), DH);
+                    rope_head(kk, cosv, sinv, DH);
                     const size_t k_off = striped_kv_index(false, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
                                                           desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
                     const size_t v_off = striped_kv_index(true, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
                                                           desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
                     std::memcpy(kv + k_off, kk, static_cast<size_t>(DH) * sizeof(uint16_t));
-                    std::memcpy(kv + v_off, &v[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], static_cast<size_t>(DH) * sizeof(uint16_t));
+                    std::memcpy(kv + v_off, &sc.v[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], static_cast<size_t>(DH) * sizeof(uint16_t));
                 }
             }
         }
 
-        gqa_attention_host(attn_o.data(), q.data(), kv, n, pos0, desc.num_heads, desc.num_kv_heads, desc.DH,
+        gqa_attention_host(sc.attn_o.data(), sc.q.data(), kv, n, pos0, desc.num_heads, desc.num_kv_heads, desc.DH,
                            K03_offset, K47_offset, V03_offset, V47_offset);
-        aie2_runner->linear(mix_buf.data(), D, lv.o_proj, attn_o.data(), DQ, n, "o_proj");
-        residual_add(x_buf.data(), mix_buf.data(), static_cast<size_t>(n) * D);
+        aie2_runner->linear(sc.mix_buf.data(), D, lv.o_proj, sc.attn_o.data(), DQ, n, "o_proj");
+        residual_add(sc.x_buf.data(), sc.mix_buf.data(), static_cast<size_t>(n) * D);
 
+        #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
         for (int t = 0; t < n; t++) {
-            rms_norm_vec(&h_buf[static_cast<size_t>(t) * D], &x_buf[static_cast<size_t>(t) * D], post_norm, D, eps);
+            rms_norm_vec(&sc.h_buf[static_cast<size_t>(t) * D], &sc.x_buf[static_cast<size_t>(t) * D], post_norm, D, eps);
         }
-        aie2_runner->linear_swiglu(gate_buf.data(), up_buf.data(), lv.ffn_up, lv.ffn_gate, h_buf.data(), D, I, n);
-        aie2_runner->linear(mix_buf.data(), D, lv.ffn_down, gate_buf.data(), I, n, "ffn_down");
-        residual_add(x_buf.data(), mix_buf.data(), static_cast<size_t>(n) * D);
+        aie2_runner->linear_swiglu(sc.gate_buf.data(), sc.up_buf.data(), lv.ffn_up, lv.ffn_gate, sc.h_buf.data(), D, I, n);
+        aie2_runner->linear(sc.mix_buf.data(), D, lv.ffn_down, sc.gate_buf.data(), I, n, "ffn_down");
+        residual_add(sc.x_buf.data(), sc.mix_buf.data(), static_cast<size_t>(n) * D);
     }
 
     current_context_length += n;
     dirty_rows = std::max(dirty_rows, static_cast<size_t>(current_context_length));
     if (!want_logits) return buffer<bf16>();
 
-    std::vector<uint16_t> last(static_cast<size_t>(D));
-    rms_norm_vec(last.data(), &x_buf[static_cast<size_t>(n - 1) * D], u16p(final_rms_weight.data()), D, eps);
-    matmul(u16p(logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, last.data(), D, 1);
+    ensure_cap(sc.last, static_cast<size_t>(D));
+    rms_norm_vec(sc.last.data(), &sc.x_buf[static_cast<size_t>(n - 1) * D], u16p(final_rms_weight.data()), D, eps);
+    matmul(u16p(logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, sc.last.data(), D, 1);
     return logits_valid;
 }
 

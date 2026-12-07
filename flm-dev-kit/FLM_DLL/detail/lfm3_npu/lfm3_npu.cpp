@@ -223,6 +223,7 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
 
 void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag) {
     if (aie2_gemm && aie2_gemm->ready() && n >= aie2_prefill_min &&
+        (W.rows % QB_ROWS) == 0 && (W.cols % QB_COLS) == 0 &&
         aie2_gemm->supports_dims(n, W.cols, W.rows)) {
         const bool ok = aie2_gemm->gemm_bf16_tiled(
             n, W.cols, W.rows, x, ldx, y, ldy,
@@ -292,7 +293,7 @@ void lfm3_npu::Impl::conv_core(int layer, const lfm3_layer_weights& w, const uin
         for (int d = 0; d < D; d++) dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));   // B * x
     }
     const uint16_t* taps = u16p(w.conv_taps.data());            // [D][K]
-    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
     for (int t = 0; t < n; t++) {
         const uint16_t* row = &bcx[(size_t)t * 3 * D];
         for (int d = 0; d < D; d++) {
@@ -317,23 +318,35 @@ void lfm3_npu::Impl::conv_block(int layer, const lfm3_layer_weights& w, const ui
 /// q/k norm + RoPE for the n new tokens (q: [n][DQ], k: [n][DK], rows contiguous) and the K/V rows into the cache
 void lfm3_npu::Impl::attn_norm_rope_cache(int layer, const lfm3_layer_weights& w, uint16_t* q, uint16_t* k, const uint16_t* v, int n, int pos0) {
     const int DH = desc.DH, nh = desc.num_heads, nkv = desc.num_kv_heads, DQ = desc.DQ, DK = desc.DK;
+    const int half_dh = DH / 2;
     uint16_t* kv = u16p(kv_cache[layer].data());
     const uint32_t ML = this->MAX_L;
-    #pragma omp parallel num_threads(host_threads())
+    #pragma omp parallel if(n >= 4) num_threads(host_threads())
     {
-        std::vector<float> cosv(DH / 2), sinv(DH / 2);
+        float cos_stack[256];
+        float sin_stack[256];
+        std::vector<float> cos_dyn;
+        std::vector<float> sin_dyn;
+        float* cosv = cos_stack;
+        float* sinv = sin_stack;
+        if (half_dh > 256) {
+            cos_dyn.resize(static_cast<size_t>(half_dh));
+            sin_dyn.resize(static_cast<size_t>(half_dh));
+            cosv = cos_dyn.data();
+            sinv = sin_dyn.data();
+        }
         #pragma omp for schedule(static)
         for (int t = 0; t < n; t++) {
-            desc.rope_cos_sin(w.kind, pos0 + t, cosv.data(), sinv.data());
+            desc.rope_cos_sin(w.kind, pos0 + t, cosv, sinv);
             for (int hd = 0; hd < nh; hd++) {
                 uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
                 rms_norm_vec(qh, qh, u16p(w.q_norm.data()), DH, desc.eps);
-                rope_head(qh, cosv.data(), sinv.data(), DH);
+                rope_head(qh, cosv, sinv, DH);
             }
             for (int kh = 0; kh < nkv; kh++) {
                 uint16_t* kk = &k[(size_t)t * DK + (size_t)kh * DH];
                 rms_norm_vec(kk, kk, u16p(w.k_norm.data()), DH, desc.eps);
-                rope_head(kk, cosv.data(), sinv.data(), DH);
+                rope_head(kk, cosv, sinv, DH);
                 std::memcpy(kv + desc.kv_index(false, kh, pos0 + t, 0, ML), kk, (size_t)DH * sizeof(uint16_t));
                 std::memcpy(kv + desc.kv_index(true, kh, pos0 + t, 0, ML), &v[(size_t)t * DK + (size_t)kh * DH], (size_t)DH * sizeof(uint16_t));
             }
@@ -349,9 +362,16 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
     const float scale = 1.0f / std::sqrt((float)DH);
     const uint16_t* kv = u16p(kv_cache[layer].data());
     const uint32_t ML = this->MAX_L;
-    #pragma omp parallel num_threads(host_threads())
+    const size_t score_cap = static_cast<size_t>(pos0 + n);
+    const bool use_omp = (static_cast<size_t>(n) * static_cast<size_t>(nh) * score_cap) >= 1024;
+    #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
-        std::vector<float> scores(pos0 + n), qf(DH), acc(DH);
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < score_cap) scores.resize(score_cap);
+        if (qf.size() < static_cast<size_t>(DH)) qf.resize(static_cast<size_t>(DH));
+        if (acc.size() < static_cast<size_t>(DH)) acc.resize(static_cast<size_t>(DH));
         #pragma omp for schedule(dynamic, 4) collapse(2)
         for (int t = 0; t < n; t++) {
             for (int hd = 0; hd < nh; hd++) {
@@ -366,13 +386,14 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
                     const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
                     const float sc = bf16_dot_f32(qf.data(), kj, DH) * scale;
                     scores[j - lo] = sc;
-                    mx = std::max(mx, sc);
+                    if (j == lo || sc > mx) mx = sc;
                 }
                 float sum = 0.0f;
                 for (int j = lo; j <= pos; j++) { scores[j - lo] = std::exp(scores[j - lo] - mx); sum += scores[j - lo]; }
-                for (int d = 0; d < DH; d++) acc[d] = 0.0f;
+                std::fill_n(acc.data(), DH, 0.0f);
+                const float inv_sum = 1.0f / sum;
                 for (int j = lo; j <= pos; j++) {
-                    const float p = bf2f(f2bf(scores[j - lo] / sum));       // probabilities are cast to bf16
+                    const float p = bf2f(f2bf(scores[j - lo] * inv_sum));   // probabilities are cast to bf16
                     const uint16_t* vj = kv + desc.kv_index(true, kh, j, 0, ML);
                     bf16_axpy_f32(acc.data(), p, vj, DH);
                 }
@@ -510,14 +531,18 @@ void lfm3_npu::Impl::attention_block(int layer, const lfm3_layer_weights& w, con
 void lfm3_npu::Impl::host_layer(uint32_t li, uint16_t* x, uint16_t* h, uint16_t* mix, int n, int pos0) {
     const int D = desc.D;
     const lfm3_layer_weights& w = layers[li];
+    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
     for (int t = 0; t < n; t++) rms_norm_vec(&h[(size_t)t * D], &x[(size_t)t * D], u16p(w.operator_norm.data()), D, desc.eps);
     if (w.is_attn()) attention_block(li, w, h, mix, n, pos0);
     else conv_block(li, w, h, mix, n);
+    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
     for (int t = 0; t < n; t++) rms_norm_vec(&mix[(size_t)t * D], &mix[(size_t)t * D], u16p(w.post_operator_norm.data()), D, desc.eps);
     residual_add(x, mix, (size_t)n * D);
 
+    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
     for (int t = 0; t < n; t++) rms_norm_vec(&h[(size_t)t * D], &x[(size_t)t * D], u16p(w.ffn_norm.data()), D, desc.eps);
     ffn_block(w, h, mix, n);
+    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
     for (int t = 0; t < n; t++) rms_norm_vec(&mix[(size_t)t * D], &mix[(size_t)t * D], u16p(w.post_ffn_norm.data()), D, desc.eps);
     residual_add(x, mix, (size_t)n * D);
 }

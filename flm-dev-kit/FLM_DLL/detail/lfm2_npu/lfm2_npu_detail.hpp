@@ -102,10 +102,27 @@ struct lfm2_npu::Impl{
         flm::q4nx::qmat conv_in, conv_out;
         flm::q4nx::qmat ffn_up, ffn_gate, ffn_down;
     };
+    struct aie2_scratch_buffers {
+        std::vector<uint16_t> x_buf;
+        std::vector<uint16_t> h_buf;
+        std::vector<uint16_t> mix_buf;
+        std::vector<uint16_t> up_buf;
+        std::vector<uint16_t> gate_buf;
+        std::vector<uint16_t> q;
+        std::vector<uint16_t> k;
+        std::vector<uint16_t> v;
+        std::vector<uint16_t> attn_o;
+        std::vector<uint16_t> bcx;
+        std::vector<uint16_t> conv_y;
+        std::vector<uint16_t> conv_all;
+        std::vector<uint16_t> last;
+    };
     bool is_aie2 = false;
+    float aie2_rms_eps = 1e-5f;
     std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
     std::vector<aie2_layer_qmats> aie2_layers;
     flm::q4nx::qmat aie2_lm_head;
+    aie2_scratch_buffers aie2_scratch;
 
     void _aie2_build_views();
     buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);

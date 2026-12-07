@@ -19,7 +19,8 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
     : config(config), npu(npu_instance){
 
     this->model_path = config.model_path;
-    this->embedding = std::make_unique<Embedding>(config.get("vocab_size"), config.get("hidden_size"));
+    this->vocab_size = static_cast<uint32_t>(config.get("vocab_size"));
+    this->embedding = std::make_unique<Embedding>(this->vocab_size, config.get("hidden_size"));
     this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
 
     if (this->is_aie2) {
@@ -203,19 +204,25 @@ buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
     }
 
     this->aie2_runner->begin_prefill();
+    this->_aie2_ensure_rope_tables(L);
     for (int l = 0; l < L; l++) {
+        if (tokens[l] < 0 || static_cast<uint32_t>(tokens[l]) >= this->vocab_size) {
+            throw std::runtime_error("gemma_embedding: token id out of range");
+        }
         this->embedding->forward(tokens[l], this->tensor_residual[l]);
     }
 
     constexpr float kAttnScale = 0.0625f;      // 1 / sqrt(DH = 256)
     constexpr int kSlidingRadius = 256;        // W = 257 => [max(0, t - 256), min(L - 1, t + 256)]
     constexpr int QKV_N = DQ + DK + DV;        // 1280 <= 2 * intermediate_size (2304)
+    constexpr int half_dh = DH / 2;
     const size_t off_o = static_cast<size_t>(QKV_N) * D;
     const size_t off_ug = static_cast<size_t>(QKV_N + D) * D;
     const size_t off_down = static_cast<size_t>(QKV_N + D + 2 * intermediate_size) * D;
 
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++) {
         const uint16_t* w_base = u16p(this->proj_weights[layer_idx].data());
+        #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
         for (int l = 0; l < L; l++) {
             apply_rms_norm(this->tensor_x[l], this->tensor_residual[l], this->input_layernorm_weights[layer_idx]);
         }
@@ -232,17 +239,46 @@ buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
         uint16_t* q_ptr = u16p(this->buf_q.data());
         uint16_t* k_ptr = u16p(this->buf_k.data());
         uint16_t* v_ptr = u16p(this->buf_v.data());
+        const bool sliding = is_sliding_window(layer_idx);
+        const float* cos_tbl = sliding ? this->aie2_rope_cos_local.data() : this->aie2_rope_cos_global.data();
+        const float* sin_tbl = sliding ? this->aie2_rope_sin_local.data() : this->aie2_rope_sin_global.data();
         #pragma omp parallel for if(L >= 8) num_threads(host_threads()) schedule(static)
         for (int i = 0; i < L; i++) {
             const uint16_t* row = qkv_ptr + static_cast<size_t>(i) * QKV_N;
-            std::memcpy(q_ptr + static_cast<size_t>(i) * DQ, row, static_cast<size_t>(DQ) * sizeof(uint16_t));
-            std::memcpy(k_ptr + static_cast<size_t>(i) * DK, row + DQ, static_cast<size_t>(DK) * sizeof(uint16_t));
-            std::memcpy(v_ptr + static_cast<size_t>(i) * DV, row + DQ + DK, static_cast<size_t>(DV) * sizeof(uint16_t));
-            rope_rms(this->tensor_q[i], i, this->q_norm_weights[layer_idx], layer_idx);
-            rope_rms(this->tensor_k[i], i, this->k_norm_weights[layer_idx], layer_idx);
+            uint16_t* q_row = q_ptr + static_cast<size_t>(i) * DQ;
+            uint16_t* k_row = k_ptr + static_cast<size_t>(i) * DK;
+            uint16_t* v_row = v_ptr + static_cast<size_t>(i) * DV;
+            std::memcpy(q_row, row, static_cast<size_t>(DQ) * sizeof(uint16_t));
+            std::memcpy(k_row, row + DQ, static_cast<size_t>(DK) * sizeof(uint16_t));
+            std::memcpy(v_row, row + DQ + DK, static_cast<size_t>(DV) * sizeof(uint16_t));
+
+            const float* cosv = cos_tbl + static_cast<size_t>(i) * half_dh;
+            const float* sinv = sin_tbl + static_cast<size_t>(i) * half_dh;
+            auto rotate_head = [&](bf16* head_ptr, buffer<bf16>& norm_w) {
+                buffer<bf16> hv(head_ptr, DH);
+                apply_rms_norm(hv, hv, norm_w);
+                for (int d = 0; d < half_dh; d += 8) {
+                    __m256 L_v = bf16o_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(head_ptr + d)));
+                    __m256 R_v = bf16o_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(head_ptr + d + half_dh)));
+                    __m256 C_v = _mm256_loadu_ps(cosv + d);
+                    __m256 S_v = _mm256_loadu_ps(sinv + d);
+                    __m256 newL = _mm256_sub_ps(_mm256_mul_ps(L_v, C_v), _mm256_mul_ps(R_v, S_v));
+                    __m256 newR = _mm256_add_ps(_mm256_mul_ps(L_v, S_v), _mm256_mul_ps(R_v, C_v));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(head_ptr + d), f32o_bf16(newL));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(head_ptr + d + half_dh), f32o_bf16(newR));
+                }
+            };
+            for (int h = 0; h < num_attention_heads; ++h) {
+                rotate_head(this->buf_q.data() + static_cast<size_t>(i) * DQ + static_cast<size_t>(h) * DH,
+                            this->q_norm_weights[layer_idx]);
+            }
+            for (int h = 0; h < num_key_value_heads; ++h) {
+                rotate_head(this->buf_k.data() + static_cast<size_t>(i) * DK + static_cast<size_t>(h) * DH,
+                            this->k_norm_weights[layer_idx]);
+            }
         }
 
-        const int radius = is_sliding_window(layer_idx) ? kSlidingRadius : 0;
+        const int radius = sliding ? kSlidingRadius : 0;
         gqa_bidirectional_attention_host(
             u16p(this->buf_attn_out.data()),
             u16p(this->buf_q.data()),
@@ -252,6 +288,7 @@ buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
 
         this->aie2_runner->linear_bf16(u16p(this->buf_q.data()), D, w_base + off_o, DQ, u16p(this->buf_attn_out.data()), DQ, L, DQ, D, "o_proj");
 
+        #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
         for (int i = 0; i < L; i++) {
             apply_rms_norm(this->tensor_hidden_states[i], this->tensor_q[i], this->post_attention_layernorm_weights[layer_idx]);
             residual_add(this->tensor_residual[i], this->tensor_hidden_states[i], this->tensor_residual[i]);
@@ -259,15 +296,26 @@ buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
         }
 
         this->aie2_runner->linear_bf16(u16p(this->buf_up_gate.data()), 2 * intermediate_size, w_base + off_ug, D, u16p(this->buf_x.data()), D, L, D, 2 * intermediate_size, "up_gate_proj");
-        element_wise(this->buf_down, this->buf_up_gate, L);
+        #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
+        for (int i = 0; i < L; i++) {
+            const bf16* row = this->buf_up_gate.data() + static_cast<size_t>(i) * intermediate_size * 2;
+            const bf16* up = row;
+            const bf16* gate = row + intermediate_size;
+            bf16* out = this->buf_down.data() + static_cast<size_t>(i) * intermediate_size;
+            for (int j = 0; j < intermediate_size; j++) {
+                out[j] = gelu_tanh_bf16(gate[j]) * up[j];
+            }
+        }
         this->aie2_runner->linear_bf16(u16p(this->buf_q.data()), D, w_base + off_down, intermediate_size, u16p(this->buf_down.data()), intermediate_size, L, intermediate_size, D, "down_proj");
 
+        #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
         for (int i = 0; i < L; i++) {
             apply_rms_norm(this->tensor_hidden_states[i], this->tensor_q[i], this->post_feedforward_layernorm_weights[layer_idx]);
             residual_add(this->tensor_residual[i], this->tensor_hidden_states[i], this->tensor_residual[i]);
         }
     }
 
+    #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
     for (int i = 0; i < L; i++) {
         apply_rms_norm(this->tensor_residual[i], this->tensor_residual[i], this->norm_weights);
     }
