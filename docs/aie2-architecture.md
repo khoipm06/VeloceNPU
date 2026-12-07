@@ -38,7 +38,7 @@ The execution engine is implemented in [flm-dev-kit/FLM_DLL/include/modules/aie2
 
 ## Multi-Family End-to-End Verification
 
-All five AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, covering 18 catalog models) were verified on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) with live `/dev/accel/accel0` execution, per-projection FP32 reference checking (`FLM_AIE2_VERIFY=1` / `LFM3_VERIFY=1`), hardware active-time deltas, `flm serve` multi-turn prefix cache eviction/resume cycles, and co-loaded chat + embeddings serving:
+All five AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, covering 21 catalog models including text, vision, audio-input, omni, and embeddings) were verified on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) with live `/dev/accel/accel0` execution, per-projection FP32 reference checking (`FLM_AIE2_VERIFY=1` / `LFM3_VERIFY=1`), hardware active-time deltas, `flm serve` multi-turn prefix cache eviction/resume cycles, and co-loaded chat + embeddings serving:
 
 | Model (`Engine`) | NPU Prefill / Encode Speed | Decode Speed (`L=1`) | Verified Projections | Worst Cosine vs FP32 | Effective NPU GFLOP/s | Prefix Cache / Co-Load |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -47,6 +47,9 @@ All five AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`,
 | `llama3.2:3b` (`llama_npu`) | `77.9 tok/s` (`D=3072, I=8192`) | `15.1–16.6 tok/s` | `392 / 392` | `0.99999558` | `461–544 GFLOP/s` | 28-layer 3B Q4_1 live verification (`DH=128`) |
 | `qwen3:0.6b` (`qwen3_npu`) | `302–387 tok/s` | `64.0–93.3 tok/s` | `392 / 392` | `0.99999626` | `304–314 GFLOP/s` | Prefix cache verified (150/196 tok resumed); co-loaded with `embed-gemma:300m` (`4 overlays`, concurrent requests verified) |
 | `lfm3:1.7b` (`lfm3_npu`) | `206–287 tok/s` | `27.6–36.1 tok/s` | `284 / 284` | `0.99999706` | `653–875 GFLOP/s` | Prefix cache verified (151/171 tok resumed) |
+| `lfm3-vl:2b` (`lfm3_npu`) | `vision 1342 ms` (`192 tok`), total `2582 ms` | `29.2 tok/s` | `227 / 227` | `0.99998729` | `400–473 GFLOP/s` | Real OCR + shape/color perception; HTTP prefix cache dropped 1 image (`290/311` cached, **11.1×** TTFT speedup); rejects audio (`HTTP 400`) |
+| `lfm3-audio:2b` (`lfm3_npu`) | `audio 220–278 ms` (`54–63 tok`), total `756 ms` | `30.8 tok/s` | `246 / 246` | `0.99999718` | `378–486 GFLOP/s` | Verbatim speech transcription & audio QA; rejects image (`HTTP 400`) |
+| `lfm3-omni:2b` (`lfm3_npu`) | `94–99 tok/s` (`vision 1254–1576 ms` + `audio 227–257 ms`) | `22.6–25.8 tok/s` | `473 / 473` | `0.99999612` | `424–476 GFLOP/s` | Simultaneous image + audio in one request; HTTP prefix cache dropped 1 image + 1 audio (`368/397` cached, **14.5×** TTFT speedup); same-shape image hash invalidation verified |
 | `embed-gemma:300m` (`gemma_embedding`) | `664–865 tok/s` (628–2048 tok docs, fused QKV, cached RoPE, 2 overlays) | `15–22 ms` (<32 tok AVX-512 fallback) | `96 / 96` | `0.99999999` (`1.00000000` at 2048 tok) | `166–233 GFLOP/s` | Golden reference `cos=0.998417`, `L=10..2048` `NPU vs host cos >= 0.99982`, concurrent co-load & dynamic 1-overlay fallback verified |
 
 ### LFM3-1.7B Scaling & Fused Decode Detail
@@ -73,9 +76,20 @@ For single-token decode (`L = 1`), `flm::q4nx::matmul_vec_fused()` and `flm::q4n
 | Unfused `dequant_block_row` + `matmul` | `4078 ms` | `15.69 tok/s` | `1.00×` | baseline | `64 / 64` |
 | Fused AVX-512 `matmul_vec_fused` | `2454 ms` | `26.08 tok/s` | `1.66×` | `0.9999999984` (`99.99%` bit-exact) | `64 / 64` |
 
+### LFM3 Multimodal Architecture (`lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`)
+
+Official LiquidAI multimodal checkpoints (`LiquidAI/LFM3-VL-2B`, `LiquidAI/LFM3-Audio-2B`, `LiquidAI/LFM3-Omni-2B`, pinned by 40-character HuggingFace commit revisions in `src/model_list.json` and `src/model_info.json`) run directly inside the single `lfm3` frontend/backend family without changing the public `lfm3_npu.hpp` ABI:
+
+1. **Streaming C++20 `safetensors -> Q4NX` Converter**: [src/include/models/lfm3/lfm3_q4nx_convert.hpp](../src/include/models/lfm3/lfm3_q4nx_convert.hpp) (also exposed via `src/tools/lfm3_q4nx_convert.cpp`) streams individual tensors from the pulled BF16 `model.safetensors` and writes `model.q4nx` atomically on first model load (`Q4_0` signed for backbone, vision tower, vision projector, audio LFM2, and audio projector linear projections; `Q4_1` unsigned for tied `lm_head.weight`; exact `BF16` for token embeddings, norms, conv taps, biases, vision `patchifier`, and audio downsampler convs).
+2. **AIE2-Accelerated Vision & Audio Input Encoders**:
+   - **Vision (`flm-dev-kit/FLM_DLL/detail/lfm3_npu/lfm3_vision.hpp`)**: `Lfm3VlVisionModel` (`14` hybrid Conv2d + bidirectional GQA layers, `D=1024`, `I=2560`, `16Q/8KV`, `DH=64`, 2D axial RoPE `theta=1e6`, merge-block patchifier `1536 -> 1024`) followed by `Lfm3VlMultiModalProjector` (`LayerNorm -> Linear(4096->4096) -> GELU -> Linear(4096->2048)`).
+   - **Audio (`flm-dev-kit/FLM_DLL/detail/lfm3_npu/lfm3_audio.hpp`)**: 128-bin Slaney log-mel spectrogram (`16 kHz, n_fft=400, hop=160, center=false`) -> `Lfm3OmniDownsampler` (3 stride-2 convolutions `128xT -> 768xceil(T/8)` with valid-frame masking) -> `17`-layer causal LFM2 encoder (`D=768`, `I=1792`, `8Q/4KV`, `DH=96`, `conv_L_cache=3`, sliding window `32`) -> `Lfm3OmniProjector` (`LayerNorm -> Linear(768->2048) -> GELU -> Linear(2048->2048)`).
+   - Both encoders dispatch linear projections onto the already-initialized 16-core AIE2 `GemmEngine` (zero additional `xrt::hw_context` allocations), validate exact `<|image|>` (`125030`) and `<|audio|>` (`125031`) placeholder counts, and inject projected BF16 embeddings into `lfm3_npu::prefill()` via ABI-safe `lfm3_multimodal_payload_t`.
+3. **Content-Hashed Media Prefix Reuse**: `LFM3` hashes raw media bytes per turn into `prompt_reuse_t`, dropping already-cached images and audio clips from follow-up turns (`11.1×` TTFT reduction on `lfm3-vl:2b`, `14.5×` on `lfm3-omni:2b`) while immediately invalidating cached KV state when media bytes change—even when two distinct images produce identical dimensions and token IDs.
+
 ## Current Boundaries & Roadmap
 
 1. **Single-Token Decode (`L = 1`)**: Runs on the host CPU (AVX-512). AIE2 NPU decode requires dedicated INT4/Q4 matvec bitstreams to stay memory-bandwidth-efficient at batch size 1.
 2. **HRX Runtime on AIE2**: The AIE2 GEMM path currently uses Linux XRT (`libxrt_coreutil`). HRX runtime support on 4-column AIE2 remains gated off until HRX supports 5-column `NPU1` devices.
-3. **Multimodal LFM3-2B (`VL`, `Audio`, `Omni`)**: Genuine LiquidAI multimodal checkpoints (`LFM3-VL-2B`, `LFM3-Audio-2B`, `LFM3-Omni-2B`) pair the LFM3 language backbone with dedicated CLIP-architecture vision/audio projector checkpoints (`mmproj`, 319–458 tensors). Supporting them requires Q4NX multimodal weight conversion, vision/audio encoder graphs, and image/audio token embedding injection into `lfm3_npu::prefill()`.
+3. **Audio Output Synthesis**: `lfm3-audio:2b` and `lfm3-omni:2b` implement audio input understanding (ASR / audio QA / combined vision+audio reasoning) with text output; their optional neural audio-output depthformer/codec head is not implemented.
 4. **Broader Model Support**: Remaining `aie2p`-only families (such as `qwen2`, `gemma`, `phi4`, and `qwen3.5`) can adopt `flm::q4nx::Aie2LinearRunner` and `flm::aie2::GemmEngine` with the same devkit source-build pattern.

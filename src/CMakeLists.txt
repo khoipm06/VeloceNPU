@@ -868,25 +868,29 @@ endif()
 
 # Stage catalog manifests and AIE2 overlays alongside the built binary so
 # out-of-tree builds run `flm list`, `flm pull`, and AIE2 inference without
-# manual symlinks.
+# manual symlinks, and stay in sync even when only manifest JSONs change.
 if(NOT CMAKE_BINARY_DIR STREQUAL CMAKE_SOURCE_DIR)
-    add_custom_command(TARGET flm POST_BUILD
+    set(_flm_stage_cmds
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:flm>"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/model_list.json"
             "$<TARGET_FILE_DIR:flm>/model_list.json"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/model_info.json"
             "$<TARGET_FILE_DIR:flm>/model_info.json"
-        COMMENT "Staging model_list.json and model_info.json beside flm"
     )
     if(EXISTS "${CMAKE_SOURCE_DIR}/xclbins_aie2")
-        add_custom_command(TARGET flm POST_BUILD
+        list(APPEND _flm_stage_cmds
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_SOURCE_DIR}/xclbins_aie2"
                 "$<TARGET_FILE_DIR:flm>/xclbins_aie2"
-            COMMENT "Staging xclbins_aie2 beside flm"
         )
     endif()
+    add_custom_target(flm_stage_assets ALL
+        ${_flm_stage_cmds}
+        COMMENT "Staging model_list.json, model_info.json, and xclbins_aie2 beside flm"
+    )
+    add_dependencies(flm flm_stage_assets)
 endif()
 
 # Default install location for model_list.json / xclbins (matches the app's

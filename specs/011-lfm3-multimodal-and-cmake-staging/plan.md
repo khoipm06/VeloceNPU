@@ -40,7 +40,7 @@
 ### 4. Multimodal Frontend, Media Preprocessing, CLI/Server, Prefix Cache, and Catalog
 - Extend `LM_Config::_normalize_multi_modal()` to propagate `vocab_size` from `lfm` (for `LFM3-Audio-2B`) in addition to `text_config`.
 - Extend `LFM3` (`modeling_lfm3.hpp`, `modeling_lfm3.cpp`, `modeling_lfm3_media.cpp`) with capability flags (`supports_vision`, `supports_audio`, `default_think`):
-  - Register `lfm3-vl`, `lfm3-audio`, `lfm3-omni` in `builtin_frontends.cpp` and `builtin_backends.cpp` (all backed by `lfm3_npu`).
+  - All four LFM3 models (`lfm3:1.7b`, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`) share the single `"lfm3"` family registration in `builtin_frontends.cpp` and `builtin_backends.cpp` (backed by `lfm3_npu`), distinguishing capabilities via catalog metadata (`vlm`, `asr`, `details.think`).
   - Auto-convert `model.safetensors -> model.q4nx` atomically in `load_model()` if `model.q4nx` is absent.
   - Handle upstream `tokenizer_config.json` without integer `bos_token_id`/`eos_token_id` cleanly by resolving from `config.json` / `tokenizer->encode()`.
   - Image preprocessing: `ImageReader` + `smart_resize(factor=32)` + `imgproc::resize_bicubic_antialias_rgb_planar_optimized` + `(x/255 - 0.5)/0.5` + exact LFM3-VL `[C, T=2, p_h, p_w]` merge-block patchify.

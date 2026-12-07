@@ -1,16 +1,16 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM + AVX-512 host runtime covering **18 models** across five engine families (`LFM3`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, and `EmbeddingGemma`).
+VeloceNPU is a C++20 local LLM, multimodal, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM + AVX-512 host runtime covering **21 models** across five engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, and `EmbeddingGemma`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 18 models across `lfm3`, `lfm2`, `llama3`, `qwen3`, and `embed-gemma` engines (16-core AIE2 NPU GEMM via XRT + fused AVX-512 host decode/attention + multi-slot prefix caching + co-loaded chat and embeddings) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 21 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, and `embed-gemma` engines (16-core AIE2 NPU GEMM via XRT + fused AVX-512 host decode/attention + multi-slot & content-hashed media prefix caching + co-loaded chat and embeddings) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
-See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architecture, overlay design, measured benchmarks, and the roadmap for multimodal LFM3-2B encoders and additional AIE2 models.
+See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architecture, overlay design, multimodal encoder pipelines, measured benchmarks, and remaining boundaries.
 
 ## Quick Start (Linux XRT — AIE2 & AIE2P)
 
@@ -21,7 +21,7 @@ See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architec
 
 ### Build
 
-Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and install the verified AIE2 overlays from `src/xclbins_aie2/`:
+Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and stage `model_list.json`, `model_info.json`, and `xclbins_aie2/` alongside `flm` so both build-tree (`./build-xrt/flm`) and installed (`./dist-xrt/bin/flm`) binaries work out of the box:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git
@@ -63,15 +63,19 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 # List models supported on the detected NPU platform
 ./dist-xrt/bin/flm list
 
-# Interactive CLI chat (pulls automatically if absent; also supports lfm2:1.2b, llama3.2:1b, qwen3:0.6b, ...)
+# Interactive CLI chat (pulls automatically if absent; multimodal models accept `/input <path>`)
 ./dist-xrt/bin/flm run lfm3:1.7b
-./dist-xrt/bin/flm run qwen3:0.6b
+./dist-xrt/bin/flm run lfm3-vl:2b
+./dist-xrt/bin/flm run lfm3-omni:2b
 
-# OpenAI-compatible HTTP server (chat, standalone embeddings, or co-loaded chat + embeddings)
+# OpenAI-compatible HTTP server (chat, image_url/input_audio multimodal, standalone or co-loaded embeddings)
 ./dist-xrt/bin/flm serve llama3.2:1b --port 52625
+./dist-xrt/bin/flm serve lfm3-omni:2b --port 52625
 ./dist-xrt/bin/flm serve -e embed-gemma:300m --port 52625
 ./dist-xrt/bin/flm serve qwen3:0.6b -e embed-gemma:300m --port 52625
 ```
+
+First load of `lfm3-vl:2b`, `lfm3-audio:2b`, or `lfm3-omni:2b` atomically converts the pulled HuggingFace `model.safetensors` into a local `model.q4nx` cache inside the model directory (no Python or PyTorch runtime required). Multimodal models support image and/or audio understanding with text output.
 
 ## Environment Variables
 

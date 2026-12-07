@@ -1,7 +1,7 @@
 # Feature Specification: CMake Asset Staging & Genuine LFM3 Multimodal (VL / Audio / Omni) on AIE2
 
 **Spec ID**: `011-lfm3-multimodal-and-cmake-staging`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
@@ -19,7 +19,7 @@
    - `src/CMakeLists.txt` stages `model_list.json`, `model_info.json`, and `xclbins_aie2/` beside `flm` on `POST_BUILD`, `utils::find_xclbin_path()` falls back to `xclbins_aie2` when `xclbins` is absent, and `src/Makefile` `serve` targets copy `model_info.json`.
    - A fresh out-of-tree Linux build runs `./flm list` and `./flm pull` path resolution with zero manual symlinks.
 2. **Reproducible Streaming C++20 Q4NX Converter**:
-   - `flm-dev-kit/FLM_DLL/include/modules/lfm3_q4nx_convert.hpp` and standalone CLI `src/tools/lfm3_q4nx_convert.cpp` convert official BF16 `model.safetensors` from `LiquidAI/LFM3-VL-2B`, `LiquidAI/LFM3-Audio-2B`, and `LiquidAI/LFM3-Omni-2B` into canonical `model.q4nx` atomically with zero Python/PyTorch runtime dependency:
+   - `src/include/models/lfm3/lfm3_q4nx_convert.hpp` and standalone CLI `src/tools/lfm3_q4nx_convert.cpp` convert official BF16 `model.safetensors` from `LiquidAI/LFM3-VL-2B`, `LiquidAI/LFM3-Audio-2B`, and `LiquidAI/LFM3-Omni-2B` into canonical `model.q4nx` atomically with zero Python/PyTorch runtime dependency:
      - Q4_0 signed Q4NX for backbone, vision tower, vision projector, audio LFM2, and audio projector linear projections.
      - Q4_1 unsigned Q4NX for `lm_head.weight` (tied from `embed_tokens.weight`).
      - Exact BF16 for `model.token_embd.weight`, norms, conv taps, biases, `patchifier`, and audio downsampler convs.
