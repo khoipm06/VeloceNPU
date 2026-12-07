@@ -120,6 +120,9 @@ struct qwen3_npu::Impl{
     bool is_aie2 = false;
     float aie2_rms_eps = qwen3_desc::rms_eps;
     std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+    std::vector<flm::aie2::Q4MvWeightBo> aie2_proj_bos;
+    flm::aie2::Q4MvWeightBo aie2_lm_head_bo;
+    flm::q4nx::MappedEmbedding aie2_mapped_embedding;
     std::vector<aie2_layer_views> aie2_layers;
     flm::q4nx::qmat aie2_lm_head;
     aie2_scratch_buffers aie2_scratch;

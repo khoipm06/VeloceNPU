@@ -439,6 +439,7 @@ private:
     bool is_aie2 = false;
     uint32_t vocab_size = 0;
     std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+    flm::q4nx::MappedEmbedding aie2_mapped_embedding;
     std::vector<float> aie2_rope_cos_local;
     std::vector<float> aie2_rope_sin_local;
     std::vector<float> aie2_rope_cos_global;

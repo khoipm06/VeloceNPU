@@ -20,8 +20,10 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
 
     this->model_path = config.model_path;
     this->vocab_size = static_cast<uint32_t>(config.get("vocab_size"));
-    this->embedding = std::make_unique<Embedding>(this->vocab_size, config.get("hidden_size"));
     this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
+    if (!this->is_aie2) {
+        this->embedding = std::make_unique<Embedding>(this->vocab_size, config.get("hidden_size"));
+    }
 
     if (this->is_aie2) {
         this->gemm_app_manager = nullptr;
@@ -86,7 +88,8 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
             32,
             intermediate_size,
             2 * intermediate_size,
-            "host fallback: AIE2 (NPU1) detected, using AVX-512 BF16 matmul below min_tokens");
+            "host fallback: AIE2 (NPU1) detected, using AVX-512 BF16 matmul below min_tokens",
+            false);
         return;
     }
 
@@ -170,7 +173,24 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
 void gemma_embedding::Impl::load_weights(Q4NX& q4nx){
     // read qkv weights
     LOG_VERBOSE(1, "Loading embedding weights");
-    this->embedding->init_weights(&q4nx, "embed_tokens");
+    if (this->is_aie2) {
+        bool emb_mapped = false;
+        if (q4nx.has_tensor("embed_tokens.weight")) {
+            const auto meta = q4nx.get_tensor_metadata("embed_tokens.weight");
+            const size_t expected = static_cast<size_t>(this->vocab_size) * static_cast<size_t>(D) * sizeof(uint16_t);
+            if (meta.offsets.size() >= 2 && meta.offsets[1] - meta.offsets[0] >= expected) {
+                emb_mapped = this->aie2_mapped_embedding.open(
+                    utils::path_join(this->model_path, "model.q4nx"),
+                    meta.offsets[0], static_cast<int>(this->vocab_size), D);
+            }
+        }
+        if (!emb_mapped) {
+            this->embedding = std::make_unique<Embedding>(this->vocab_size, D);
+            this->embedding->init_weights(&q4nx, "embed_tokens");
+        }
+    } else {
+        this->embedding->init_weights(&q4nx, "embed_tokens");
+    }
 
     q4nx.load_weights(this->norm_weights, "norm.weight");
 
@@ -205,11 +225,18 @@ buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
 
     this->aie2_runner->begin_prefill();
     this->_aie2_ensure_rope_tables(L);
+    if (this->aie2_mapped_embedding.valid()) {
+        this->aie2_mapped_embedding.prefetch_tokens(tokens.data(), static_cast<size_t>(L));
+    }
     for (int l = 0; l < L; l++) {
         if (tokens[l] < 0 || static_cast<uint32_t>(tokens[l]) >= this->vocab_size) {
             throw std::runtime_error("gemma_embedding: token id out of range");
         }
-        this->embedding->forward(tokens[l], this->tensor_residual[l]);
+        if (this->aie2_mapped_embedding.valid()) {
+            this->aie2_mapped_embedding.lookup(tokens[l], u16p(this->tensor_residual[l].data()));
+        } else {
+            this->embedding->forward(tokens[l], this->tensor_residual[l]);
+        }
     }
 
     constexpr float kAttnScale = 0.0625f;      // 1 / sqrt(DH = 256)

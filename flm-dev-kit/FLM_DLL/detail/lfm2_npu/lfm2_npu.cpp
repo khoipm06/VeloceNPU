@@ -33,12 +33,34 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
 
     if (this->is_aie2) {
         this->layer_app_manager = nullptr;
-        this->lm_head_weights = buffer<u8>(desc.get_lm_head_w_size());
+        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+        this->aie2_runner->init(npu_instance, config.exec_path, "lfm2");
+
+        const size_t lm_bytes = desc.get_lm_head_w_size();
+        if (this->aie2_runner->decode_ready()) {
+            this->aie2_lm_head_bo = this->aie2_runner->alloc_weight_bo(lm_bytes);
+        }
+        if (this->aie2_lm_head_bo.valid()) {
+            this->lm_head_weights = buffer<u8>(this->aie2_lm_head_bo.ptr, lm_bytes);
+        } else {
+            this->lm_head_weights = buffer<u8>(lm_bytes);
+            flm::q4nx::advise_hugepage(this->lm_head_weights.data(), lm_bytes);
+        }
+
         this->logits = buffer<bf16>(desc.vocab_size);
         this->final_rms_weight = buffer<bf16>(D);
         this->x = buffer<bf16>(D);
+        this->aie2_proj_bos.resize(num_hidden_layers);
         for (uint32_t i = 0; i < num_hidden_layers; i++) {
-            proj_weights[i] = buffer<u8>(desc.total_proj_weights_byte_size);
+            if (this->aie2_runner->decode_ready()) {
+                this->aie2_proj_bos[i] = this->aie2_runner->alloc_weight_bo(desc.total_proj_weights_byte_size);
+            }
+            if (this->aie2_proj_bos[i].valid()) {
+                proj_weights[i] = buffer<u8>(this->aie2_proj_bos[i].ptr, desc.total_proj_weights_byte_size);
+            } else {
+                proj_weights[i] = buffer<u8>(desc.total_proj_weights_byte_size);
+                flm::q4nx::advise_hugepage(proj_weights[i].data(), desc.total_proj_weights_byte_size);
+            }
             rms_weights[i] = buffer<bf16>(desc.rms_weights_byte_size / sizeof(bf16));
             kv_caches[i] = is_attn_layer(i)
                 ? buffer<bf16>(kv_cache_size)
@@ -51,9 +73,6 @@ lfm2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX
         this->K47_offset = band;
         this->V03_offset = band * 2;
         this->V47_offset = band * 3;
-        this->embedding = std::make_unique<Embedding>(desc.vocab_size, D);
-        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
-        this->aie2_runner->init(npu_instance, config.exec_path, "lfm2");
         this->set_context_length(0);
         return;
     }
@@ -198,12 +217,19 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
     ensure_cap(sc.conv_y, static_cast<size_t>(n) * D);
     ensure_cap(sc.conv_all, static_cast<size_t>(H + n) * D);
 
+    if (this->aie2_mapped_embedding.valid()) {
+        this->aie2_mapped_embedding.prefetch_tokens(ids, static_cast<size_t>(n));
+    }
     for (int t = 0; t < n; t++) {
         if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= desc.vocab_size) {
             throw std::runtime_error("lfm2_npu: token id out of range");
         }
-        buffer<bf16> row_view(reinterpret_cast<bf16*>(sc.x_buf.data() + static_cast<size_t>(t) * D), desc.D);
-        embedding->forward(ids[t], row_view);
+        if (this->aie2_mapped_embedding.valid()) {
+            this->aie2_mapped_embedding.lookup(ids[t], sc.x_buf.data() + static_cast<size_t>(t) * D);
+        } else {
+            buffer<bf16> row_view(reinterpret_cast<bf16*>(sc.x_buf.data() + static_cast<size_t>(t) * D), desc.D);
+            embedding->forward(ids[t], row_view);
+        }
     }
 
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
@@ -218,10 +244,11 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
             rms_norm_vec(&sc.h_buf[static_cast<size_t>(t) * D], &sc.x_buf[static_cast<size_t>(t) * D], pre_norm, D, eps);
         }
 
+        const auto& pbo = aie2_proj_bos[li];
         if (is_attn_layer(li)) {
-            aie2_runner->linear(sc.q.data(), DQ, lw.q_proj, sc.h_buf.data(), D, n, "q_proj");
-            aie2_runner->linear(sc.k.data(), DK, lw.k_proj, sc.h_buf.data(), D, n, "k_proj");
-            aie2_runner->linear(sc.v.data(), DK, lw.v_proj, sc.h_buf.data(), D, n, "v_proj");
+            aie2_runner->linear_bo(sc.q.data(), DQ, lw.q_proj, pbo, wd.attn_q.offset, sc.h_buf.data(), D, n, "q_proj");
+            aie2_runner->linear_bo(sc.k.data(), DK, lw.k_proj, pbo, wd.attn_k.offset, sc.h_buf.data(), D, n, "k_proj");
+            aie2_runner->linear_bo(sc.v.data(), DK, lw.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
 
             const uint8_t* rr_base = reinterpret_cast<const uint8_t*>(rope_rms_weights[li].data());
             const uint16_t* q_norm_w = reinterpret_cast<const uint16_t*>(rr_base + wd.attn_q_norm.offset);
@@ -270,9 +297,9 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
 
             gqa_attention_host(sc.attn_o.data(), sc.q.data(), kv, n, pos0, desc.num_heads, desc.num_kv_heads, desc.DH,
                                K03_offset, K47_offset, V03_offset, V47_offset);
-            aie2_runner->linear(sc.mix_buf.data(), D, lw.o_proj, sc.attn_o.data(), DQ, n, "o_proj");
+            aie2_runner->linear_bo(sc.mix_buf.data(), D, lw.o_proj, pbo, wd.attn_output.offset, sc.attn_o.data(), DQ, n, "o_proj");
         } else {
-            aie2_runner->linear(sc.bcx.data(), 3 * D, lw.conv_in, sc.h_buf.data(), D, n, "conv_in");
+            aie2_runner->linear_bo(sc.bcx.data(), 3 * D, lw.conv_in, pbo, wd.conv_in.offset, sc.h_buf.data(), D, n, "conv_in");
 
             uint16_t* hist = u16p(kv_caches[li].data());
             std::memcpy(sc.conv_all.data(), hist, static_cast<size_t>(H) * D * sizeof(uint16_t));
@@ -298,7 +325,7 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
                 }
             }
             std::memcpy(hist, &sc.conv_all[static_cast<size_t>(n) * D], static_cast<size_t>(H) * D * sizeof(uint16_t));
-            aie2_runner->linear(sc.mix_buf.data(), D, lw.conv_out, sc.conv_y.data(), D, n, "conv_out");
+            aie2_runner->linear_bo(sc.mix_buf.data(), D, lw.conv_out, pbo, wd.conv_out.offset, sc.conv_y.data(), D, n, "conv_out");
         }
 
         residual_add(sc.x_buf.data(), sc.mix_buf.data(), static_cast<size_t>(n) * D);
@@ -307,8 +334,9 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
         for (int t = 0; t < n; t++) {
             rms_norm_vec(&sc.h_buf[static_cast<size_t>(t) * D], &sc.x_buf[static_cast<size_t>(t) * D], post_norm, D, eps);
         }
-        aie2_runner->linear_swiglu(sc.gate_buf.data(), sc.up_buf.data(), lw.ffn_up, lw.ffn_gate, sc.h_buf.data(), D, I, n);
-        aie2_runner->linear(sc.mix_buf.data(), D, lw.ffn_down, sc.gate_buf.data(), I, n, "ffn_down");
+        aie2_runner->linear_swiglu_bo(sc.gate_buf.data(), sc.up_buf.data(), lw.ffn_up, lw.ffn_gate,
+                                      pbo, wd.ffn_up.offset, lfm2_desc::UP_GATE_OUTDIM_REORDER, sc.h_buf.data(), D, I, n);
+        aie2_runner->linear_bo(sc.mix_buf.data(), D, lw.ffn_down, pbo, wd.ffn_down.offset, sc.gate_buf.data(), I, n, "ffn_down");
         residual_add(sc.x_buf.data(), sc.mix_buf.data(), static_cast<size_t>(n) * D);
     }
 
@@ -318,7 +346,7 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
 
     ensure_cap(sc.last, static_cast<size_t>(D));
     rms_norm_vec(sc.last.data(), &sc.x_buf[static_cast<size_t>(n - 1) * D], u16p(final_rms_weight.data()), D, eps);
-    matmul(u16p(logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, sc.last.data(), D, 1);
+    aie2_runner->linear_vec_bo(u16p(logits.data()), aie2_lm_head, aie2_lm_head_bo, 0, sc.last.data(), "lm_head");
     return logits;
 }
 
@@ -337,14 +365,37 @@ buffer<bf16> lfm2_npu::Impl::_aie2_prefill(std::vector<int>& ids) {
 }
 
 void lfm2_npu::Impl::load_weights(Q4NX& q4nx){
-    this->embedding->init_weights(&q4nx, "model.token_embd");
+    if (this->is_aie2) {
+        bool emb_mapped = false;
+        if (q4nx.has_tensor("model.token_embd.weight")) {
+            const auto meta = q4nx.get_tensor_metadata("model.token_embd.weight");
+            const size_t expected = static_cast<size_t>(desc.vocab_size) * static_cast<size_t>(desc.D) * sizeof(uint16_t);
+            if (meta.offsets.size() >= 2 && meta.offsets[1] - meta.offsets[0] >= expected) {
+                emb_mapped = this->aie2_mapped_embedding.open(
+                    utils::path_join(config.model_path, "model.q4nx"),
+                    meta.offsets[0], static_cast<int>(desc.vocab_size), static_cast<int>(desc.D));
+            }
+        }
+        if (!emb_mapped) {
+            this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+            this->embedding->init_weights(&q4nx, "model.token_embd");
+        }
+    } else {
+        this->embedding->init_weights(&q4nx, "model.token_embd");
+    }
     this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
+    if (this->aie2_lm_head_bo.valid()) {
+        this->aie2_lm_head_bo.sync_to_device();
+    }
 
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
         this->desc.load_layer_weights(layer_idx, q4nx,
             this->proj_weights[layer_idx],
             this->rms_weights[layer_idx],
             this->rope_rms_weights[layer_idx]);
+        if (layer_idx < this->aie2_proj_bos.size() && this->aie2_proj_bos[layer_idx].valid()) {
+            this->aie2_proj_bos[layer_idx].sync_to_device();
+        }
     }
     if (this->is_aie2) {
         this->_aie2_build_views();
@@ -511,7 +562,7 @@ buffer<bf16> lfm2_npu::Impl::get_logits(buffer<bf16>& x){
     if (this->is_aie2) {
         std::vector<uint16_t> last(desc.D);
         flm::q4nx::rms_norm_vec(last.data(), flm::q4nx::u16p(x.data()), flm::q4nx::u16p(final_rms_weight.data()), static_cast<int>(desc.D), this->aie2_rms_eps);
-        flm::q4nx::matmul(flm::q4nx::u16p(this->logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, last.data(), static_cast<int>(desc.D), 1);
+        this->aie2_runner->linear_vec_bo(flm::q4nx::u16p(this->logits.data()), aie2_lm_head, aie2_lm_head_bo, 0, last.data(), "lm_head");
         return this->logits;
     }
     this->lm_head(this->logits, this->lm_head_weights, this->x, this->final_rms_weight);
