@@ -3,6 +3,7 @@
 ///        quantization round-trip fidelity, and atomic packaging.
 
 #include "models/lfm3/lfm3_q4nx_convert.hpp"
+#include "models/lfm3/lfm3_media_preprocess.hpp"
 #include "modules/aie2_q4nx_host.hpp"
 #include "lfm3_vision.hpp"
 #include "lfm3_audio.hpp"
@@ -1164,6 +1165,129 @@ void test_audio_encoder_vs_fp32_oracle() {
     }
 }
 
+void test_media_preprocessing() {
+    // 1. smart_resize bounds & rounding
+    {
+        auto [h1, w1] = flm::lfm3::lfm3_smart_resize(100, 100, 32, 65536, 1048576);
+        REQUIRE(h1 == 256 && w1 == 256);
+        REQUIRE(h1 % 32 == 0 && w1 % 32 == 0);
+
+        auto [h2, w2] = flm::lfm3::lfm3_smart_resize(2000, 1000, 32, 65536, 1048576);
+        REQUIRE(h2 == 1440 && w2 == 704);
+        REQUIRE(static_cast<int64_t>(h2) * w2 <= 1048576);
+
+        bool threw = false;
+        try { (void)flm::lfm3::lfm3_smart_resize(10000, 10, 32, 65536, 1048576); }
+        catch (const std::invalid_argument&) { threw = true; }
+        REQUIRE(threw);
+    }
+
+    // 2. lfm3_patchify_chw exact [grid_h/2, grid_w/2, 2, 2, C=3, T=2, 16, 16] layout check on non-square 64x96
+    {
+        const int H = 64, W = 96, ps = 16, ms = 2, ts = 2;
+        std::vector<float> chw(static_cast<size_t>(3) * H * W);
+        for (int c = 0; c < 3; ++c) {
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    // Use exact integer-valued floats <= 256 so BF16 conversion is lossless
+                    const float val = static_cast<float>(c * 64 + (y % 8) * 8 + (x % 8)) * 0.25f +
+                                      static_cast<float>((y / ps) * 16 + (x / ps));
+                    chw[(static_cast<size_t>(c) * H + y) * W + x] = val;
+                }
+            }
+        }
+        std::vector<uint16_t> patches;
+        int gh = 0, gw = 0, n_soft = 0;
+        flm::lfm3::lfm3_patchify_chw(chw.data(), H, W, ps, ms, ts, patches, gh, gw, n_soft);
+        REQUIRE(gh == 4 && gw == 6 && n_soft == 6);
+        const size_t patch_dim = static_cast<size_t>(3) * ts * ps * ps; // 1536
+        REQUIRE(patches.size() == static_cast<size_t>(gh * gw) * patch_dim);
+
+        size_t p = 0;
+        for (int bh = 0; bh < gh / ms; ++bh) {
+            for (int bw = 0; bw < gw / ms; ++bw) {
+                for (int ih = 0; ih < ms; ++ih) {
+                    for (int iw = 0; iw < ms; ++iw) {
+                        const int r0 = (bh * ms + ih) * ps;
+                        const int c0 = (bw * ms + iw) * ps;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            for (int tp = 0; tp < ts; ++tp) {
+                                for (int ph = 0; ph < ps; ++ph) {
+                                    for (int pw = 0; pw < ps; ++pw) {
+                                        const size_t idx = p * patch_dim +
+                                            (((static_cast<size_t>(ch) * ts + tp) * ps + ph) * ps + pw);
+                                        const uint16_t want = flm::lfm3::media_f2bf(
+                                            chw[(static_cast<size_t>(ch) * H + (r0 + ph)) * W + (c0 + pw)]);
+                                        REQUIRE(patches[idx] == want);
+                                    }
+                                }
+                            }
+                        }
+                        ++p;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Audio padding, frame counts, token counts, and log-mel affine normalization
+    {
+        REQUIRE(flm::lfm3::lfm3_audio_pad_length(1) == 400);
+        REQUIRE(flm::lfm3::lfm3_audio_num_frames(1) == 1);
+        REQUIRE(flm::lfm3::lfm3_audio_num_tokens(1) == 1);
+
+        REQUIRE(flm::lfm3::lfm3_audio_pad_length(400) == 400);
+        REQUIRE(flm::lfm3::lfm3_audio_num_frames(400) == 1);
+
+        REQUIRE(flm::lfm3::lfm3_audio_pad_length(401) == 560);
+        REQUIRE(flm::lfm3::lfm3_audio_num_frames(401) == 2);
+        REQUIRE(flm::lfm3::lfm3_audio_num_tokens(2) == 1);
+
+        REQUIRE(flm::lfm3::lfm3_audio_pad_length(16000) == 16080);
+        REQUIRE(flm::lfm3::lfm3_audio_num_frames(16000) == 99);
+        REQUIRE(flm::lfm3::lfm3_audio_num_tokens(99) == 13);
+
+        // [T=2, M=3] -> [M=3, T=2]
+        const float mel_t[6] = {
+            0.0f, 1e-15f, 1.0f,
+            1e-4f, 100.0f, 1e-12f
+        };
+        std::vector<float> out;
+        flm::lfm3::lfm3_finalize_log_mel_transposed(mel_t, 2, 3, -12.0f, 4.0f, 4.0f, out);
+        REQUIRE(out.size() == 6);
+        REQUIRE(std::fabs(out[0 * 2 + 0] - (-2.0f)) < 1e-5f); // m=0, t=0: 0 -> floor -12 -> (-12+4)/4 = -2
+        REQUIRE(std::fabs(out[0 * 2 + 1] - 0.0f) < 1e-5f);    // m=0, t=1: 1e-4 -> -4 -> 0
+        REQUIRE(std::fabs(out[1 * 2 + 0] - (-2.0f)) < 1e-5f); // m=1, t=0: 1e-15 -> floor -12 -> -2
+        REQUIRE(std::fabs(out[1 * 2 + 1] - 1.5f) < 1e-5f);    // m=1, t=1: 100 -> 2 -> (2+4)/4 = 1.5
+        REQUIRE(std::fabs(out[2 * 2 + 0] - 1.0f) < 1e-5f);    // m=2, t=0: 1 -> 0 -> 1.0
+        REQUIRE(std::fabs(out[2 * 2 + 1] - (-2.0f)) < 1e-5f); // m=2, t=1: 1e-12 -> -12 -> -2
+    }
+
+    // 4. Placeholder token expansion + mismatch error checks
+    {
+        const std::vector<int> raw = {1, 125009, 125030, 125010, 5, 125031, 125009, 125030, 125010, 9};
+        const auto exp = flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {3, 2}, 125031, {4});
+        const std::vector<int> want = {
+            1, 125009, 125030, 125030, 125030, 125010,
+            5, 125031, 125031, 125031, 125031,
+            125009, 125030, 125030, 125010, 9
+        };
+        REQUIRE(exp == want);
+
+        bool threw = false;
+        try { (void)flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {3}, 125031, {4}); }
+        catch (const std::runtime_error&) { threw = true; }
+        REQUIRE(threw);
+
+        threw = false;
+        try { (void)flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {3, 2, 1}, 125031, {4}); }
+        catch (const std::runtime_error&) { threw = true; }
+        REQUIRE(threw);
+    }
+
+    std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand) ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1173,6 +1297,7 @@ int main() {
     test_payload_mirror_identical();
     test_vision_encoder_vs_fp32_oracle();
     test_audio_encoder_vs_fp32_oracle();
+    test_media_preprocessing();
     std::cout << "All LFM3 multimodal tests passed!\n";
     return 0;
 }

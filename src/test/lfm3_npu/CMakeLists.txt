@@ -12,6 +12,13 @@ add_npu_test(
     USE_SAMPLER
     SOURCES
         "${CMAKE_SOURCE_DIR}/../../common/AutoModel/modeling_lfm3.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/AutoModel/modeling_lfm3_media.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/image_process_utils/imageproc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/image_process_utils/imageprocAVX512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/audio_process_utils/audioproc.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/audio_process_utils/audioprocAVX512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/image/image_reader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../common/audio/audio_reader.cpp"
 )
 
 # Configure runtime linking to support both static Boost and dynamic tokenizers_cpp
