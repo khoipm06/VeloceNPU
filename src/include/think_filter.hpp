@@ -2,10 +2,44 @@
 /// \brief Streaming reasoning block formatter for interactive CLI output
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
 #include <ostream>
 #include <streambuf>
 #include <string>
+#include <string_view>
 #include <utility>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+/// \brief Decide whether CLI output should include ANSI color escape sequences.
+/// Respects TTY detection, the NO_COLOR standard (non-empty disables color), and TERM=dumb.
+inline bool should_use_ansi_color(bool is_tty, const char* no_color_env, const char* term_env) {
+    if (!is_tty) {
+        return false;
+    }
+    if (no_color_env != nullptr && no_color_env[0] != '\0') {
+        return false;
+    }
+    if (term_env != nullptr && std::string_view(term_env) == "dumb") {
+        return false;
+    }
+    return true;
+}
+
+/// \brief Query whether stdout is an interactive terminal that allows ANSI escape codes.
+inline bool cli_stdout_supports_ansi() {
+#if defined(_WIN32)
+    const bool is_tty = (_isatty(_fileno(stdout)) != 0);
+#else
+    const bool is_tty = (isatty(STDOUT_FILENO) != 0);
+#endif
+    return should_use_ansi_color(is_tty, std::getenv("NO_COLOR"), std::getenv("TERM"));
+}
 
 class think_streambuf : public std::streambuf {
 private:
@@ -18,6 +52,7 @@ private:
     bool trim_post_close_newlines_ = false;
     bool finished_ = false;
     char last_body_char_ = '\0';
+    std::string leading_ws_;
     std::string pending_;
 
     static size_t longest_prefix_suffix(const std::string& buf, const std::string& target) {
@@ -35,14 +70,35 @@ private:
         if (len == 0) {
             return;
         }
+        size_t pos = 0;
         if (!header_emitted_) {
+            while (pos < len) {
+                const char ch = data[pos];
+                if (ch == '\r' || ch == '\n') {
+                    leading_ws_.clear();
+                    ++pos;
+                } else if (ch == ' ' || ch == '\t') {
+                    leading_ws_.push_back(ch);
+                    ++pos;
+                } else {
+                    break;
+                }
+            }
+            if (pos == len) {
+                return;
+            }
             if (use_ansi_) {
                 out_stream_ << "\033[90m";
             }
             out_stream_ << "<think>\n";
             header_emitted_ = true;
+            if (!leading_ws_.empty()) {
+                out_stream_.write(leading_ws_.data(), static_cast<std::streamsize>(leading_ws_.size()));
+                leading_ws_.clear();
+            }
         }
-        out_stream_.write(data, static_cast<std::streamsize>(len));
+        const size_t rem = len - pos;
+        out_stream_.write(data + pos, static_cast<std::streamsize>(rem));
         last_body_char_ = data[len - 1];
     }
 
@@ -76,6 +132,7 @@ private:
                     in_think_ = false;
                     header_emitted_ = false;
                     last_body_char_ = '\0';
+                    leading_ws_.clear();
                     trim_post_close_newlines_ = true;
                 }
                 return;
@@ -108,6 +165,7 @@ private:
                 in_think_ = true;
                 header_emitted_ = false;
                 last_body_char_ = '\0';
+                leading_ws_.clear();
             }
             return;
         }
@@ -152,6 +210,7 @@ public:
             }
             in_think_ = false;
             header_emitted_ = false;
+            leading_ws_.clear();
         } else if (!pending_.empty()) {
             out_stream_.write(pending_.data(), static_cast<std::streamsize>(pending_.size()));
             pending_.clear();

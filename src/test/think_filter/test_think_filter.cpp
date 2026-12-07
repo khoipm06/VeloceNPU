@@ -104,6 +104,26 @@ void test_empty_think_blocks_suppressed() {
 
     check_eq(stream_chunks({}, "<think>", "</think>", true, true),
              "", "prefilled_zero_tokens");
+
+    check_eq(stream_chunks({"   ", "\t\n  ", "</think>", "\n", "Answer"}, "<think>", "</think>", true, true),
+             "Answer", "prefilled_whitespace_only_suppressed");
+
+    check_eq(stream_chunks({"<think>", "  \t\n ", "</think>", "\n", "Answer"}, "<think>", "</think>", false, true),
+             "Answer", "inline_whitespace_only_suppressed");
+
+    check_eq(stream_chunks({"   ", "\t"}, "<think>", "</think>", true, true),
+             "", "prefilled_whitespace_only_truncated_no_ansi");
+
+    check_eq(stream_chunks({"\n", "  indented line", "</think>", "\n", "Done"}, "<think>", "</think>", true, false),
+             "<think>\n  indented line\n</think>\n\nDone", "preserves_leading_indentation_when_non_empty");
+}
+
+void test_ansi_color_policy() {
+    check_true(should_use_ansi_color(true, nullptr, "xterm-256color"), "tty_default_ansi_on");
+    check_true(should_use_ansi_color(true, "", "xterm-256color"), "tty_empty_no_color_ansi_on");
+    check_true(!should_use_ansi_color(false, nullptr, "xterm-256color"), "non_tty_ansi_off");
+    check_true(!should_use_ansi_color(true, "1", "xterm-256color"), "no_color_disables_ansi");
+    check_true(!should_use_ansi_color(true, nullptr, "dumb"), "term_dumb_disables_ansi");
 }
 
 void test_truncated_unclosed_and_partial_tail() {
@@ -203,6 +223,7 @@ int main() {
     test_multiple_blocks_and_plain_mode();
     test_gemma4_custom_markers();
     test_utf8_through_wstream_buf_and_think_filter();
+    test_ansi_color_policy();
     test_chat_format_prefill_integration();
 
     if (g_failures != 0) {

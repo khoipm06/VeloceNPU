@@ -19,8 +19,39 @@
 #include <iomanip>
 #include <fstream>
 #include <algorithm>
+#include <csignal>
 #include <thread>
 #include <chrono>
+
+namespace {
+
+volatile std::sig_atomic_t g_runner_gen_cancelled = 0;
+
+void runner_sigint_handler(int) {
+    g_runner_gen_cancelled = 1;
+}
+
+class ScopedSigintCancel {
+public:
+    ScopedSigintCancel() : prev_(std::signal(SIGINT, runner_sigint_handler)) {
+        g_runner_gen_cancelled = 0;
+    }
+    ~ScopedSigintCancel() {
+        std::signal(SIGINT, prev_);
+        g_runner_gen_cancelled = 0;
+    }
+    ScopedSigintCancel(const ScopedSigintCancel&) = delete;
+    ScopedSigintCancel& operator=(const ScopedSigintCancel&) = delete;
+
+    bool cancelled() const {
+        return g_runner_gen_cancelled != 0;
+    }
+
+private:
+    void (*prev_)(int);
+};
+
+} // namespace
 
 /// \brief Command map for command line input
 std::map<std::string, runner_cmd_t> cmd_map = {
@@ -388,11 +419,13 @@ void Runner::run() {
             
             // Use harmony filter for Harmony models (gpt-oss), or think filter when the model format has reasoning
             const chat_format_spec& chat_fmt = this->auto_chat_engine->get_chat_format();
+            ScopedSigintCancel cancel_guard;
+            auto is_cancelled = [&cancel_guard]() { return cancel_guard.cancelled(); };
             if (chat_fmt.kind == chat_format_kind::HARMONY ||
                 this->auto_chat_engine->get_current_model().find("gpt-oss") != std::string::npos) {
                 cli_harmony_filter harmony_filter_ostream(std::cout);
                 try {
-                    this->auto_chat_engine->generate(meta_info, this->generate_limit, harmony_filter_ostream);
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, harmony_filter_ostream, is_cancelled);
                 }
                 catch (const std::exception& e) {
                     header_print("ERROR", "Generation error: " + std::string(e.what()));
@@ -404,9 +437,10 @@ void Runner::run() {
                     chat_fmt, meta_info.prompt_tail, meta_info.continue_final_message);
                 const bool start_in_think = !prefill.empty() && prefill == chat_fmt.reasoning_start;
                 cli_think_filter think_filter_ostream(
-                    base_ostream, chat_fmt.reasoning_start, chat_fmt.reasoning_end, start_in_think, true);
+                    base_ostream, chat_fmt.reasoning_start, chat_fmt.reasoning_end,
+                    start_in_think, cli_stdout_supports_ansi());
                 try {
-                    this->auto_chat_engine->generate(meta_info, this->generate_limit, think_filter_ostream);
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, think_filter_ostream, is_cancelled);
                 }
                 catch (const std::exception& e) {
                     think_filter_ostream.finish();
@@ -417,7 +451,7 @@ void Runner::run() {
                 think_filter_ostream.finish();
             } else {
                 try {
-                    this->auto_chat_engine->generate(meta_info, this->generate_limit, base_ostream);
+                    this->auto_chat_engine->generate(meta_info, this->generate_limit, base_ostream, is_cancelled);
                 }
                 catch (const std::exception& e) {
                     header_print("ERROR", "Generation error: " + std::string(e.what()));
