@@ -932,7 +932,7 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
 void test_aie2_catalog_only_admits_explicit_aie2_models() {
     auto models = open_catalog("aie2", {"flm"});
     const std::set<std::string> expected_aie2_tags = {
-        "lfm3:1.7b",
+        "lfm3:1.7b", "lfm3-vl:2b", "lfm3-audio:2b", "lfm3-omni:2b",
         "lfm2:1.2b", "lfm2:2.6b", "lfm2-trans:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b",
         "llama3.2:1b", "llama3.2:3b", "llama3.1:8b", "deepseek-r1:8b",
         "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3:8b",

@@ -166,7 +166,9 @@ void LFM3::load_model(std::string model_path, json model_info, int default_conte
     this->configure_multimodal(model_info);
     this->setup_tokenizer(model_path);
     this->sampler.reset();
-    this->enable_think = model_info.value("think", true);
+    this->enable_think = (model_info.contains("details") && model_info["details"].is_object())
+                             ? model_info["details"].value("think", true)
+                             : model_info.value("think", true);
 
     // LiquidAI's recommendation for chat, tool use and agents: temperature 0.1, top_k 50, repetition_penalty 1.1
     // (no top_p / min_p filtering)

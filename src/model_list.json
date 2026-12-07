@@ -1014,6 +1014,193 @@
                 "footprint": 1.5
             }
         },
+        "lfm3-vl": {
+            "2b": {
+                "supported_platforms": ["aie2"],
+                "name": "LFM3-VL-2B",
+                "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B/resolve/2c4698d322e04fd09df81e41d9a21dbe88b438ea",
+                "file_url": "https://huggingface.co/api/models/LiquidAI/LFM3-VL-2B/tree/2c4698d322e04fd09df81e41d9a21dbe88b438ea",
+                "size": 3854344506,
+                "default_context_length": 16384,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "Q4NX",
+                    "family": "lfm3",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q4_0"
+                },
+                "flm_min_version": "1.0.14",
+                "vlm": true,
+                "asr": false,
+                "files": [
+                    "config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "model.safetensors"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    },
+                    "processor_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    },
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    },
+                    "model.safetensors": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-VL-2B",
+                        "revision": "2c4698d322e04fd09df81e41d9a21dbe88b438ea"
+                    }
+                },
+                "label": [
+                    "vlm",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 1.5
+            }
+        },
+        "lfm3-audio": {
+            "2b": {
+                "supported_platforms": ["aie2"],
+                "name": "LFM3-Audio-2B",
+                "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B/resolve/58b8831d765fdb2e68e67595b0ff638616c7f8ce",
+                "file_url": "https://huggingface.co/api/models/LiquidAI/LFM3-Audio-2B/tree/58b8831d765fdb2e68e67595b0ff638616c7f8ce",
+                "size": 4022654972,
+                "default_context_length": 16384,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "Q4NX",
+                    "family": "lfm3",
+                    "think": false,
+                    "think_toggleable": false,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q4_0"
+                },
+                "flm_min_version": "1.0.14",
+                "vlm": false,
+                "asr": true,
+                "files": [
+                    "config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "model.safetensors"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    },
+                    "processor_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    },
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    },
+                    "model.safetensors": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Audio-2B",
+                        "revision": "58b8831d765fdb2e68e67595b0ff638616c7f8ce"
+                    }
+                },
+                "label": [
+                    "asr",
+                    "audio"
+                ],
+                "footprint": 1.5
+            }
+        },
+        "lfm3-omni": {
+            "2b": {
+                "supported_platforms": ["aie2"],
+                "name": "LFM3-Omni-2B",
+                "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B/resolve/8a1db8d1217a2d50931d2b2e65038c9b362e2a83",
+                "file_url": "https://huggingface.co/api/models/LiquidAI/LFM3-Omni-2B/tree/8a1db8d1217a2d50931d2b2e65038c9b362e2a83",
+                "size": 4351872747,
+                "default_context_length": 16384,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "Q4NX",
+                    "family": "lfm3",
+                    "think": false,
+                    "think_toggleable": true,
+                    "parameter_size": "2B",
+                    "quantization_level": "Q4_0"
+                },
+                "flm_min_version": "1.0.14",
+                "vlm": true,
+                "asr": true,
+                "files": [
+                    "config.json",
+                    "processor_config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "model.safetensors"
+                ],
+                "file_sources": {
+                    "config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    },
+                    "processor_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    },
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    },
+                    "model.safetensors": {
+                        "url": "https://huggingface.co/LiquidAI/LFM3-Omni-2B",
+                        "revision": "8a1db8d1217a2d50931d2b2e65038c9b362e2a83"
+                    }
+                },
+                "label": [
+                    "vlm",
+                    "asr",
+                    "audio",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 1.6
+            }
+        },
         "lfm2.5-tk": {
             "1.2b": {
                 "supported_platforms": ["aie2p", "aie2"],
