@@ -502,8 +502,17 @@ public:
         }
         return gemm_bf16_tiled(
             M, K, N, X, ldx, Y, ldy,
-            TileBFillerStrided([&fill_b](uint16_t* dst, int, int n0, int k0, int n_valid, int k_valid) {
+            TileBFillerStrided([&fill_b](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 fill_b(dst, n0, k0, n_valid, k_valid);
+                if (dst_stride > k_valid) {
+                    // Legacy 5-arg fillers write contiguous [n_valid, k_valid] rows; expand in-place
+                    // bottom-to-top into row stride dst_stride before prepare_slot() zero-pads the tail.
+                    for (int r = n_valid - 1; r >= 1; --r) {
+                        std::memmove(dst + static_cast<size_t>(r) * dst_stride,
+                                     dst + static_cast<size_t>(r) * k_valid,
+                                     static_cast<size_t>(k_valid) * sizeof(uint16_t));
+                    }
+                }
             }));
     }
 

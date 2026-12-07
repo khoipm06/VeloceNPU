@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -344,7 +345,8 @@ void test_live_silicon() {
     verify_silicon_shape(eng, 384, 2048, 2048);
     const int64_t active_after = read_npu_active_ms();
 
-    // Verify 5-arg legacy TileBFiller safely rejects non-512-aligned K or N without overrunning.
+    // Verify 5-arg legacy TileBFiller safely rejects non-512-aligned K or N without overrunning,
+    // and produces bit-identical results on 512-aligned shapes dispatched onto padded K=2048 overlays.
     {
         std::vector<uint16_t> x(64 * 500, 0);
         std::vector<uint16_t> y(64 * 700, 0);
@@ -355,6 +357,33 @@ void test_live_silicon() {
         check_true(!eng.gemm_bf16_tiled(64, 512, 700, x.data(), 512, y.data(), 700, legacy),
                    "legacy 5-arg TileBFiller rejects N%512!=0");
         check_true(!called, "legacy 5-arg TileBFiller never invoked on unaligned dims");
+
+        std::mt19937 rng(777);
+        std::normal_distribution<float> dist(0.0f, 0.35f);
+        for (const auto& [M, K, N] : std::vector<std::tuple<int, int, int>>{
+                 {256, 1024, 512},
+                 {256, 1024, 1024},
+                 {256, 1536, 512}}) {
+            std::vector<uint16_t> xm(static_cast<size_t>(M) * K);
+            std::vector<uint16_t> bm(static_cast<size_t>(N) * K);
+            std::vector<uint16_t> y_dense(static_cast<size_t>(M) * N, 0);
+            std::vector<uint16_t> y_legacy(static_cast<size_t>(M) * N, 0);
+            for (auto& v : xm) v = float_to_bf16_rne_scalar(dist(rng));
+            for (auto& v : bm) v = float_to_bf16_rne_scalar(dist(rng));
+
+            const bool ok_dense = eng.gemm_bf16(M, K, N, xm.data(), K, bm.data(), K, y_dense.data(), N);
+            const TileBFiller dense_5arg = [&bm, K](uint16_t* dst, int n0, int k0, int n_tile, int k_tile) {
+                for (int r = 0; r < n_tile; ++r) {
+                    std::memcpy(dst + static_cast<size_t>(r) * k_tile,
+                                bm.data() + static_cast<size_t>(n0 + r) * K + k0,
+                                static_cast<size_t>(k_tile) * sizeof(uint16_t));
+                }
+            };
+            const bool ok_legacy = eng.gemm_bf16_tiled(M, K, N, xm.data(), K, y_legacy.data(), N, dense_5arg);
+            const std::string tag = "legacy_5arg_" + std::to_string(M) + "x" + std::to_string(K) + "x" + std::to_string(N);
+            check_true(ok_dense && ok_legacy && y_dense == y_legacy,
+                       tag + ": 5-arg TileBFiller bit-exact vs gemm_bf16 on padded overlay");
+        }
     }
 
     // Verify invalid leading dimensions are rejected before touching memory or launching NPU.
