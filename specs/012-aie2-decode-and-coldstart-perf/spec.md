@@ -1,7 +1,7 @@
 # Feature Specification: AIE2 Dynamic Q4NX L=1 Decode, Hybrid DDR5 Execution, and Cold-Start/Prep Optimization
 
 **Spec ID**: `012-aie2-decode-and-coldstart-perf`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 

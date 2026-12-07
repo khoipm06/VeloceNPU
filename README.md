@@ -1,12 +1,12 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM, multimodal, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM + AVX-512 host runtime covering **21 models** across five engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, and `EmbeddingGemma`).
+VeloceNPU is a C++20 local LLM, multimodal, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **21 models** across five engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, and `EmbeddingGemma`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 21 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, and `embed-gemma` engines (16-core AIE2 NPU GEMM via XRT + fused AVX-512 host decode/attention + multi-slot & content-hashed media prefix caching + co-loaded chat and embeddings) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 21 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` embeddings + multi-slot & content-hashed media prefix caching + co-loaded chat and embeddings) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
@@ -86,19 +86,25 @@ First load of `lfm3-vl:2b`, `lfm3-audio:2b`, or `lfm3-omni:2b` atomically conver
 | `FLM_XCLBIN_PATH` | asset root path | Override directory containing `xclbins/` and `xclbins_aie2/` |
 | `FLM_AIE2_PREFILL` | `aie2` (default) / `host` | Select GEMM backend for AIE2 engines (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
 | `FLM_AIE2_PREFILL_MIN` | default `96` (`32` for `embed-gemma`) | Minimum chunk length dispatched to 16-core AIE2 NPU GEMM (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
+| `FLM_AIE2_DECODE` | `hybrid` (default) / `npu` / `cpu` | Select single-token (`L = 1`) Q4NX decode backend on AIE2 LLM engines (`lfm3`, `lfm2`, `llama3`, `qwen3`) |
+| `FLM_AIE2_DECODE_MIN_MB` | default `14.0` | Minimum projection weight size (MiB) dispatched to hybrid CPU+NPU `L = 1` decode |
+| `FLM_AIE2_DECODE_NPU_RATIO` | default `0.42` (`0.0..1.0`) | Fraction of output rows assigned to the 4-column AIE2 Q4NX matvec overlay in `hybrid` decode mode |
+| `FLM_AIE2_DECODE_VERIFY` | `0` / `1` | Compare every AIE2 Q4NX `L = 1` decode projection against the AVX-512 CPU reference |
+| `FLM_AIE2_DECODE_PROFILE` | `0` / `1` | Print AIE2 Q4NX `L = 1` dispatch counts, wait latency, and effective NPU bandwidth |
 | `FLM_AIE2_VERIFY` | `0` / `1` | Compare every AIE2 NPU projection against FP32 CPU reference (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
 | `FLM_AIE2_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
 | `LFM3_PREFILL` | `aie2` (on `aie2`), `mm+attn+swa` (on `aie2p`), `host` | Select LFM3 prefill backend |
 | `LFM3_PREFILL_MIN` | default `96` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
-| `LFM3_DECODE` | `host` (on `aie2`), `conv`, `full` (on `aie2p`) | Select LFM3 decode backend |
+| `LFM3_DECODE` | `conv`, `full`, `host` (on `aie2p`; use `FLM_AIE2_DECODE` on `aie2`) | Select LFM3 decode backend |
 | `LFM3_VERIFY` | `0` / `1` | Compare every AIE2 NPU linear projection against CPU FP32 reference |
 | `LFM3_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s |
 | `FLM_PREFILL_THREADS` | positive integer | Override OpenMP thread count for host CPU stages |
 
 ## Architecture & Development
 
-- [docs/aie2-architecture.md](docs/aie2-architecture.md) — AIE2 16-core GEMM design, hardware constraints, verified benchmarks, and expansion roadmap
-- [aie2-kernels/gemm_bf16/README.md](aie2-kernels/gemm_bf16/README.md) — Reproducible MLIR-AIE / IRON overlay generator for `src/xclbins_aie2/`
+- [docs/aie2-architecture.md](docs/aie2-architecture.md) — AIE2 16-core GEMM prefill, 4-column Q4NX `L = 1` hybrid decode, hardware constraints, verified benchmarks, and expansion roadmap
+- [aie2-kernels/gemm_bf16/README.md](aie2-kernels/gemm_bf16/README.md) — Reproducible MLIR-AIE / IRON generator for BF16->FP32 GEMM overlays in `src/xclbins_aie2/`
+- [aie2-kernels/q4nx_matvec/README.md](aie2-kernels/q4nx_matvec/README.md) — Reproducible MLIR-AIE / IRON generator for the dynamic 4-column 14-core Q4NX `L = 1` matvec overlay in `src/xclbins_aie2/`
 - [flm-dev-kit/README.md](flm-dev-kit/README.md) — Upstream engine and AIE2P kernel developer kit
 
 ## License
