@@ -4,7 +4,10 @@
 #ifndef __LFM3_NPU_DETAIL_HPP__
 #define __LFM3_NPU_DETAIL_HPP__
 #include "models/lfm3/lfm3_npu.hpp"
+#include "models/lfm3/lfm3_multimodal_payload.hpp"
 #include "lfm3_model_def.hpp"
+#include "lfm3_vision.hpp"
+#include "lfm3_audio.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
 #include "modules/aie2_gemm.hpp"
@@ -45,6 +48,8 @@ struct lfm3_npu::Impl {
     /// \brief Runs `n` tokens through the model starting at position `ctx` and advances the context.
     /// \return logits of the last token when `want_logits`, else an empty buffer
     buffer<bf16> run(const int* ids, int n, bool want_logits);
+    /// \brief Runs `n` precomputed `[n, D]` BF16 input embeddings starting at position `ctx` and advances the context.
+    buffer<bf16> run_embeds(const uint16_t* embeds, int n, bool want_logits);
 
     // one block of the model for a chunk of `n` tokens
     void conv_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n);
@@ -64,6 +69,12 @@ struct lfm3_npu::Impl {
     double aie2_worst_cosine = 1.0;          ///< lowest cosine similarity observed across verified projections
     uint64_t aie2_verified_count = 0;
     void linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag);
+    void linear_proj_min(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n,
+                         const char* tag, int min_tokens);
+    void dense_bf16_proj(uint16_t* y, int ldy, const uint16_t* W, int out_dim, int in_dim,
+                         const uint16_t* x, int ldx, int n, const char* tag, int min_tokens);
+    flm::lfm3::Lfm3VisionEncoder vision_encoder;
+    flm::lfm3::Lfm3AudioEncoder audio_encoder;
     bool stage_attn_full = false;            ///< full-attention layers on attn.xclbin
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)

@@ -212,6 +212,19 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
         }
         this->sync_proj(w.proj);
     }
+    const bool has_vis = vision_encoder.try_load(q4nx, config._json_config, D);
+    const bool has_aud = audio_encoder.try_load(q4nx, config._json_config, D);
+    if (has_vis) {
+        header_print("FLM", "lfm3 vision encoder loaded (" +
+                     std::to_string(vision_encoder.cfg.num_hidden_layers) + " layers, D=" +
+                     std::to_string(vision_encoder.cfg.hidden_size) + ")");
+    }
+    if (has_aud) {
+        header_print("FLM", "lfm3 audio encoder loaded (" +
+                     std::to_string(audio_encoder.cfg.num_hidden_layers) + " layers, D=" +
+                     std::to_string(audio_encoder.cfg.hidden_size) + ", swa=" +
+                     std::to_string(audio_encoder.cfg.sliding_window) + ")");
+    }
     this->weights_loaded = true;
     if (decode_npu) build_decode_weights();
     this->clear_context();
@@ -222,7 +235,12 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
 // ---------------------------------------------------------------------------------------------------------------
 
 void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag) {
-    if (aie2_gemm && aie2_gemm->ready() && n >= aie2_prefill_min &&
+    linear_proj_min(y, ldy, W, x, ldx, n, tag, aie2_prefill_min);
+}
+
+void lfm3_npu::Impl::linear_proj_min(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n,
+                                     const char* tag, int min_tokens) {
+    if (aie2_gemm && aie2_gemm->ready() && n >= min_tokens &&
         (W.rows % QB_ROWS) == 0 && (W.cols % QB_COLS) == 0 &&
         aie2_gemm->supports_dims(n, W.cols, W.rows)) {
         const bool ok = aie2_gemm->gemm_bf16_tiled(
@@ -257,6 +275,40 @@ void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, 
         }
     }
     matmul(y, ldy, W, x, ldx, n);
+}
+
+void lfm3_npu::Impl::dense_bf16_proj(uint16_t* y, int ldy, const uint16_t* W, int out_dim, int in_dim,
+                                     const uint16_t* x, int ldx, int n, const char* tag, int min_tokens) {
+    if (aie2_gemm && aie2_gemm->ready() && n >= min_tokens &&
+        aie2_gemm->supports_dims(n, in_dim, out_dim)) {
+        const bool ok = aie2_gemm->gemm_bf16(n, in_dim, out_dim, x, ldx, W, in_dim, y, ldy);
+        if (ok) {
+            if (aie2_verify) {
+                std::vector<uint16_t> ref((size_t)n * (size_t)out_dim);
+                flm::q4nx::dense_bf16_matmul(ref.data(), out_dim, W, in_dim, x, ldx, n, in_dim, out_dim);
+                double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+                for (int r = 0; r < n; r++) {
+                    for (int c = 0; c < out_dim; c++) {
+                        const double a = (double)bf2f(y[(size_t)r * ldy + c]);
+                        const double b = (double)bf2f(ref[(size_t)r * out_dim + c]);
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                        max_abs = std::max(max_abs, std::fabs(a - b));
+                    }
+                }
+                const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+                aie2_worst_cosine = std::min(aie2_worst_cosine, cos);
+                aie2_verified_count++;
+                if (cos < 0.9999 || aie2_profile) {
+                    std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
+                                 tag, n, in_dim, out_dim, cos, max_abs);
+                }
+            }
+            return;
+        }
+    }
+    flm::q4nx::dense_bf16_matmul(y, ldy, W, in_dim, x, ldx, n, in_dim, out_dim);
 }
 
 void lfm3_npu::Impl::ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
@@ -547,18 +599,16 @@ void lfm3_npu::Impl::host_layer(uint32_t li, uint16_t* x, uint16_t* h, uint16_t*
     residual_add(x, mix, (size_t)n * D);
 }
 
-buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
+buffer<bf16> lfm3_npu::Impl::run_embeds(const uint16_t* embeds, int n, bool want_logits) {
     if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
+    if (n <= 0) throw std::runtime_error("lfm3_npu: empty run_embeds");
     if ((uint32_t)(ctx + n) > MAX_L) throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     ensure_conv_host();
     kv_to_host();
     const int D = desc.D;
 
     std::vector<uint16_t> x((size_t)n * D), h((size_t)n * D), mix((size_t)n * D);
-    for (int t = 0; t < n; t++) {
-        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
-        std::memcpy(&x[(size_t)t * D], u16p(embedding.w.data()) + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
-    }
+    std::memcpy(x.data(), embeds, (size_t)n * D * sizeof(uint16_t));
     // LFM3_DUMP_DIR=<dir>: write the residual stream (bf16, n x D) after the embedding and after every layer, for the
     // first call only. Used to find the first layer that disagrees with the PyTorch reference.
     static const char* dump_dir = std::getenv("LFM3_DUMP_DIR");
@@ -584,6 +634,17 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
     return logits;
 }
 
+buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
+    if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
+    const int D = desc.D;
+    std::vector<uint16_t> x((size_t)n * D);
+    for (int t = 0; t < n; t++) {
+        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
+        std::memcpy(&x[(size_t)t * D], u16p(embedding.w.data()) + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
+    }
+    return run_embeds(x.data(), n, want_logits);
+}
+
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
     if (decode_npu) return decode_token(id);
     return run(&id, 1, true);
@@ -591,23 +652,136 @@ buffer<bf16> lfm3_npu::Impl::forward(int id) {
 
 buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     if (ids.empty()) throw std::runtime_error("lfm3_npu: empty prefill");
+    if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
     ensure_conv_host();
     kv_to_host();
-    if (pctx && (int)ids.size() >= npu_prefill_min) return prefill_npu(ids);
+
+    const flm::lfm3::MultimodalPayload* mm = nullptr;
+    if (payload != nullptr) {
+        const auto* candidate = static_cast<const flm::lfm3::MultimodalPayload*>(payload);
+        if (candidate->magic != flm::lfm3::MultimodalPayload::kMagic) {
+            throw std::runtime_error("lfm3_npu: invalid multimodal payload magic");
+        }
+        if (!candidate->images.empty() || !candidate->audios.empty()) {
+            mm = candidate;
+        }
+    }
+
+    if (!mm && pctx && (int)ids.size() >= npu_prefill_min) return prefill_npu(ids);
+
     const auto t_prefill = std::chrono::steady_clock::now();
     if (aie2_gemm && aie2_gemm->ready()) {
         aie2_gemm->reset_stats();
         aie2_worst_cosine = 1.0;
         aie2_verified_count = 0;
     }
+
     const int total = (int)ids.size();
     buffer<bf16> logits;
-    for (int begin = 0; begin < total; begin += CHUNK) {
-        const int n = std::min(CHUNK, total - begin);
-        const bool last = begin + n == total;
-        buffer<bf16> r = run(ids.data() + begin, n, last);
-        if (last) logits = std::move(r);   // move: copy-assigning a buffer makes a non-owning view (XRT build)
+    double vision_ms = 0.0;
+    double audio_ms = 0.0;
+    int vision_tokens = 0;
+    int audio_tokens = 0;
+
+    if (mm) {
+        if (!mm->images.empty() && !vision_encoder.loaded) {
+            throw std::runtime_error("lfm3_npu: image input provided but vision encoder weights are not loaded");
+        }
+        if (!mm->audios.empty() && !audio_encoder.loaded) {
+            throw std::runtime_error("lfm3_npu: audio input provided but audio encoder weights are not loaded");
+        }
+
+        const int D = desc.D;
+        const int mm_min = std::min(aie2_prefill_min, 32);
+        const flm::lfm3::Q4LinearFn q4_fn = [this, mm_min](uint16_t* y, int ldy, const flm::q4nx::qmat& W,
+                                                            const uint16_t* x, int ldx, int n, const char* tag) {
+            this->linear_proj_min(y, ldy, W, x, ldx, n, tag, mm_min);
+        };
+        const flm::lfm3::Bf16LinearFn bf16_fn = [this, mm_min](uint16_t* y, int ldy, const uint16_t* W, int out_d,
+                                                                int in_d, const uint16_t* x, int ldx, int n, const char* tag) {
+            this->dense_bf16_proj(y, ldy, W, out_d, in_d, x, ldx, n, tag, mm_min);
+        };
+
+        std::vector<uint16_t> img_embeds;
+        if (!mm->images.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& img : mm->images) {
+                auto emb = vision_encoder.encode_image(img, q4_fn, bf16_fn);
+                const int n_tok = static_cast<int>(emb.size() / static_cast<size_t>(D));
+                if (img.num_soft_tokens > 0 && n_tok != img.num_soft_tokens) {
+                    throw std::runtime_error("lfm3_npu: vision soft token count mismatch (" +
+                                             std::to_string(n_tok) + " != " + std::to_string(img.num_soft_tokens) + ")");
+                }
+                vision_tokens += n_tok;
+                img_embeds.insert(img_embeds.end(), emb.begin(), emb.end());
+            }
+            vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+
+        std::vector<uint16_t> aud_embeds;
+        if (!mm->audios.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (const auto& clip : mm->audios) {
+                auto emb = audio_encoder.encode_audio(clip, q4_fn, bf16_fn);
+                const int n_tok = static_cast<int>(emb.size() / static_cast<size_t>(D));
+                if (clip.num_soft_tokens > 0 && n_tok != clip.num_soft_tokens) {
+                    throw std::runtime_error("lfm3_npu: audio soft token count mismatch (" +
+                                             std::to_string(n_tok) + " != " + std::to_string(clip.num_soft_tokens) + ")");
+                }
+                audio_tokens += n_tok;
+                aud_embeds.insert(aud_embeds.end(), emb.begin(), emb.end());
+            }
+            audio_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+
+        int found_img = 0;
+        int found_aud = 0;
+        for (int id : ids) {
+            if (!mm->images.empty() && id == mm->image_token_id) ++found_img;
+            if (!mm->audios.empty() && id == mm->audio_token_id) ++found_aud;
+        }
+        if (found_img != vision_tokens) {
+            throw std::runtime_error("lfm3_npu: image placeholder count (" + std::to_string(found_img) +
+                                     ") != encoded image embeddings (" + std::to_string(vision_tokens) + ")");
+        }
+        if (found_aud != audio_tokens) {
+            throw std::runtime_error("lfm3_npu: audio placeholder count (" + std::to_string(found_aud) +
+                                     ") != encoded audio embeddings (" + std::to_string(audio_tokens) + ")");
+        }
+
+        std::vector<uint16_t> x_all(static_cast<size_t>(total) * D);
+        int img_cursor = 0;
+        int aud_cursor = 0;
+        for (int t = 0; t < total; ++t) {
+            uint16_t* dst = &x_all[static_cast<size_t>(t) * D];
+            if (!mm->images.empty() && ids[static_cast<size_t>(t)] == mm->image_token_id) {
+                std::memcpy(dst, &img_embeds[static_cast<size_t>(img_cursor++) * D], static_cast<size_t>(D) * sizeof(uint16_t));
+            } else if (!mm->audios.empty() && ids[static_cast<size_t>(t)] == mm->audio_token_id) {
+                std::memcpy(dst, &aud_embeds[static_cast<size_t>(aud_cursor++) * D], static_cast<size_t>(D) * sizeof(uint16_t));
+            } else {
+                const int id = ids[static_cast<size_t>(t)];
+                if (id < 0 || static_cast<uint32_t>(id) >= desc.vocab_size) {
+                    throw std::runtime_error("lfm3_npu: token id out of range");
+                }
+                std::memcpy(dst, u16p(embedding.w.data()) + static_cast<size_t>(id) * D, static_cast<size_t>(D) * sizeof(uint16_t));
+            }
+        }
+
+        for (int begin = 0; begin < total; begin += CHUNK) {
+            const int n = std::min(CHUNK, total - begin);
+            const bool last = (begin + n == total);
+            buffer<bf16> r = run_embeds(x_all.data() + static_cast<size_t>(begin) * D, n, last);
+            if (last) logits = std::move(r);
+        }
+    } else {
+        for (int begin = 0; begin < total; begin += CHUNK) {
+            const int n = std::min(CHUNK, total - begin);
+            const bool last = begin + n == total;
+            buffer<bf16> r = run(ids.data() + begin, n, last);
+            if (last) logits = std::move(r);   // move: copy-assigning a buffer makes a non-owning view (XRT build)
+        }
     }
+
     if (aie2_gemm && aie2_gemm->ready()) {
         const auto st = aie2_gemm->stats_snapshot();
         if (aie2_verify && aie2_verified_count > 0) {
@@ -619,11 +793,16 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
             const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
             std::fprintf(stderr,
                          "[aie2-profile] tokens=%d prefill_ms=%.1f npu_calls=%llu dispatches=%llu "
-                         "npu_ms=%.1f (wait=%.1f prep=%.1f) effective_gflops=%.1f\n",
+                         "npu_ms=%.1f (wait=%.1f prep=%.1f) effective_gflops=%.1f",
                          total, wall_ms,
                          static_cast<unsigned long long>(st.calls),
                          static_cast<unsigned long long>(st.dispatches),
                          st.total_ms, st.wait_ms, st.prep_ms, gflops);
+            if (vision_tokens > 0 || audio_tokens > 0) {
+                std::fprintf(stderr, " vision_tok=%d vision_ms=%.1f audio_tok=%d audio_ms=%.1f",
+                             vision_tokens, vision_ms, audio_tokens, audio_ms);
+            }
+            std::fprintf(stderr, "\n");
         }
     }
     return logits;

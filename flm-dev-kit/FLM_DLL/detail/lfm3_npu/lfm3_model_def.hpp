@@ -108,21 +108,32 @@ struct lfm3_desc {
     }
 
     void build(const LM_Config& config) {
-        num_hidden_layers = config.get("num_hidden_layers");
-        D = config.get("hidden_size");
-        DH = config.get("head_dim");
-        num_heads = config.get("num_attention_heads");
-        num_kv_heads = config.get("num_key_value_heads");
+        const nlohmann::json& root = config._json_config;
+        const nlohmann::json& tc =
+            (root.contains("num_hidden_layers") && root.contains("layer_types"))
+                ? root
+                : (root.contains("text_config") && root["text_config"].is_object()
+                       ? root["text_config"]
+                       : (root.contains("lfm") && root["lfm"].is_object()
+                              ? root["lfm"]
+                              : root));
+
+        num_hidden_layers = tc.value("num_hidden_layers", 0u);
+        D = tc.value("hidden_size", 0u);
+        num_heads = tc.value("num_attention_heads", 0u);
+        num_kv_heads = tc.value("num_key_value_heads", 0u);
+        DH = tc.value("head_dim", num_heads ? D / num_heads : 0u);
         DQ = DH * num_heads;
         DK = DH * num_kv_heads;
         DV = DH * num_kv_heads;
-        intermediate_size = config.get("intermediate_size");
-        vocab_size = config.get("vocab_size");
-        conv_kernel = config.get("conv_L_cache");
-        sliding_window = config.get("sliding_window");
-        eps = config.get<float>("norm_eps", 1e-5f);
+        intermediate_size = tc.value("intermediate_size", 0u);
+        vocab_size = tc.value("vocab_size", 0u);
+        conv_kernel = tc.value("conv_L_cache", 0u);
+        sliding_window = tc.value("sliding_window", 0u);
+        eps = tc.value("norm_eps", 1e-5f);
 
-        const auto& lt = config._json_config["layer_types"];
+        kinds.clear();
+        const auto& lt = tc.at("layer_types");
         if (lt.size() != num_hidden_layers) throw std::runtime_error("lfm3: layer_types length != num_hidden_layers");
         for (const auto& t : lt) {
             const std::string s = t.get<std::string>();
@@ -131,13 +142,14 @@ struct lfm3_desc {
             else if (s == "full_attention") kinds.push_back(lfm3_block_kind::full_attention);
             else throw std::runtime_error("lfm3: unknown layer type " + s);
         }
-        const auto& rp = config._json_config["rope_parameters"];
-        inv_freq_full = make_inv_freq(rp["full_attention"], DH);
-        inv_freq_sliding = make_inv_freq(rp["sliding_attention"], DH);
+        const auto& rp = tc.at("rope_parameters");
+        inv_freq_full = make_inv_freq(rp.at("full_attention"), DH);
+        inv_freq_sliding = make_inv_freq(rp.at("sliding_attention"), DH);
 
-        if (D % lfm3_cpu::QB_COLS || intermediate_size % lfm3_cpu::QB_COLS || DQ % lfm3_cpu::QB_ROWS)
+        if (D == 0 || intermediate_size == 0 || DQ == 0 ||
+            D % lfm3_cpu::QB_COLS || intermediate_size % lfm3_cpu::QB_COLS || DQ % lfm3_cpu::QB_ROWS)
             throw std::runtime_error("lfm3: dimensions are not multiples of the q4nx block");
-        if (DH % 2) throw std::runtime_error("lfm3: head_dim must be even");
+        if (DH == 0 || DH % 2) throw std::runtime_error("lfm3: head_dim must be even");
 
         DEBUG_BLOCK(1,
             std::cout << "================== lfm3_desc =================" << std::endl;
