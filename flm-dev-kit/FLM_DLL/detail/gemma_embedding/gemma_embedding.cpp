@@ -178,7 +178,9 @@ void gemma_embedding::Impl::load_weights(Q4NX& q4nx){
         if (q4nx.has_tensor("embed_tokens.weight")) {
             const auto meta = q4nx.get_tensor_metadata("embed_tokens.weight");
             const size_t expected = static_cast<size_t>(this->vocab_size) * static_cast<size_t>(D) * sizeof(uint16_t);
-            if (meta.offsets.size() >= 2 && meta.offsets[1] - meta.offsets[0] >= expected) {
+            if (meta.dtype == "BF16" && meta.offsets.size() >= 2 &&
+                meta.offsets[1] >= meta.offsets[0] &&
+                (meta.offsets[1] - meta.offsets[0]) == expected) {
                 emb_mapped = this->aie2_mapped_embedding.open(
                     utils::path_join(this->model_path, "model.q4nx"),
                     meta.offsets[0], static_cast<int>(this->vocab_size), D);

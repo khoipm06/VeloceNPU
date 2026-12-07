@@ -102,7 +102,7 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
             aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
             aie2_runner->init(npu_instance, config.exec_path, "lfm3",
                               lfm3_prefill_min_override > 0 ? lfm3_prefill_min_override : 96,
-                              0, 0, nullptr, true, mode == "host");
+                              0, 0, nullptr, true, mode == "host", lfm3_profile, lfm3_verify);
             if (lfm3_prefill_min_override > 0) aie2_runner->set_prefill_min(lfm3_prefill_min_override);
             if (lfm3_verify) aie2_runner->set_verify(true);
             if (lfm3_profile) aie2_runner->set_profile(true);
@@ -177,7 +177,7 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
     // preserve plain vblocks=1 lm_head_blob expected by build_decode_weights().
     const size_t lm_want = lfm3_desc::qbytes(desc.vocab_size, D);
     const bool use_aie2_bo = aie2_runner && aie2_runner->decode_ready() && !proj_on_device();
-    if (use_aie2_bo && !decode_npu) {
+    if (use_aie2_bo && !decode_npu && (desc.vocab_size % flm::aie2::kQ4MvRowGroup) == 0) {
         lm_head_bo = aie2_runner->alloc_weight_bo(lm_want);
     }
     if (lm_head_bo.valid()) {

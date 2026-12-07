@@ -52,7 +52,7 @@ qwen3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
         }
         x = buffer<bf16>(desc.D);
         const size_t lm_bytes = desc.get_lm_head_w_size();
-        if (this->aie2_runner->decode_ready()) {
+        if (this->aie2_runner->decode_ready() && (desc.vocab_size % flm::aie2::kQ4MvRowGroup) == 0) {
             this->aie2_lm_head_bo = this->aie2_runner->alloc_weight_bo(lm_bytes);
         }
         if (this->aie2_lm_head_bo.valid()) {
@@ -305,41 +305,149 @@ buffer<bf16> qwen3_npu::Impl::_aie2_prefill(std::vector<int>& ids)
 
 void qwen3_npu::Impl::load_weights(Q4NX &q4nx)
 {
-    if (this->is_aie2) {
-        bool emb_mapped = false;
-        if (q4nx.has_tensor("model.embed_tokens.weight")) {
-            const auto meta = q4nx.get_tensor_metadata("model.embed_tokens.weight");
-            const size_t expected = static_cast<size_t>(desc.vocab_size) * static_cast<size_t>(desc.D) * sizeof(uint16_t);
-            if (meta.offsets.size() >= 2 && meta.offsets[1] - meta.offsets[0] >= expected) {
-                emb_mapped = this->aie2_mapped_embedding.open(
-                    utils::path_join(this->config.model_path, "model.q4nx"),
-                    meta.offsets[0], static_cast<int>(desc.vocab_size), static_cast<int>(desc.D));
-            }
+    if (!this->is_aie2) {
+        this->embedding->init_weights(&q4nx, "model.embed_tokens");
+        this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
+        for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
+        {
+            this->desc.load_layer_weights(layer_idx, q4nx,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->rope_rms_weights[layer_idx]);
         }
-        if (!emb_mapped) {
-            this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
-            this->embedding->init_weights(&q4nx, "model.embed_tokens");
+        this->clear_context();
+        return;
+    }
+
+    const std::string q4nx_path = utils::path_join(this->config.model_path, "model.q4nx");
+    flm::q4nx::MappedQ4nxReader reader;
+    const bool use_mmap = reader.open(q4nx_path);
+
+    bool emb_mapped = false;
+    if (use_mmap) {
+        emb_mapped = reader.open_embedding("model.embed_tokens.weight",
+            static_cast<int>(desc.vocab_size), static_cast<int>(desc.D), this->aie2_mapped_embedding);
+    } else if (q4nx.has_tensor("model.embed_tokens.weight")) {
+        const auto meta = q4nx.get_tensor_metadata("model.embed_tokens.weight");
+        const size_t expected = static_cast<size_t>(desc.vocab_size) * static_cast<size_t>(desc.D) * sizeof(uint16_t);
+        if (meta.dtype == "BF16" && meta.offsets.size() >= 2 &&
+            meta.offsets[1] >= meta.offsets[0] && (meta.offsets[1] - meta.offsets[0]) == expected) {
+            emb_mapped = this->aie2_mapped_embedding.open(
+                q4nx_path, meta.offsets[0], static_cast<int>(desc.vocab_size), static_cast<int>(desc.D));
         }
-    } else {
+    }
+    if (!emb_mapped) {
+        this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
         this->embedding->init_weights(&q4nx, "model.embed_tokens");
     }
-    this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
+
+    bool head_loaded = false;
+    if (use_mmap) {
+        const auto* s_norm = reader.view(desc.final_norm.name);
+        const auto* s_lm = reader.view(desc.lm_head.name);
+        const size_t norm_bytes = static_cast<size_t>(desc.D) * sizeof(bf16);
+        const bool dim_ok = (desc.vocab_size % flm::q4nx::QB_ROWS) == 0 && (desc.D % flm::q4nx::QB_COLS) == 0;
+        const size_t lm_min_bytes = dim_ok
+            ? static_cast<size_t>(desc.vocab_size / flm::q4nx::QB_ROWS) *
+              static_cast<size_t>(desc.D / flm::q4nx::QB_COLS) * flm::q4nx::QB_BYTES
+            : 0;
+        if (s_norm && s_norm->dtype == "BF16" && s_norm->byte_size == norm_bytes &&
+            s_lm && dim_ok && s_lm->byte_size >= lm_min_bytes && s_lm->byte_size <= this->lm_head_weights.size() &&
+            flm::q4nx::reorder_q4nx_vblocks2(this->lm_head_weights.data(), s_lm->data, s_lm->byte_size,
+                                             static_cast<int>(desc.lm_head.shape[0]), flm::q4nx::host_threads())) {
+            std::memcpy(this->final_rms_weight.data(), s_norm->data, norm_bytes);
+            desc.final_norm.load();
+            desc.lm_head.load();
+            head_loaded = true;
+        }
+    }
+    if (!head_loaded) {
+        this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
+    }
     if (this->aie2_lm_head_bo.valid()) {
         this->aie2_lm_head_bo.sync_to_device();
     }
+
+    std::vector<uint8_t> layer_loaded(desc.num_hidden_layers, 0);
+    if (use_mmap) {
+        const int nthreads = flm::q4nx::host_threads();
+        #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
+        for (int li = 0; li < static_cast<int>(desc.num_hidden_layers); li++) {
+            auto& wd = *desc.weight_desc[li];
+            u8* proj_base = this->proj_weights[li].data();
+            const size_t proj_cap = this->proj_weights[li].size();
+            u8* rms_base = reinterpret_cast<u8*>(this->rms_weights[li].data());
+            const size_t rms_cap = this->rms_weights[li].size() * sizeof(bf16);
+            u8* rr_base = reinterpret_cast<u8*>(this->rope_rms_weights[li].data());
+            const size_t rr_cap = this->rope_rms_weights[li].size() * sizeof(bf16);
+
+            auto load_q = [&](weight_desc_t& w) -> bool {
+                const auto* s = reader.view(w.format_name(li));
+                const size_t want = w.get_size();
+                if (!s || s->byte_size != want || w.offset + want > proj_cap) return false;
+                return flm::q4nx::reorder_q4nx_vblocks2(proj_base + w.offset, s->data, want,
+                                                        static_cast<int>(w.shape[0]));
+            };
+            auto load_bf16 = [&](weight_desc_t& w, u8* dst_base, size_t dst_cap) -> bool {
+                const auto* s = reader.view(w.format_name(li));
+                const size_t want = w.get_size();
+                if (!s || s->dtype != "BF16" || s->byte_size != want || w.offset + want > dst_cap) return false;
+                std::memcpy(dst_base + w.offset, s->data, want);
+                return true;
+            };
+
+            const auto* s_up = reader.view(wd.ffn_up.format_name(li));
+            const auto* s_gate = reader.view(wd.ffn_gate.format_name(li));
+            const size_t up_bytes = wd.ffn_up.get_size();
+            const bool ug_ok = s_up && s_gate &&
+                s_up->byte_size == up_bytes && s_gate->byte_size == up_bytes &&
+                wd.ffn_gate.get_size() == up_bytes &&
+                wd.ffn_up.offset + 2 * up_bytes <= proj_cap &&
+                flm::q4nx::reorder_q4nx_up_gate_vblocks2(
+                    proj_base + wd.ffn_up.offset, s_up->data, s_gate->data, up_bytes,
+                    static_cast<int>(wd.ffn_up.shape[0]), static_cast<int>(desc.intermediate_size),
+                    qwen3_desc::UP_GATE_OUTDIM_REORDER);
+
+            if (ug_ok &&
+                load_q(wd.attn_k) &&
+                load_q(wd.attn_v) &&
+                load_q(wd.attn_q) &&
+                load_q(wd.attn_output) &&
+                load_q(wd.ffn_down) &&
+                load_bf16(wd.input_layer_norm, rms_base, rms_cap) &&
+                load_bf16(wd.post_attntion_norm, rms_base, rms_cap) &&
+                load_bf16(wd.attn_q_norm, rr_base, rr_cap) &&
+                load_bf16(wd.attn_k_norm, rr_base, rr_cap)) {
+                wd.attn_q.load();
+                wd.attn_k.load();
+                wd.attn_v.load();
+                wd.attn_output.load();
+                wd.ffn_up.load();
+                wd.ffn_gate.load();
+                wd.ffn_down.load();
+                wd.input_layer_norm.load();
+                wd.post_attntion_norm.load();
+                wd.attn_q_norm.load();
+                wd.attn_k_norm.load();
+                layer_loaded[li] = 1;
+            }
+        }
+    }
+    reader.close();
+
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
     {
-        this->desc.load_layer_weights(layer_idx, q4nx,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->rope_rms_weights[layer_idx]);
+        if (!layer_loaded[layer_idx]) {
+            this->desc.load_layer_weights(layer_idx, q4nx,
+                this->proj_weights[layer_idx],
+                this->rms_weights[layer_idx],
+                this->rope_rms_weights[layer_idx]);
+        }
         if (layer_idx < this->aie2_proj_bos.size() && this->aie2_proj_bos[layer_idx].valid()) {
             this->aie2_proj_bos[layer_idx].sync_to_device();
         }
     }
-    if (this->is_aie2) {
-        this->_aie2_build_views();
-    }
+    this->_aie2_build_views();
     this->clear_context();
 }
 
