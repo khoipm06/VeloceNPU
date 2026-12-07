@@ -18,6 +18,7 @@ target_include_directories(test_lfm3_multimodal PRIVATE
 )
 target_compile_definitions(test_lfm3_multimodal PRIVATE
     FLM_Q4NX_HOST_STANDALONE=1
+    FLM_REPO_ROOT_STR="${FLM_REPO_ROOT}"
 )
 if(OpenMP_CXX_FOUND)
     target_link_libraries(test_lfm3_multimodal PRIVATE OpenMP::OpenMP_CXX)

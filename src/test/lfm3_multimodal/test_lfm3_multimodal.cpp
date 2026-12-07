@@ -4,6 +4,8 @@
 
 #include "models/lfm3/lfm3_q4nx_convert.hpp"
 #include "modules/aie2_q4nx_host.hpp"
+#include "lfm3_vision.hpp"
+#include "lfm3_audio.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -289,12 +291,888 @@ void test_omni_and_audio_schema_conversion() {
     std::cout << "  omni + legacy audio schema conversion ok\n";
 }
 
+void test_payload_mirror_identical() {
+    const std::filesystem::path root(FLM_REPO_ROOT_STR);
+    const auto p1 = root / "src/include/models/lfm3/lfm3_multimodal_payload.hpp";
+    const auto p2 = root / "flm-dev-kit/FLM_DLL/include/models/lfm3/lfm3_multimodal_payload.hpp";
+    std::ifstream f1(p1, std::ios::binary);
+    std::ifstream f2(p2, std::ios::binary);
+    REQUIRE(f1.is_open() && f2.is_open());
+    std::string s1((std::istreambuf_iterator<char>(f1)), std::istreambuf_iterator<char>());
+    std::string s2((std::istreambuf_iterator<char>(f2)), std::istreambuf_iterator<char>());
+    REQUIRE(!s1.empty());
+    REQUIRE(s1 == s2);
+    std::cout << "  lfm3_multimodal_payload.hpp mirror byte-identical ok\n";
+}
+
+// -----------------------------------------------------------------------------
+// Independent pure-FP32 reference helpers for Vision & Audio Encoder verification
+// -----------------------------------------------------------------------------
+
+std::vector<float> rand_vec(size_t n, float stddev, std::mt19937& rng) {
+    std::normal_distribution<float> dist(0.0f, stddev);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+}
+
+std::vector<uint16_t> to_bf16_vec(const std::vector<float>& f) {
+    std::vector<uint16_t> out(f.size());
+    for (size_t i = 0; i < f.size(); ++i) out[i] = flm::q4nx::f2bf(f[i]);
+    return out;
+}
+
+std::vector<float> from_bf16_vec(const std::vector<uint16_t>& b) {
+    std::vector<float> out(b.size());
+    for (size_t i = 0; i < b.size(); ++i) out[i] = flm::q4nx::bf2f(b[i]);
+    return out;
+}
+
+std::vector<float> ref_linear(const std::vector<float>& x, int n, int in_d,
+                              const std::vector<float>& w, int out_d,
+                              const std::vector<float>* bias = nullptr) {
+    std::vector<float> y(static_cast<size_t>(n) * out_d, 0.0f);
+    for (int t = 0; t < n; ++t) {
+        for (int o = 0; o < out_d; ++o) {
+            double acc = bias ? static_cast<double>((*bias)[static_cast<size_t>(o)]) : 0.0;
+            for (int k = 0; k < in_d; ++k) {
+                acc += static_cast<double>(x[static_cast<size_t>(t) * in_d + k]) *
+                       static_cast<double>(w[static_cast<size_t>(o) * in_d + k]);
+            }
+            y[static_cast<size_t>(t) * out_d + o] = static_cast<float>(acc);
+        }
+    }
+    return y;
+}
+
+std::vector<float> ref_rmsnorm(const std::vector<float>& x, int n, int d,
+                               const std::vector<float>& w, float eps) {
+    std::vector<float> y(static_cast<size_t>(n) * d);
+    for (int t = 0; t < n; ++t) {
+        double ss = 0.0;
+        for (int i = 0; i < d; ++i) {
+            const double v = x[static_cast<size_t>(t) * d + i];
+            ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / static_cast<double>(d) + static_cast<double>(eps));
+        for (int i = 0; i < d; ++i) {
+            y[static_cast<size_t>(t) * d + i] = static_cast<float>(x[static_cast<size_t>(t) * d + i] * inv * w[static_cast<size_t>(i)]);
+        }
+    }
+    return y;
+}
+
+std::vector<float> ref_layernorm(const std::vector<float>& x, int n, int d,
+                                 const std::vector<float>& w, const std::vector<float>& b, float eps) {
+    std::vector<float> y(static_cast<size_t>(n) * d);
+    for (int t = 0; t < n; ++t) {
+        double mean = 0.0;
+        for (int i = 0; i < d; ++i) mean += x[static_cast<size_t>(t) * d + i];
+        mean /= static_cast<double>(d);
+        double var = 0.0;
+        for (int i = 0; i < d; ++i) {
+            const double diff = x[static_cast<size_t>(t) * d + i] - mean;
+            var += diff * diff;
+        }
+        const double inv = 1.0 / std::sqrt(var / static_cast<double>(d) + static_cast<double>(eps));
+        for (int i = 0; i < d; ++i) {
+            y[static_cast<size_t>(t) * d + i] = static_cast<float>((x[static_cast<size_t>(t) * d + i] - mean) * inv * w[static_cast<size_t>(i)] + b[static_cast<size_t>(i)]);
+        }
+    }
+    return y;
+}
+
+void set_flex_from_fp32(flm::lfm3::FlexWeight& dst, int rows, int cols, const std::vector<float>& w, bool use_q4) {
+    if (use_q4) {
+        std::vector<uint8_t> qb;
+        flm::lfm3::quantize_matrix_q4nx(w.data(), rows, cols, /*is_signed=*/true, qb);
+        dst.set_q4nx(rows, cols, std::move(qb), /*is_signed=*/true);
+    } else {
+        dst.set_bf16(rows, cols, to_bf16_vec(w));
+    }
+}
+
+std::vector<float> dequant_flex_to_fp32(const flm::lfm3::FlexWeight& fw) {
+    if (!fw.is_q4nx) return from_bf16_vec(fw.bf16_storage);
+    std::vector<float> out(static_cast<size_t>(fw.rows) * fw.cols);
+    std::vector<float> blk_row(static_cast<size_t>(fw.cols) * flm::q4nx::QB_ROWS);
+    for (int rb = 0; rb < fw.rows / flm::q4nx::QB_ROWS; ++rb) {
+        flm::q4nx::dequant_block_row(blk_row.data(), fw.q4_view, rb);
+        for (int r = 0; r < flm::q4nx::QB_ROWS; ++r) {
+            for (int c = 0; c < fw.cols; ++c) {
+                out[static_cast<size_t>(rb * flm::q4nx::QB_ROWS + r) * fw.cols + c] =
+                    blk_row[static_cast<size_t>(c) * flm::q4nx::QB_ROWS + r];
+            }
+        }
+    }
+    return out;
+}
+
+void test_vision_encoder_vs_fp32_oracle() {
+    std::mt19937 rng(777);
+
+    // Non-square grid (4x6 = 24 patches -> 6 soft tokens) catches any H/W swap bugs.
+    const int grid_h = 4, grid_w = 6, merge = 2;
+    const int N = grid_h * grid_w;
+    const int num_tokens = N / (merge * merge);
+    const int D = 256, I = 256, nh = 8, nkv = 4, DH = 32, DK = nkv * DH, K = 3;
+    const int patch_size = 4, t_patch = 2, in_ch = 3;
+    const int patch_dim = in_ch * t_patch * patch_size * patch_size; // 96 (BF16 patchifier)
+    const int proj_H = 256, text_D = 256;
+    const float eps = 1e-5f;
+    const float proj_eps = 1e-6f;
+    const double theta = 1000000.0;
+
+    // Generate FP32 weights
+    const auto w_patch = rand_vec(static_cast<size_t>(D) * patch_dim, 0.1f, rng);
+    const auto w_emb_norm = rand_vec(static_cast<size_t>(D), 0.1f, rng);
+    // Layer 0: Conv2d; Layer 1: Bidirectional Full Attention
+    struct RefVisLayer {
+        bool is_attn;
+        std::vector<float> op_norm, ffn_norm;
+        std::vector<float> conv_in, conv_out, spatial_conv;
+        std::vector<float> q_w, k_w, v_w, o_w, q_norm, k_norm;
+        std::vector<float> w1, w3, w2;
+    };
+    std::vector<RefVisLayer> rlayers(2);
+    for (int li = 0; li < 2; ++li) {
+        auto& l = rlayers[static_cast<size_t>(li)];
+        l.is_attn = (li == 1);
+        l.op_norm = rand_vec(D, 0.15f, rng);
+        l.ffn_norm = rand_vec(D, 0.15f, rng);
+        for (float& v : l.op_norm) v += 1.0f;
+        for (float& v : l.ffn_norm) v += 1.0f;
+        l.w1 = rand_vec(static_cast<size_t>(I) * D, 0.06f, rng);
+        l.w3 = rand_vec(static_cast<size_t>(I) * D, 0.06f, rng);
+        l.w2 = rand_vec(static_cast<size_t>(D) * I, 0.06f, rng);
+        if (l.is_attn) {
+            l.q_w = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.k_w = rand_vec(static_cast<size_t>(DK) * D, 0.06f, rng);
+            l.v_w = rand_vec(static_cast<size_t>(DK) * D, 0.06f, rng);
+            l.o_w = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.q_norm = rand_vec(DH, 0.1f, rng);
+            l.k_norm = rand_vec(DH, 0.1f, rng);
+            for (float& v : l.q_norm) v += 1.0f;
+            for (float& v : l.k_norm) v += 1.0f;
+        } else {
+            l.conv_in = rand_vec(static_cast<size_t>(3 * D) * D, 0.06f, rng);
+            l.conv_out = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.spatial_conv = rand_vec(static_cast<size_t>(D) * K * K, 0.15f, rng);
+        }
+    }
+    auto w_emb_norm_unit = w_emb_norm;
+    for (float& v : w_emb_norm_unit) v += 1.0f;
+    auto p_ln_w = rand_vec(D, 0.1f, rng);
+    for (float& v : p_ln_w) v += 1.0f;
+    const auto p_ln_b = rand_vec(D, 0.05f, rng);
+    const auto p_l1_w = rand_vec(static_cast<size_t>(proj_H) * (D * merge * merge), 0.03f, rng);
+    const auto p_l1_b = rand_vec(proj_H, 0.05f, rng);
+    const auto p_l2_w = rand_vec(static_cast<size_t>(text_D) * proj_H, 0.06f, rng);
+    const auto p_l2_b = rand_vec(text_D, 0.05f, rng);
+
+    const auto x_in_f = rand_vec(static_cast<size_t>(N) * patch_dim, 0.5f, rng);
+    flm::lfm3::VisionImageInput img;
+    img.grid_h = grid_h;
+    img.grid_w = grid_w;
+    img.num_soft_tokens = num_tokens;
+    img.patches = to_bf16_vec(x_in_f);
+
+    // Pure-FP32 oracle lambda following modeling_lfm3_vl.py directly
+    auto run_vis_oracle = [&](const std::vector<RefVisLayer>& olayers,
+                              const std::vector<float>& ol1_w, const std::vector<float>& ol2_w) {
+        const auto x_in_q = from_bf16_vec(img.patches);
+        auto x = ref_rmsnorm(ref_linear(x_in_q, N, patch_dim, w_patch, D), N, D, w_emb_norm_unit, eps);
+
+        // 2D axial position coordinates in merge-block order: (bh, bw, ih, iw)
+        std::vector<int> pos_h(N), pos_w(N);
+        {
+            int p = 0;
+            for (int bh = 0; bh < grid_h / merge; ++bh)
+                for (int bw = 0; bw < grid_w / merge; ++bw)
+                    for (int ih = 0; ih < merge; ++ih)
+                        for (int iw = 0; iw < merge; ++iw) {
+                            pos_h[static_cast<size_t>(p)] = bh * merge + ih;
+                            pos_w[static_cast<size_t>(p)] = bw * merge + iw;
+                            ++p;
+                        }
+        }
+
+        for (int li = 0; li < 2; ++li) {
+            const auto& l = olayers[static_cast<size_t>(li)];
+            auto h = ref_rmsnorm(x, N, D, l.op_norm, eps);
+            std::vector<float> mix;
+            if (l.is_attn) {
+                auto q = ref_linear(h, N, D, l.q_w, D);
+                auto k = ref_linear(h, N, D, l.k_w, DK);
+                auto v = ref_linear(h, N, D, l.v_w, DK);
+                const int spatial_dim = DH / 2;
+                const int axis_freqs = spatial_dim / 2;
+                std::vector<double> inv_f(axis_freqs);
+                for (int i = 0; i < axis_freqs; ++i) {
+                    inv_f[static_cast<size_t>(i)] = 1.0 / std::pow(theta, static_cast<double>(2 * i) / spatial_dim);
+                }
+                auto apply_head_norm_rope = [&](std::vector<float>& tbuf, int n_heads, const std::vector<float>& nw) {
+                    for (int t = 0; t < N; ++t) {
+                        std::vector<double> c(DH), s(DH);
+                        for (int i = 0; i < axis_freqs; ++i) {
+                            const double ah = pos_h[static_cast<size_t>(t)] * inv_f[static_cast<size_t>(i)];
+                            const double aw = pos_w[static_cast<size_t>(t)] * inv_f[static_cast<size_t>(i)];
+                            c[static_cast<size_t>(i)] = std::cos(ah);
+                            s[static_cast<size_t>(i)] = std::sin(ah);
+                            c[static_cast<size_t>(axis_freqs + i)] = std::cos(aw);
+                            s[static_cast<size_t>(axis_freqs + i)] = std::sin(aw);
+                            c[static_cast<size_t>(spatial_dim + i)] = std::cos(ah);
+                            s[static_cast<size_t>(spatial_dim + i)] = std::sin(ah);
+                            c[static_cast<size_t>(spatial_dim + axis_freqs + i)] = std::cos(aw);
+                            s[static_cast<size_t>(spatial_dim + axis_freqs + i)] = std::sin(aw);
+                        }
+                        for (int hd = 0; hd < n_heads; ++hd) {
+                            float* hp = &tbuf[(static_cast<size_t>(t) * n_heads + hd) * DH];
+                            double ss = 0.0;
+                            for (int d = 0; d < DH; ++d) ss += static_cast<double>(hp[d]) * hp[d];
+                            const double inv = 1.0 / std::sqrt(ss / DH + eps);
+                            std::vector<double> tmp(DH);
+                            for (int d = 0; d < DH; ++d) tmp[static_cast<size_t>(d)] = hp[d] * inv * nw[static_cast<size_t>(d)];
+                            for (int d = 0; d < spatial_dim; ++d) {
+                                const double a = tmp[static_cast<size_t>(d)];
+                                const double b = tmp[static_cast<size_t>(d + spatial_dim)];
+                                hp[d] = static_cast<float>(a * c[static_cast<size_t>(d)] - b * s[static_cast<size_t>(d)]);
+                                hp[d + spatial_dim] = static_cast<float>(b * c[static_cast<size_t>(d + spatial_dim)] + a * s[static_cast<size_t>(d + spatial_dim)]);
+                            }
+                        }
+                    }
+                };
+                apply_head_norm_rope(q, nh, l.q_norm);
+                apply_head_norm_rope(k, nkv, l.k_norm);
+
+                std::vector<float> ao(static_cast<size_t>(N) * D, 0.0f);
+                const double scale = 1.0 / std::sqrt(static_cast<double>(DH));
+                const int rep = nh / nkv;
+                for (int t = 0; t < N; ++t) {
+                    for (int hd = 0; hd < nh; ++hd) {
+                        const int kh = hd / rep;
+                        std::vector<double> sc(N);
+                        double mx = -1e300;
+                        for (int j = 0; j < N; ++j) {
+                            double dot = 0.0;
+                            for (int d = 0; d < DH; ++d) {
+                                dot += static_cast<double>(q[(static_cast<size_t>(t) * nh + hd) * DH + d]) *
+                                       static_cast<double>(k[(static_cast<size_t>(j) * nkv + kh) * DH + d]);
+                            }
+                            sc[static_cast<size_t>(j)] = dot * scale;
+                            mx = std::max(mx, sc[static_cast<size_t>(j)]);
+                        }
+                        double sum = 0.0;
+                        for (int j = 0; j < N; ++j) { sc[static_cast<size_t>(j)] = std::exp(sc[static_cast<size_t>(j)] - mx); sum += sc[static_cast<size_t>(j)]; }
+                        for (int d = 0; d < DH; ++d) {
+                            double acc = 0.0;
+                            for (int j = 0; j < N; ++j) {
+                                acc += (sc[static_cast<size_t>(j)] / sum) * v[(static_cast<size_t>(j) * nkv + kh) * DH + d];
+                            }
+                            ao[(static_cast<size_t>(t) * nh + hd) * DH + d] = static_cast<float>(acc);
+                        }
+                    }
+                }
+                mix = ref_linear(ao, N, D, l.o_w, D);
+            } else {
+                auto bcx = ref_linear(h, N, D, l.conv_in, 3 * D);
+                std::vector<float> raster(static_cast<size_t>(D) * grid_h * grid_w, 0.0f);
+                for (int p = 0; p < N; ++p) {
+                    const int r = pos_h[static_cast<size_t>(p)];
+                    const int c = pos_w[static_cast<size_t>(p)];
+                    for (int d = 0; d < D; ++d) {
+                        raster[(static_cast<size_t>(d) * grid_h + r) * grid_w + c] =
+                            bcx[static_cast<size_t>(p) * 3 * D + d] * bcx[static_cast<size_t>(p) * 3 * D + 2 * D + d];
+                    }
+                }
+                std::vector<float> cy(static_cast<size_t>(N) * D, 0.0f);
+                for (int p = 0; p < N; ++p) {
+                    const int r = pos_h[static_cast<size_t>(p)];
+                    const int c = pos_w[static_cast<size_t>(p)];
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int kh = 0; kh < K; ++kh) {
+                            const int rr = r + kh - 1;
+                            if (rr < 0 || rr >= grid_h) continue;
+                            for (int kw = 0; kw < K; ++kw) {
+                                const int cc = c + kw - 1;
+                                if (cc < 0 || cc >= grid_w) continue;
+                                acc += static_cast<double>(l.spatial_conv[(static_cast<size_t>(d) * K + kh) * K + kw]) *
+                                       static_cast<double>(raster[(static_cast<size_t>(d) * grid_h + rr) * grid_w + cc]);
+                            }
+                        }
+                        cy[static_cast<size_t>(p) * D + d] = static_cast<float>(acc * bcx[static_cast<size_t>(p) * 3 * D + D + d]);
+                    }
+                }
+                mix = ref_linear(cy, N, D, l.conv_out, D);
+            }
+            for (size_t i = 0; i < x.size(); ++i) x[i] += mix[i];
+
+            auto hn = ref_rmsnorm(x, N, D, l.ffn_norm, eps);
+            auto a1 = ref_linear(hn, N, D, l.w1, I);
+            auto a3 = ref_linear(hn, N, D, l.w3, I);
+            for (size_t i = 0; i < a1.size(); ++i) {
+                const float s = a1[i] / (1.0f + std::exp(-a1[i]));
+                a1[i] = s * a3[i];
+            }
+            auto ffn_out = ref_linear(a1, N, I, l.w2, D);
+            for (size_t i = 0; i < x.size(); ++i) x[i] += ffn_out[i];
+        }
+
+        auto x_ln = ref_layernorm(x, N, D, p_ln_w, p_ln_b, proj_eps);
+        auto p1 = ref_linear(x_ln, num_tokens, D * merge * merge, ol1_w, proj_H, &p_l1_b);
+        for (float& v : p1) v = flm::lfm3::exact_gelu_f32(v);
+        return ref_linear(p1, num_tokens, proj_H, ol2_w, text_D, &p_l2_b);
+    };
+    const auto ref_out = run_vis_oracle(rlayers, p_l1_w, p_l2_w);
+
+    // Run Lfm3VisionEncoder in both BF16 and Q4_0 modes
+    for (bool use_q4 : {false, true}) {
+        flm::lfm3::Lfm3VisionEncoder enc;
+        enc.cfg.hidden_size = D;
+        enc.cfg.intermediate_size = I;
+        enc.cfg.num_hidden_layers = 2;
+        enc.cfg.num_attention_heads = nh;
+        enc.cfg.num_key_value_heads = nkv;
+        enc.cfg.patch_size = patch_size;
+        enc.cfg.temporal_patch_size = t_patch;
+        enc.cfg.in_channels = in_ch;
+        enc.cfg.spatial_merge_size = merge;
+        enc.cfg.conv_kernel_size = K;
+        enc.cfg.norm_eps = eps;
+        enc.cfg.rope_theta = theta;
+        enc.cfg.is_attention_layer = {false, true};
+        enc.cfg.downsample_factor = merge;
+        enc.cfg.projector_hidden_size = proj_H;
+        enc.cfg.text_hidden_size = text_D;
+        enc.cfg.projector_layer_norm_eps = proj_eps;
+
+        // Patchifier is always BF16 (matching converter policy)
+        enc.patchifier.set_bf16(D, patch_dim, to_bf16_vec(w_patch));
+        enc.embedding_norm = to_bf16_vec(w_emb_norm_unit);
+        enc.layers.resize(2);
+        for (int li = 0; li < 2; ++li) {
+            const auto& rl = rlayers[static_cast<size_t>(li)];
+            auto& lw = enc.layers[static_cast<size_t>(li)];
+            lw.is_attention = rl.is_attn;
+            lw.operator_norm = to_bf16_vec(rl.op_norm);
+            lw.ffn_norm = to_bf16_vec(rl.ffn_norm);
+            set_flex_from_fp32(lw.w1, I, D, rl.w1, use_q4);
+            set_flex_from_fp32(lw.w3, I, D, rl.w3, use_q4);
+            set_flex_from_fp32(lw.w2, D, I, rl.w2, use_q4);
+            if (rl.is_attn) {
+                set_flex_from_fp32(lw.q_proj, D, D, rl.q_w, use_q4);
+                set_flex_from_fp32(lw.k_proj, DK, D, rl.k_w, use_q4);
+                set_flex_from_fp32(lw.v_proj, DK, D, rl.v_w, use_q4);
+                set_flex_from_fp32(lw.out_proj, D, D, rl.o_w, use_q4);
+                lw.q_layernorm = to_bf16_vec(rl.q_norm);
+                lw.k_layernorm = to_bf16_vec(rl.k_norm);
+            } else {
+                set_flex_from_fp32(lw.conv_in, 3 * D, D, rl.conv_in, use_q4);
+                set_flex_from_fp32(lw.conv_out, D, D, rl.conv_out, use_q4);
+                lw.spatial_conv = to_bf16_vec(rl.spatial_conv);
+            }
+        }
+        enc.proj_ln_weight = to_bf16_vec(p_ln_w);
+        enc.proj_ln_bias = to_bf16_vec(p_ln_b);
+        set_flex_from_fp32(enc.proj_linear_1, proj_H, D * merge * merge, p_l1_w, use_q4);
+        enc.proj_linear_1_bias = to_bf16_vec(p_l1_b);
+        set_flex_from_fp32(enc.proj_linear_2, text_D, proj_H, p_l2_w, use_q4);
+        enc.proj_linear_2_bias = to_bf16_vec(p_l2_b);
+        enc.loaded = true;
+
+        int q4_calls = 0, bf16_calls = 0;
+        flm::lfm3::Q4LinearFn q4_fn = [&](uint16_t* y, int ldy, const flm::q4nx::qmat& W,
+                                          const uint16_t* xin, int ldx, int n, const char*) {
+            ++q4_calls;
+            flm::q4nx::matmul(y, ldy, W, xin, ldx, n);
+        };
+        flm::lfm3::Bf16LinearFn bf16_fn = [&](uint16_t* y, int ldy, const uint16_t* W, int out_d, int in_d,
+                                              const uint16_t* xin, int ldx, int n, const char*) {
+            ++bf16_calls;
+            flm::q4nx::dense_bf16_matmul(y, ldy, W, in_d, xin, ldx, n, in_d, out_d);
+        };
+
+        const auto out_bf = enc.encode_image(img, q4_fn, bf16_fn);
+        REQUIRE(out_bf.size() == static_cast<size_t>(num_tokens) * text_D);
+        const auto out_f = from_bf16_vec(out_bf);
+        const double cos = cosine_sim(ref_out.data(), out_f.data(), ref_out.size());
+        std::cout << "  vision encoder (" << (use_q4 ? "Q4_0" : "BF16") << ") cosine=" << cos
+                  << " (q4_calls=" << q4_calls << " bf16_calls=" << bf16_calls << ")\n";
+        if (use_q4) {
+            REQUIRE(q4_calls == 14);
+            REQUIRE(bf16_calls == 1); // patchifier
+            REQUIRE(cos >= 0.980);
+            // Also verify exact execution against dequantized-weight FP32 oracle (>= 0.9998)
+            auto dq_layers = rlayers;
+            for (int li = 0; li < 2; ++li) {
+                auto& dl = dq_layers[static_cast<size_t>(li)];
+                const auto& lw = enc.layers[static_cast<size_t>(li)];
+                dl.w1 = dequant_flex_to_fp32(lw.w1);
+                dl.w3 = dequant_flex_to_fp32(lw.w3);
+                dl.w2 = dequant_flex_to_fp32(lw.w2);
+                if (dl.is_attn) {
+                    dl.q_w = dequant_flex_to_fp32(lw.q_proj);
+                    dl.k_w = dequant_flex_to_fp32(lw.k_proj);
+                    dl.v_w = dequant_flex_to_fp32(lw.v_proj);
+                    dl.o_w = dequant_flex_to_fp32(lw.out_proj);
+                } else {
+                    dl.conv_in = dequant_flex_to_fp32(lw.conv_in);
+                    dl.conv_out = dequant_flex_to_fp32(lw.conv_out);
+                }
+            }
+            const auto dq_ref = run_vis_oracle(dq_layers, dequant_flex_to_fp32(enc.proj_linear_1),
+                                               dequant_flex_to_fp32(enc.proj_linear_2));
+            const double cos_dq = cosine_sim(dq_ref.data(), out_f.data(), dq_ref.size());
+            std::cout << "  vision encoder (Q4_0 vs dequantized FP32 oracle) cosine=" << cos_dq << "\n";
+            REQUIRE(cos_dq >= 0.9998);
+        } else {
+            REQUIRE(q4_calls == 0);
+            REQUIRE(bf16_calls == 15);
+            REQUIRE(cos >= 0.9999);
+        }
+
+        // Error path validation (invalid grid / mismatched buffer / unloaded)
+        if (!use_q4) {
+            auto bad_grid = img;
+            bad_grid.grid_h = 3;
+            bool threw = false;
+            try { (void)enc.encode_image(bad_grid, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+
+            auto bad_buf = img;
+            bad_buf.patches.pop_back();
+            threw = false;
+            try { (void)enc.encode_image(bad_buf, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+
+            enc.loaded = false;
+            threw = false;
+            try { (void)enc.encode_image(img, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+        }
+    }
+}
+
+void test_audio_encoder_vs_fp32_oracle() {
+    std::mt19937 rng(888);
+
+    // Odd T_frames=43 -> T1=22, T2=11, T3=6 (> sliding_window=3) tests odd-length convs + SWA truncation!
+    const int M0 = 32, T0 = 43;
+    const int C = 64, flat_dim = (M0 / 8) * C; // 256
+    const int D = 256, I = 256, nh = 8, nkv = 4, DH = 32, DK = nkv * DH, K = 3, swa = 3;
+    const int text_D = 256;
+    const float eps = 1e-5f;
+    const double theta = 1000000.0;
+
+    // Downsampler weights
+    const auto w_cin = rand_vec(static_cast<size_t>(C) * 9, 0.12f, rng);
+    const auto b_cin = rand_vec(C, 0.03f, rng);
+    const auto w_cmid = rand_vec(static_cast<size_t>(C) * 9, 0.12f, rng);
+    const auto b_cmid = rand_vec(C, 0.03f, rng);
+    const auto w_lmid = rand_vec(static_cast<size_t>(C) * C, 0.08f, rng);
+    const auto b_lmid = rand_vec(C, 0.03f, rng);
+    const auto w_cend = rand_vec(static_cast<size_t>(C) * 9, 0.12f, rng);
+    const auto b_cend = rand_vec(C, 0.03f, rng);
+    const auto w_lend = rand_vec(static_cast<size_t>(C) * C, 0.08f, rng);
+    const auto b_lend = rand_vec(C, 0.03f, rng);
+    const auto w_lout = rand_vec(static_cast<size_t>(D) * flat_dim, 0.06f, rng);
+    const auto b_lout = rand_vec(D, 0.03f, rng);
+
+    // 2 LFM2 layers: layer 0 = causal conv1d, layer 1 = causal SWA GQA
+    struct RefAudLayer {
+        bool is_attn;
+        std::vector<float> op_norm, ffn_norm;
+        std::vector<float> conv_in, conv_out, conv_taps;
+        std::vector<float> q_w, k_w, v_w, o_w, q_norm, k_norm;
+        std::vector<float> w1, w3, w2;
+    };
+    std::vector<RefAudLayer> rlayers(2);
+    for (int li = 0; li < 2; ++li) {
+        auto& l = rlayers[static_cast<size_t>(li)];
+        l.is_attn = (li == 1);
+        l.op_norm = rand_vec(D, 0.12f, rng);
+        l.ffn_norm = rand_vec(D, 0.12f, rng);
+        for (float& v : l.op_norm) v += 1.0f;
+        for (float& v : l.ffn_norm) v += 1.0f;
+        l.w1 = rand_vec(static_cast<size_t>(I) * D, 0.06f, rng);
+        l.w3 = rand_vec(static_cast<size_t>(I) * D, 0.06f, rng);
+        l.w2 = rand_vec(static_cast<size_t>(D) * I, 0.06f, rng);
+        if (l.is_attn) {
+            l.q_w = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.k_w = rand_vec(static_cast<size_t>(DK) * D, 0.06f, rng);
+            l.v_w = rand_vec(static_cast<size_t>(DK) * D, 0.06f, rng);
+            l.o_w = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.q_norm = rand_vec(DH, 0.1f, rng);
+            l.k_norm = rand_vec(DH, 0.1f, rng);
+            for (float& v : l.q_norm) v += 1.0f;
+            for (float& v : l.k_norm) v += 1.0f;
+        } else {
+            l.conv_in = rand_vec(static_cast<size_t>(3 * D) * D, 0.06f, rng);
+            l.conv_out = rand_vec(static_cast<size_t>(D) * D, 0.06f, rng);
+            l.conv_taps = rand_vec(static_cast<size_t>(D) * K, 0.15f, rng);
+        }
+    }
+    auto w_final = rand_vec(D, 0.1f, rng);
+    for (float& v : w_final) v += 1.0f;
+    auto p_ln_w = rand_vec(D, 0.1f, rng);
+    for (float& v : p_ln_w) v += 1.0f;
+    const auto p_ln_b = rand_vec(D, 0.05f, rng);
+    const auto p_l1_w = rand_vec(static_cast<size_t>(text_D) * D, 0.06f, rng);
+    const auto p_l1_b = rand_vec(text_D, 0.05f, rng);
+    const auto p_l2_w = rand_vec(static_cast<size_t>(text_D) * text_D, 0.06f, rng);
+    const auto p_l2_b = rand_vec(text_D, 0.05f, rng);
+
+    flm::lfm3::AudioClipInput clip;
+    clip.num_mel_bins = M0;
+    clip.num_frames = T0;
+    clip.num_soft_tokens = (T0 + 7) / 8;
+    clip.mel_features = rand_vec(static_cast<size_t>(M0) * T0, 0.5f, rng);
+
+    // Independent PyTorch-layout (C, M, T) FP32 reference for Lfm3OmniDownsampler + LFM2 + Projector
+    auto ref_conv2d_s2 = [](const std::vector<float>& in, int Cin, int Mi, int Ti,
+                            const std::vector<float>& w, const std::vector<float>& b,
+                            int Cout, bool depthwise, int& Mo, int& To) {
+        Mo = (Mi + 1) / 2;
+        To = (Ti + 1) / 2;
+        std::vector<float> out(static_cast<size_t>(Cout) * Mo * To, 0.0f);
+        for (int co = 0; co < Cout; ++co) {
+            for (int m = 0; m < Mo; ++m) {
+                for (int t = 0; t < To; ++t) {
+                    double acc = b[static_cast<size_t>(co)];
+                    const int c_lo = depthwise ? co : 0;
+                    const int c_hi = depthwise ? (co + 1) : Cin;
+                    for (int ci = c_lo; ci < c_hi; ++ci) {
+                        const int wc_idx = depthwise ? 0 : ci;
+                        const int c_in_per_grp = depthwise ? 1 : Cin;
+                        for (int km = 0; km < 3; ++km) {
+                            const int mi = m * 2 + km - 1;
+                            if (mi < 0 || mi >= Mi) continue;
+                            for (int kt = 0; kt < 3; ++kt) {
+                                const int ti = t * 2 + kt - 1;
+                                if (ti < 0 || ti >= Ti) continue;
+                                acc += static_cast<double>(w[((static_cast<size_t>(co) * c_in_per_grp + wc_idx) * 3 + km) * 3 + kt]) *
+                                       static_cast<double>(in[(static_cast<size_t>(ci) * Mi + mi) * Ti + ti]);
+                            }
+                        }
+                    }
+                    out[(static_cast<size_t>(co) * Mo + m) * To + t] = static_cast<float>(acc);
+                }
+            }
+        }
+        return out;
+    };
+    auto ref_pw1x1_silu = [](const std::vector<float>& in, int Cch, int M, int T,
+                             const std::vector<float>& w, const std::vector<float>& b) {
+        std::vector<float> out(static_cast<size_t>(Cch) * M * T, 0.0f);
+        for (int co = 0; co < Cch; ++co) {
+            for (int m = 0; m < M; ++m) {
+                for (int t = 0; t < T; ++t) {
+                    double acc = b[static_cast<size_t>(co)];
+                    for (int ci = 0; ci < Cch; ++ci) {
+                        acc += static_cast<double>(w[static_cast<size_t>(co) * Cch + ci]) *
+                               static_cast<double>(in[(static_cast<size_t>(ci) * M + m) * T + t]);
+                    }
+                    const float v = static_cast<float>(acc);
+                    out[(static_cast<size_t>(co) * M + m) * T + t] = v / (1.0f + std::exp(-v));
+                }
+            }
+        }
+        return out;
+    };
+
+    int M1, T1, M2, T2, M3, T3;
+    auto s1 = ref_conv2d_s2(clip.mel_features, 1, M0, T0, w_cin, b_cin, C, false, M1, T1);
+    for (float& v : s1) v = v / (1.0f + std::exp(-v));
+    auto s2_dw = ref_conv2d_s2(s1, C, M1, T1, w_cmid, b_cmid, C, true, M2, T2);
+    auto s2 = ref_pw1x1_silu(s2_dw, C, M2, T2, w_lmid, b_lmid);
+    auto s3_dw = ref_conv2d_s2(s2, C, M2, T2, w_cend, b_cend, C, true, M3, T3);
+    auto s3 = ref_pw1x1_silu(s3_dw, C, M3, T3, w_lend, b_lend);
+    REQUIRE(T3 == clip.num_soft_tokens);
+    REQUIRE(M3 == M0 / 8);
+
+    // flatten(1, 2) on (C, M3, T3) -> transpose -> [T3, C*M3]
+    std::vector<float> flat(static_cast<size_t>(T3) * flat_dim);
+    for (int t = 0; t < T3; ++t) {
+        for (int c = 0; c < C; ++c) {
+            for (int m = 0; m < M3; ++m) {
+                flat[static_cast<size_t>(t) * flat_dim + c * M3 + m] =
+                    s3[(static_cast<size_t>(c) * M3 + m) * T3 + t];
+            }
+        }
+    }
+    // 2 LFM2 layers + projector in pure FP32 (parameterized for unquantized & dequantized oracle checks)
+    auto run_aud_tail_oracle = [&](std::vector<float> x_start, const std::vector<RefAudLayer>& olayers,
+                                   const std::vector<float>& ol1_w, const std::vector<float>& ol2_w) {
+        auto x = std::move(x_start);
+        const int half_dh = DH / 2;
+        std::vector<double> inv_f(half_dh);
+        for (int i = 0; i < half_dh; ++i) inv_f[static_cast<size_t>(i)] = 1.0 / std::pow(theta, static_cast<double>(2 * i) / DH);
+
+        for (int li = 0; li < 2; ++li) {
+            const auto& l = olayers[static_cast<size_t>(li)];
+            auto h = ref_rmsnorm(x, T3, D, l.op_norm, eps);
+            std::vector<float> mix;
+            if (l.is_attn) {
+                auto q = ref_linear(h, T3, D, l.q_w, D);
+                auto k = ref_linear(h, T3, D, l.k_w, DK);
+                auto v = ref_linear(h, T3, D, l.v_w, DK);
+                auto norm_rope_1d = [&](std::vector<float>& tbuf, int n_heads, const std::vector<float>& nw) {
+                    for (int t = 0; t < T3; ++t) {
+                        for (int hd = 0; hd < n_heads; ++hd) {
+                            float* hp = &tbuf[(static_cast<size_t>(t) * n_heads + hd) * DH];
+                            double ss = 0.0;
+                            for (int d = 0; d < DH; ++d) ss += static_cast<double>(hp[d]) * hp[d];
+                            const double inv = 1.0 / std::sqrt(ss / DH + eps);
+                            std::vector<double> tmp(DH);
+                            for (int d = 0; d < DH; ++d) tmp[static_cast<size_t>(d)] = hp[d] * inv * nw[static_cast<size_t>(d)];
+                            for (int d = 0; d < half_dh; ++d) {
+                                const double ang = t * inv_f[static_cast<size_t>(d)];
+                                const double c = std::cos(ang), s = std::sin(ang);
+                                const double a = tmp[static_cast<size_t>(d)], b = tmp[static_cast<size_t>(d + half_dh)];
+                                hp[d] = static_cast<float>(a * c - b * s);
+                                hp[d + half_dh] = static_cast<float>(b * c + a * s);
+                            }
+                        }
+                    }
+                };
+                norm_rope_1d(q, nh, l.q_norm);
+                norm_rope_1d(k, nkv, l.k_norm);
+
+                std::vector<float> ao(static_cast<size_t>(T3) * D, 0.0f);
+                const double scale = 1.0 / std::sqrt(static_cast<double>(DH));
+                const int rep = nh / nkv;
+                for (int t = 0; t < T3; ++t) {
+                    const int lo = std::max(0, t - swa + 1);
+                    for (int hd = 0; hd < nh; ++hd) {
+                        const int kh = hd / rep;
+                        std::vector<double> sc(static_cast<size_t>(t - lo + 1));
+                        double mx = -1e300;
+                        for (int j = lo; j <= t; ++j) {
+                            double dot = 0.0;
+                            for (int d = 0; d < DH; ++d) {
+                                dot += static_cast<double>(q[(static_cast<size_t>(t) * nh + hd) * DH + d]) *
+                                       static_cast<double>(k[(static_cast<size_t>(j) * nkv + kh) * DH + d]);
+                            }
+                            sc[static_cast<size_t>(j - lo)] = dot * scale;
+                            mx = std::max(mx, sc[static_cast<size_t>(j - lo)]);
+                        }
+                        double sum = 0.0;
+                        for (double& e : sc) { e = std::exp(e - mx); sum += e; }
+                        for (int d = 0; d < DH; ++d) {
+                            double acc = 0.0;
+                            for (int j = lo; j <= t; ++j) {
+                                acc += (sc[static_cast<size_t>(j - lo)] / sum) * v[(static_cast<size_t>(j) * nkv + kh) * DH + d];
+                            }
+                            ao[(static_cast<size_t>(t) * nh + hd) * DH + d] = static_cast<float>(acc);
+                        }
+                    }
+                }
+                mix = ref_linear(ao, T3, D, l.o_w, D);
+            } else {
+                auto bcx = ref_linear(h, T3, D, l.conv_in, 3 * D);
+                std::vector<float> bx(static_cast<size_t>(T3) * D);
+                for (int t = 0; t < T3; ++t)
+                    for (int d = 0; d < D; ++d)
+                        bx[static_cast<size_t>(t) * D + d] = bcx[static_cast<size_t>(t) * 3 * D + d] * bcx[static_cast<size_t>(t) * 3 * D + 2 * D + d];
+                std::vector<float> cy(static_cast<size_t>(T3) * D, 0.0f);
+                for (int t = 0; t < T3; ++t) {
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int k_i = 0; k_i < K; ++k_i) {
+                            const int src_t = t + k_i - (K - 1);
+                            if (src_t >= 0) {
+                                acc += static_cast<double>(l.conv_taps[static_cast<size_t>(d) * K + k_i]) *
+                                       static_cast<double>(bx[static_cast<size_t>(src_t) * D + d]);
+                            }
+                        }
+                        cy[static_cast<size_t>(t) * D + d] = static_cast<float>(acc * bcx[static_cast<size_t>(t) * 3 * D + D + d]);
+                    }
+                }
+                mix = ref_linear(cy, T3, D, l.conv_out, D);
+            }
+            for (size_t i = 0; i < x.size(); ++i) x[i] += mix[i];
+
+            auto hn = ref_rmsnorm(x, T3, D, l.ffn_norm, eps);
+            auto a1 = ref_linear(hn, T3, D, l.w1, I);
+            auto a3 = ref_linear(hn, T3, D, l.w3, I);
+            for (size_t i = 0; i < a1.size(); ++i) {
+                const float s = a1[i] / (1.0f + std::exp(-a1[i]));
+                a1[i] = s * a3[i];
+            }
+            auto ffn_out = ref_linear(a1, T3, I, l.w2, D);
+            for (size_t i = 0; i < x.size(); ++i) x[i] += ffn_out[i];
+        }
+        x = ref_rmsnorm(x, T3, D, w_final, eps);
+        auto x_ln = ref_layernorm(x, T3, D, p_ln_w, p_ln_b, eps);
+        auto p1 = ref_linear(x_ln, T3, D, ol1_w, text_D, &p_l1_b);
+        for (float& v : p1) v = flm::lfm3::exact_gelu_f32(v);
+        return ref_linear(p1, T3, text_D, ol2_w, text_D, &p_l2_b);
+    };
+    const auto x_ds_ref = ref_linear(flat, T3, flat_dim, w_lout, D, &b_lout);
+    const auto ref_out = run_aud_tail_oracle(x_ds_ref, rlayers, p_l1_w, p_l2_w);
+
+    // Run Lfm3AudioEncoder in BF16 and Q4_0 modes
+    for (bool use_q4 : {false, true}) {
+        flm::lfm3::Lfm3AudioEncoder enc;
+        enc.cfg.num_mel_bins = M0;
+        enc.cfg.conv_channels = C;
+        enc.cfg.hidden_size = D;
+        enc.cfg.intermediate_size = I;
+        enc.cfg.num_hidden_layers = 2;
+        enc.cfg.num_attention_heads = nh;
+        enc.cfg.num_key_value_heads = nkv;
+        enc.cfg.conv_kernel_size = K;
+        enc.cfg.sliding_window = swa;
+        enc.cfg.norm_eps = eps;
+        enc.cfg.rope_theta = theta;
+        enc.cfg.is_attention_layer = {false, true};
+        enc.cfg.text_hidden_size = text_D;
+        enc.cfg.projector_layer_norm_eps = eps;
+
+        enc.ds_conv_in_w = to_bf16_vec(w_cin);
+        enc.ds_conv_in_b = to_bf16_vec(b_cin);
+        enc.ds_conv_mid_w = to_bf16_vec(w_cmid);
+        enc.ds_conv_mid_b = to_bf16_vec(b_cmid);
+        enc.ds_lin_mid_w = to_bf16_vec(w_lmid);
+        enc.ds_lin_mid_b = to_bf16_vec(b_lmid);
+        enc.ds_conv_end_w = to_bf16_vec(w_cend);
+        enc.ds_conv_end_b = to_bf16_vec(b_cend);
+        enc.ds_lin_end_w = to_bf16_vec(w_lend);
+        enc.ds_lin_end_b = to_bf16_vec(b_lend);
+        enc.ds_lin_out_w.set_bf16(D, flat_dim, to_bf16_vec(w_lout));
+        enc.ds_lin_out_b = to_bf16_vec(b_lout);
+
+        enc.layers.resize(2);
+        for (int li = 0; li < 2; ++li) {
+            const auto& rl = rlayers[static_cast<size_t>(li)];
+            auto& lw = enc.layers[static_cast<size_t>(li)];
+            lw.is_attention = rl.is_attn;
+            lw.operator_norm = to_bf16_vec(rl.op_norm);
+            lw.ffn_norm = to_bf16_vec(rl.ffn_norm);
+            set_flex_from_fp32(lw.w1, I, D, rl.w1, use_q4);
+            set_flex_from_fp32(lw.w3, I, D, rl.w3, use_q4);
+            set_flex_from_fp32(lw.w2, D, I, rl.w2, use_q4);
+            if (rl.is_attn) {
+                set_flex_from_fp32(lw.q_proj, D, D, rl.q_w, use_q4);
+                set_flex_from_fp32(lw.k_proj, DK, D, rl.k_w, use_q4);
+                set_flex_from_fp32(lw.v_proj, DK, D, rl.v_w, use_q4);
+                set_flex_from_fp32(lw.out_proj, D, D, rl.o_w, use_q4);
+                lw.q_layernorm = to_bf16_vec(rl.q_norm);
+                lw.k_layernorm = to_bf16_vec(rl.k_norm);
+            } else {
+                set_flex_from_fp32(lw.conv_in, 3 * D, D, rl.conv_in, use_q4);
+                set_flex_from_fp32(lw.conv_out, D, D, rl.conv_out, use_q4);
+                lw.conv_taps = to_bf16_vec(rl.conv_taps);
+            }
+        }
+        enc.final_norm = to_bf16_vec(w_final);
+        enc.proj_ln_weight = to_bf16_vec(p_ln_w);
+        enc.proj_ln_bias = to_bf16_vec(p_ln_b);
+        set_flex_from_fp32(enc.proj_linear_1, text_D, D, p_l1_w, use_q4);
+        enc.proj_linear_1_bias = to_bf16_vec(p_l1_b);
+        set_flex_from_fp32(enc.proj_linear_2, text_D, text_D, p_l2_w, use_q4);
+        enc.proj_linear_2_bias = to_bf16_vec(p_l2_b);
+        enc.loaded = true;
+
+        int q4_calls = 0, bf16_calls = 0;
+        flm::lfm3::Q4LinearFn q4_fn = [&](uint16_t* y, int ldy, const flm::q4nx::qmat& W,
+                                          const uint16_t* xin, int ldx, int n, const char*) {
+            ++q4_calls;
+            flm::q4nx::matmul(y, ldy, W, xin, ldx, n);
+        };
+        flm::lfm3::Bf16LinearFn bf16_fn = [&](uint16_t* y, int ldy, const uint16_t* W, int out_d, int in_d,
+                                              const uint16_t* xin, int ldx, int n, const char*) {
+            ++bf16_calls;
+            flm::q4nx::dense_bf16_matmul(y, ldy, W, in_d, xin, ldx, n, in_d, out_d);
+        };
+
+        const auto out_bf = enc.encode_audio(clip, q4_fn, bf16_fn);
+        REQUIRE(out_bf.size() == static_cast<size_t>(T3) * text_D);
+        const auto out_f = from_bf16_vec(out_bf);
+        const double cos = cosine_sim(ref_out.data(), out_f.data(), ref_out.size());
+        std::cout << "  audio encoder (" << (use_q4 ? "Q4_0" : "BF16") << ") cosine=" << cos
+                  << " (q4_calls=" << q4_calls << " bf16_calls=" << bf16_calls << ")\n";
+        if (use_q4) {
+            REQUIRE(q4_calls == 14);
+            REQUIRE(bf16_calls == 3); // ds_mid, ds_end, ds_out
+            auto dq_layers = rlayers;
+            for (int li = 0; li < 2; ++li) {
+                auto& dl = dq_layers[static_cast<size_t>(li)];
+                const auto& lw = enc.layers[static_cast<size_t>(li)];
+                dl.w1 = dequant_flex_to_fp32(lw.w1);
+                dl.w3 = dequant_flex_to_fp32(lw.w3);
+                dl.w2 = dequant_flex_to_fp32(lw.w2);
+                if (dl.is_attn) {
+                    dl.q_w = dequant_flex_to_fp32(lw.q_proj);
+                    dl.k_w = dequant_flex_to_fp32(lw.k_proj);
+                    dl.v_w = dequant_flex_to_fp32(lw.v_proj);
+                    dl.o_w = dequant_flex_to_fp32(lw.out_proj);
+                } else {
+                    dl.conv_in = dequant_flex_to_fp32(lw.conv_in);
+                    dl.conv_out = dequant_flex_to_fp32(lw.conv_out);
+                }
+            }
+            const auto dq_ref = run_aud_tail_oracle(x_ds_ref, dq_layers,
+                                                    dequant_flex_to_fp32(enc.proj_linear_1),
+                                                    dequant_flex_to_fp32(enc.proj_linear_2));
+            const double cos_dq = cosine_sim(dq_ref.data(), out_f.data(), dq_ref.size());
+            std::cout << "  audio encoder (Q4_0 vs dequantized FP32 oracle) cosine=" << cos_dq << "\n";
+            REQUIRE(cos_dq >= 0.9995);
+            REQUIRE(cos >= 0.940);
+        } else {
+            REQUIRE(q4_calls == 0);
+            REQUIRE(bf16_calls == 17);
+            REQUIRE(cos >= 0.9995);
+        }
+
+        // Direct causal sliding-window boundary check on causal_swa_gqa
+        if (!use_q4) {
+            const int T_swa = 6;
+            const auto q_s = to_bf16_vec(rand_vec(static_cast<size_t>(T_swa) * D, 0.3f, rng));
+            auto k_s = to_bf16_vec(rand_vec(static_cast<size_t>(T_swa) * DK, 0.3f, rng));
+            auto v_s = to_bf16_vec(rand_vec(static_cast<size_t>(T_swa) * DK, 0.3f, rng));
+            std::vector<uint16_t> o1(static_cast<size_t>(T_swa) * D), o2(static_cast<size_t>(T_swa) * D);
+            flm::lfm3::Lfm3AudioEncoder::causal_swa_gqa(o1.data(), q_s.data(), k_s.data(), v_s.data(), T_swa, nh, nkv, DH, /*sliding_window=*/3);
+            // Perturb token 0 heavily: tokens 0, 1, 2 must change; tokens 3, 4, 5 MUST be bit-identical!
+            for (int d = 0; d < DK; ++d) v_s[static_cast<size_t>(d)] = flm::q4nx::f2bf(flm::q4nx::bf2f(v_s[static_cast<size_t>(d)]) + 5.0f);
+            flm::lfm3::Lfm3AudioEncoder::causal_swa_gqa(o2.data(), q_s.data(), k_s.data(), v_s.data(), T_swa, nh, nkv, DH, /*sliding_window=*/3);
+            bool t2_changed = false;
+            for (int d = 0; d < D; ++d) {
+                if (o1[static_cast<size_t>(2) * D + d] != o2[static_cast<size_t>(2) * D + d]) t2_changed = true;
+            }
+            REQUIRE(t2_changed);
+            for (int t = 3; t < T_swa; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    REQUIRE(o1[static_cast<size_t>(t) * D + d] == o2[static_cast<size_t>(t) * D + d]);
+                }
+            }
+            std::cout << "  audio causal sliding-window boundary check ok\n";
+
+            // Error paths
+            auto bad_mel = clip;
+            bad_mel.num_mel_bins = 16;
+            bool threw = false;
+            try { (void)enc.encode_audio(bad_mel, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+
+            enc.loaded = false;
+            threw = false;
+            try { (void)enc.encode_audio(clip, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::cout << "Running LFM3 multimodal converter tests...\n";
+    std::cout << "Running LFM3 multimodal tests...\n";
     test_q4nx_quantize_dequant_roundtrip();
     test_omni_and_audio_schema_conversion();
+    test_payload_mirror_identical();
+    test_vision_encoder_vs_fp32_oracle();
+    test_audio_encoder_vs_fp32_oracle();
     std::cout << "All LFM3 multimodal tests passed!\n";
     return 0;
 }
