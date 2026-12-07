@@ -1119,7 +1119,7 @@
         },
         "embed-gemma": {
             "300m": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Embedding-Gemma-300M-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Embedding-Gemma-300M-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Embedding-Gemma-300M-NPU2/tree/main",

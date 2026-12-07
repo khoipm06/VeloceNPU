@@ -8,7 +8,7 @@ AMD XDNA 1 (`NPU1`) exposes 5 columns (4 compute columns × 4 AIE2 rows = 16 vec
 
 Two hardware constraints shape the AIE2 runtime design:
 
-1. **Concurrent hardware context limit**: On `amdxdna` (`0.10`, FW `1.5.5.391`), `DRM_IOCTL_AMDXDNA_CREATE_HWCTX` permits at most **6 simultaneous `xrt::hw_context` instances** per device. The AIE2 GEMM engine therefore ships **5 overlays** and loads accelerated overlays opportunistically after the mandatory universal base tile (`128x512x512`).
+1. **Concurrent hardware context limit**: On `amdxdna` (`0.10`, FW `1.5.5.391`), `DRM_IOCTL_AMDXDNA_CREATE_HWCTX` permits at most **6 simultaneous `xrt::hw_context` instances** per device. The AIE2 GEMM engine therefore ships **5 overlays** and loads accelerated overlays opportunistically after the mandatory universal base tile (`128x512x512`). Engines with narrower projections can pass `(max_k, max_n)` hints via `select_overlays_for_dims()` so unused oversized overlays are skipped (e.g., `gemma_embedding` loads 2 overlays—`128x512x512` and `256x512x2048`—leaving 4 `hw_context` slots available for a co-loaded chat engine).
 2. **Accumulation precision**: Accumulating K-tiles in BF16 across large hidden/FFN dimensions introduces noticeable drift over 24 layers. Each AIE2 overlay accumulates in FP32 inside the AIE2 array and returns FP32 outputs (`C[M, N] = A[M, K] @ B[N, K]^T`), so host-side multi-K-tile reduction rounds from FP32 to BF16 only once per output element.
 
 ## Reusable 16-Core GEMM Module
@@ -28,21 +28,25 @@ The execution engine is implemented in [flm-dev-kit/FLM_DLL/include/modules/aie2
 ### Tiling & Pipelining
 
 - **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary positive `(M, K, N)` into minimum-cost tile dispatches across the loaded overlays, preferring exact non-padded tiles when latency is comparable while allowing padded large tiles to replace fragmented `128x512x512` dispatches (e.g. `1024`-wide projections in Qwen3-0.6B), with valid-column output masking (`cosine = 1.0`, `bf16_exact >= 99.9%` verified on live `/dev/accel/accel0` across shapes from `1×1×1` and `73×500×700` to `256×2048×11008`).
-- **Shared Q4NX Host & Linear Runner (`flm::q4nx`)**: [flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp](../flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp) provides model-agnostic AVX-512 Q4NX kernels (`qmat` views with Q4_0/Q4_1 signedness auto-detection, 16×16 SIMD-transposed strided `dequant_submatrix_bf16`, fused single-token `matmul_vec_fused`, OpenMP causal GQA attention, host-backed `flm_state_api` KV helpers, and `Aie2LinearRunner`) shared across `lfm2_npu`, `llama_npu`, and `qwen3_npu` (compiled from source on Linux XRT via `src/cmake/devkit_engine.cmake` and `FLM_BUILD_AIE2_ENGINES=ON`).
+- **Shared Q4NX & BF16 Host Runtime (`flm::q4nx`)**: [flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp](../flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp) provides model-agnostic AVX-512 kernels shared across all five AIE2 engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, compiled from source on Linux XRT via `src/cmake/devkit_engine.cmake` and `FLM_BUILD_AIE2_ENGINES=ON`):
+  - `qmat` views with Q4_0/Q4_1 signedness auto-detection, packed-byte `XOR 0x88` sign-bias folding (skipping zero `mins` loads on Q4_0 blocks), 16×16 SIMD-transposed strided `dequant_submatrix_bf16`, precomputed per-group `x_gsum`, 2× unrolled FMA accumulators in `matmul_vec_fused`, and single-barrier fused SwiGLU decode (`matmul_vec_swiglu_fused`).
+  - Vectorized AVX-512 `bf16_dot_f32`, `bf16_axpy_f32`, `rms_norm_vec`, `residual_add`, `rope_head`, causal GQA attention (`gqa_attention_host`), bidirectional full/sliding-window GQA attention (`gqa_bidirectional_attention_host`), and dense BF16 matmul (`dense_bf16_matmul`).
+  - Host-backed `flm_state_api` KV snapshot helpers and `Aie2LinearRunner` (supporting both Q4NX and dense BF16 projections with shape-budgeted overlay selection). Internal helpers holding static or thread-local scratch buffers use ELF hidden visibility (`FLM_Q4NX_HIDDEN`) so co-loaded engine `.so` libraries never share process-wide singletons.
 - **Weight-Format Agnosticism**: `GemmEngine::gemm_bf16_tiled()` accepts a caller-supplied stride-aware `TileBFillerStrided` callback filling valid row-major BF16 submatrices `[n_valid, k_valid]` (row stride `dst_stride`), unpacking Q4NX weight slices directly into DMA-mapped BO memory (~56.2 GB/s output bandwidth on DDR5-5600).
 - **Double-Buffered Async Execution & Concurrency Safety**: Each overlay holds ping-pong `A`, `B`, and `C` host-only DMA BOs bound to two `xrt::run` handles. While tile `t` executes on the 16 AIE2 cores, the host dequantizes tile `t + 1` into the opposite BO and accumulates/converts tile `t - 1`'s FP32 output. `GemmEngine` serializes concurrent callers via an internal mutex, returns synchronized value snapshots from `loaded_shapes()` and `stats()`, validates leading-dimension bounds (`ldx >= K`, `ldy >= N`, `ldb >= K`), and waits any in-flight `xrt::run` via an RAII guard if a `TileBFiller` throws mid-batch.
 - **Single Shared XRT Device**: `GemmEngine::init()` reuses `npu_xclbin_manager::get_device()` rather than opening a second `xrt::device`.
 
 ## Multi-Family End-to-End Verification
 
-All four AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, covering 17 catalog models) were verified on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) with live `/dev/accel/accel0` execution, per-projection FP32 reference checking (`FLM_AIE2_VERIFY=1` / `LFM3_VERIFY=1`), hardware active-time deltas, and `flm serve` multi-turn prefix cache eviction/resume cycles:
+All five AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, covering 18 catalog models) were verified on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) with live `/dev/accel/accel0` execution, per-projection FP32 reference checking (`FLM_AIE2_VERIFY=1` / `LFM3_VERIFY=1`), hardware active-time deltas, `flm serve` multi-turn prefix cache eviction/resume cycles, and co-loaded chat + embeddings serving:
 
-| Model (`Engine`) | Prefill Speed (~200 tok) | Decode Speed (`L=1`) | Verified Projections | Worst Cosine vs FP32 | Effective NPU GFLOP/s | Prefix Cache (`flm_state_api`) |
+| Model (`Engine`) | NPU Prefill / Encode Speed | Decode Speed (`L=1`) | Verified Projections | Worst Cosine vs FP32 | Effective NPU GFLOP/s | Prefix Cache / Co-Load |
 | --- | --- | --- | --- | --- | --- | --- |
-| `lfm2:1.2b` (`lfm2_npu`) | `411.1 tok/s` | `48.1 tok/s` | `92 / 92` | `0.99999663` | `910.4 GFLOP/s` | Verified (147/189 tok resumed) |
-| `llama3.2:1b` (`llama_npu`) | `447.1 tok/s` | `52.1 tok/s` | `112 / 112` | `0.99999590` | `938.1 GFLOP/s` | Verified (160/200 tok resumed) |
-| `qwen3:0.6b` (`qwen3_npu`) | `331.9 tok/s` | `93.3 tok/s` | `196 / 196` | `0.99999576` | `314.3 GFLOP/s` | Verified (150/196 tok resumed) |
-| `lfm3:1.7b` (`lfm3_npu`) | `207.8–287 tok/s` | `33.0 tok/s` | `142 / 142` | `0.99999684` | `796–875 GFLOP/s` | Verified (151/171 tok resumed) |
+| `lfm2:1.2b` (`lfm2_npu`) | `407–411 tok/s` | `50.4 tok/s` | `92 / 92` | `0.99999663` | `900–910 GFLOP/s` | Prefix cache verified (147/189 tok resumed) |
+| `llama3.2:1b` (`llama_npu`) | `370–447 tok/s` | `53.4 tok/s` | `112 / 112` | `0.99999590` | `814–938 GFLOP/s` | Prefix cache verified (160/200 tok resumed) |
+| `qwen3:0.6b` (`qwen3_npu`) | `327–332 tok/s` | `74.7–93.3 tok/s` | `196 / 196` | `0.99999576` | `313–314 GFLOP/s` | Prefix cache verified (150/196 tok resumed); co-loaded with `embed-gemma:300m` (`4 overlays`, `281–382 tok/s` prefill, `81.4 tok/s` decode) |
+| `lfm3:1.7b` (`lfm3_npu`) | `262–287 tok/s` | `36.1 tok/s` | `142 / 142` | `0.99999684` | `796–875 GFLOP/s` | Prefix cache verified (151/171 tok resumed) |
+| `embed-gemma:300m` (`gemma_embedding`) | `626–686 tok/s` (439–624 tok docs, fused QKV, 2 overlays) | `31–44 ms` (<32 tok AVX-512 fallback) | `96 / 96` | `0.99999999` | `172–208 GFLOP/s` | Unit-norm 768-dim vectors (`cos=0.640` related vs `0.046` unrelated); co-loaded with `qwen3:0.6b` within 6 `hw_context` slots |
 
 ### LFM3-1.7B Scaling & Fused Decode Detail
 
@@ -61,7 +65,7 @@ Measurements collected via `lfm3_engine_run` on `FastFlowLM/LFM3-1.7B-NPU2`:
 
 ### Single-Token Decode Optimization (Fused AVX-512 Q4NX Matvec)
 
-For single-token decode (`L = 1`), `lfm3_cpu::matmul_vec_fused()` avoids materializing an intermediate FP32 weight buffer (`dst[K][32]`) by accumulating `sum_c x[c] * q[r][c]` directly in AVX-512 registers and folding each 32-column group's `scale` and `min` once per group (`s * sum(x*q) + z * sum(x)`):
+For single-token decode (`L = 1`), `flm::q4nx::matmul_vec_fused()` and `flm::q4nx::matmul_vec_swiglu_fused()` (shared by `lfm3_cpu.hpp`, `lfm2_npu`, `llama_npu`, and `qwen3_npu`) avoid materializing an intermediate FP32 weight buffer (`dst[K][32]`) by folding Q4_0 signed nibbles via packed-byte `XOR 0x88` + group-level `-8 * scale * x_gsum` (skipping zero `mins` loads), precomputing per-group `x_gsum` once per token, unrolling FMA accumulators 2×, and fusing `ffn_up` + `ffn_gate` + SwiGLU into a single OpenMP region:
 
 | Benchmark (`LFM3-1.7B-NPU2`, 64 greedy decode tokens after 256-token AIE2 prefill) | Decode Time | Throughput | Speedup | Logit Cosine vs Baseline | Greedy Token Match |
 | --- | --- | --- | --- | --- | --- |
