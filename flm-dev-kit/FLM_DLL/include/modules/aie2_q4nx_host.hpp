@@ -25,8 +25,11 @@
 #include <omp.h>
 #endif
 
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#define FLM_Q4NX_HAS_AVX512 1
 #include <immintrin.h>
+#else
+#define FLM_Q4NX_HAS_AVX512 0
 #endif
 
 #ifndef FLM_Q4NX_HOST_STANDALONE
@@ -39,6 +42,11 @@
 
 namespace flm {
 namespace q4nx {
+#if FLM_Q4NX_HAS_AVX512
+inline namespace avx512 {
+#else
+inline namespace scalar {
+#endif
 
 inline float bf2f(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -153,7 +161,7 @@ inline bool detect_q4_signed(const qmat& m, bool fallback_signed) {
     return fallback_signed;
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
 inline __m256i f2bf_512(__m512 v) {
     const __m512i u = _mm512_castps_si512(v);
     const __mmask16 is_nan = _mm512_cmpgt_epu32_mask(
@@ -702,7 +710,7 @@ inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up,
 /// avoiding intermediate up/gate buffers and eliminating two OpenMP barriers per layer.
 FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W_up, const qmat& W_gate, const uint16_t* x) {
     assert(W_up.rows == W_gate.rows && W_up.cols == W_gate.cols);
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
     const int K = W_up.cols;
     const int row_blocks = W_up.rows / QB_ROWS;
     static thread_local std::vector<float> xf;
@@ -742,7 +750,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W
 inline float bf16_dot_f32(const float* a, const uint16_t* b, int n) {
     float acc = 0.0f;
     int d = 0;
-#if defined(__AVX512F__)
+#if FLM_Q4NX_HAS_AVX512
     __m512 s0 = _mm512_setzero_ps();
     __m512 s1 = _mm512_setzero_ps();
     for (; d + 32 <= n; d += 32) {
@@ -769,7 +777,7 @@ inline float bf16_dot_f32(const float* a, const uint16_t* b, int n) {
 /// FP32 AXPY: acc[0..n-1] += p * bf2f(v[0..n-1]).
 inline void bf16_axpy_f32(float* acc, float p, const uint16_t* v, int n) {
     int d = 0;
-#if defined(__AVX512F__)
+#if FLM_Q4NX_HAS_AVX512
     const __m512 pv = _mm512_set1_ps(p);
     for (; d + 32 <= n; d += 32) {
         __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(v + d));
@@ -793,7 +801,7 @@ inline void bf16_axpy_f32(float* acc, float p, const uint16_t* v, int n) {
 inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int n, float eps) {
     float ss = 0.0f;
     int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
     __m512 svec = _mm512_setzero_ps();
     for (; i + 16 <= n; i += 16) {
         __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
@@ -808,7 +816,7 @@ inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int 
     }
     const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
     i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
     const __m512 inv_v = _mm512_set1_ps(inv_rms);
     for (; i + 16 <= n; i += 16) {
         __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
@@ -826,7 +834,7 @@ inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int 
 
 inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
     size_t i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
     for (; i + 16 <= count; i += 16) {
         __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
         __m256i yb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i));
@@ -843,7 +851,7 @@ inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
 inline void rope_head(uint16_t* h, const float* cosv, const float* sinv, int dh) {
     const int half = dh / 2;
     int i = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
     for (; i + 16 <= half; i += 16) {
         __m256i ab = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + i));
         __m256i bb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(h + i + half));
@@ -867,15 +875,17 @@ inline void rope_head(uint16_t* h, const float* cosv, const float* sinv, int dh)
 
 /// Dense BF16 GEMM on host CPU: Y[M, N] = bf16(X[M, K] @ W[N, K]^T).
 /// Used as the short-sequence fallback and FP32 verification oracle for dense BF16 encoders.
-inline void dense_bf16_matmul(uint16_t* y, int ldy, const uint16_t* w, int ldw,
-                              const uint16_t* x, int ldx, int M, int K, int N) {
+FLM_Q4NX_HIDDEN inline void dense_bf16_matmul(uint16_t* y, int ldy, const uint16_t* w, int ldw,
+                                              const uint16_t* x, int ldx, int M, int K, int N) {
     if (M <= 0 || K <= 0 || N <= 0) return;
-    std::vector<float> xf(static_cast<size_t>(M) * K);
+    static thread_local std::vector<float> xf;
+    const size_t x_need = static_cast<size_t>(M) * static_cast<size_t>(K);
+    if (xf.size() < x_need) xf.resize(x_need);
     for (int m = 0; m < M; m++) {
         const uint16_t* xr = x + static_cast<size_t>(m) * ldx;
         float* dst = xf.data() + static_cast<size_t>(m) * K;
         int k = 0;
-#if defined(__AVX512F__)
+#if FLM_Q4NX_HAS_AVX512
         for (; k + 16 <= K; k += 16) {
             __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr + k));
             _mm512_storeu_ps(dst + k, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(xb), 16)));
@@ -883,12 +893,13 @@ inline void dense_bf16_matmul(uint16_t* y, int ldy, const uint16_t* w, int ldw,
 #endif
         for (; k < K; k++) dst[k] = bf2f(xr[k]);
     }
+    const float* xf_ptr = xf.data();
 
-    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    #pragma omp parallel for if(static_cast<size_t>(M) * static_cast<size_t>(N) >= 128) num_threads(host_threads()) schedule(static)
     for (int n = 0; n < N; n++) {
         const uint16_t* wr = w + static_cast<size_t>(n) * ldw;
         for (int m = 0; m < M; m++) {
-            const float v = bf16_dot_f32(xf.data() + static_cast<size_t>(m) * K, wr, K);
+            const float v = bf16_dot_f32(xf_ptr + static_cast<size_t>(m) * K, wr, K);
             y[static_cast<size_t>(m) * ldy + n] = f2bf(v);
         }
     }
@@ -898,25 +909,28 @@ inline void dense_bf16_matmul(uint16_t* y, int ldy, const uint16_t* w, int ldw,
 /// Q: [L, num_heads * DH], K/V: [L, num_kv_heads * DH], out: [L, num_heads * DH].
 /// When window_radius > 0, query t attends to k in [max(0, t - window_radius), min(L - 1, t + window_radius)];
 /// when window_radius <= 0, query t attends to all k in [0, L - 1].
-inline void gqa_bidirectional_attention_host(uint16_t* out,
-                                             const uint16_t* q,
-                                             const uint16_t* k,
-                                             const uint16_t* v,
-                                             int L,
-                                             uint32_t num_heads,
-                                             uint32_t num_kv_heads,
-                                             uint32_t DH,
-                                             float scale,
-                                             int window_radius) {
-    if (L <= 0) return;
+FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
+                                                             const uint16_t* q,
+                                                             const uint16_t* k,
+                                                             const uint16_t* v,
+                                                             int L,
+                                                             uint32_t num_heads,
+                                                             uint32_t num_kv_heads,
+                                                             uint32_t DH,
+                                                             float scale,
+                                                             int window_radius) {
+    if (L <= 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
-    #pragma omp parallel num_threads(host_threads())
+    #pragma omp parallel if(static_cast<size_t>(L) * num_heads >= 8) num_threads(host_threads())
     {
-        std::vector<float> scores(static_cast<size_t>(L));
-        std::vector<float> qf(DH);
-        std::vector<float> acc(DH);
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < static_cast<size_t>(L)) scores.resize(static_cast<size_t>(L));
+        if (qf.size() < DH) qf.resize(DH);
+        if (acc.size() < DH) acc.resize(DH);
         #pragma omp for schedule(dynamic, 4) collapse(2)
         for (int t = 0; t < L; t++) {
             for (uint32_t hd = 0; hd < num_heads; hd++) {
@@ -932,7 +946,7 @@ inline void gqa_bidirectional_attention_host(uint16_t* out,
                     const uint16_t* kj = k + static_cast<size_t>(j) * DK + static_cast<size_t>(kh) * DH;
                     const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
                     scores[static_cast<size_t>(j)] = sc;
-                    if (sc > mx) mx = sc;
+                    if (j == lo || sc > mx) mx = sc;
                 }
 
                 float sum = 0.0f;
@@ -942,7 +956,7 @@ inline void gqa_bidirectional_attention_host(uint16_t* out,
                     sum += e;
                 }
                 const float inv_sum = 1.0f / sum;
-                std::fill(acc.begin(), acc.end(), 0.0f);
+                std::fill_n(acc.data(), DH, 0.0f);
                 for (int j = lo; j <= hi; j++) {
                     const float p = bf2f(f2bf(scores[static_cast<size_t>(j)] * inv_sum));
                     const uint16_t* vj = v + static_cast<size_t>(j) * DK + static_cast<size_t>(kh) * DH;
@@ -950,7 +964,7 @@ inline void gqa_bidirectional_attention_host(uint16_t* out,
                 }
                 uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
                 uint32_t d = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
                 for (; d + 16 <= DH; d += 16) {
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
                 }
@@ -972,6 +986,7 @@ inline size_t striped_kv_index(bool is_v,
                                size_t K47_off,
                                size_t V03_off,
                                size_t V47_off) {
+    assert(num_kv_heads >= 2 && (num_kv_heads % 2) == 0);
     const uint32_t per_band = num_kv_heads / 2;
     const uint32_t band = kh / per_band;
     const size_t base = is_v ? (band ? V47_off : V03_off) : (band ? K47_off : K03_off);
@@ -982,26 +997,32 @@ inline size_t striped_kv_index(bool is_v,
 }
 
 /// Causal GQA attention on host reading K/V from a striped 4-band KV cache.
-inline void gqa_attention_host(uint16_t* out,
-                               const uint16_t* q,
-                               const uint16_t* kv,
-                               int n,
-                               int pos0,
-                               uint32_t num_heads,
-                               uint32_t num_kv_heads,
-                               uint32_t DH,
-                               size_t K03_off,
-                               size_t K47_off,
-                               size_t V03_off,
-                               size_t V47_off) {
+FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
+                                               const uint16_t* q,
+                                               const uint16_t* kv,
+                                               int n,
+                                               int pos0,
+                                               uint32_t num_heads,
+                                               uint32_t num_kv_heads,
+                                               uint32_t DH,
+                                               size_t K03_off,
+                                               size_t K47_off,
+                                               size_t V03_off,
+                                               size_t V47_off) {
+    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
     const uint32_t DQ = num_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
-    #pragma omp parallel num_threads(host_threads())
+    const size_t score_cap = static_cast<size_t>(pos0 + n);
+    const bool use_omp = (static_cast<size_t>(n) * num_heads * score_cap) >= 1024;
+    #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
-        std::vector<float> scores(static_cast<size_t>(pos0 + n));
-        std::vector<float> qf(DH);
-        std::vector<float> acc(DH);
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < score_cap) scores.resize(score_cap);
+        if (qf.size() < DH) qf.resize(DH);
+        if (acc.size() < DH) acc.resize(DH);
         #pragma omp for schedule(dynamic, 4) collapse(2)
         for (int t = 0; t < n; t++) {
             for (uint32_t hd = 0; hd < num_heads; hd++) {
@@ -1016,7 +1037,7 @@ inline void gqa_attention_host(uint16_t* out,
                                                                num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
                     const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
                     scores[static_cast<size_t>(j)] = sc;
-                    if (sc > mx) mx = sc;
+                    if (j == 0 || sc > mx) mx = sc;
                 }
 
                 float sum = 0.0f;
@@ -1026,7 +1047,7 @@ inline void gqa_attention_host(uint16_t* out,
                     sum += e;
                 }
                 const float inv_sum = 1.0f / sum;
-                std::fill(acc.begin(), acc.end(), 0.0f);
+                std::fill_n(acc.data(), DH, 0.0f);
                 for (int j = 0; j <= pos; j++) {
                     const float p = bf2f(f2bf(scores[static_cast<size_t>(j)] * inv_sum));
                     const uint16_t* vj = kv + striped_kv_index(true, kh, static_cast<uint32_t>(j), 0,
@@ -1035,7 +1056,7 @@ inline void gqa_attention_host(uint16_t* out,
                 }
                 uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
                 uint32_t d = 0;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#if FLM_Q4NX_HAS_AVX512
                 for (; d + 16 <= DH; d += 16) {
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
                 }
@@ -1310,6 +1331,7 @@ private:
 };
 #endif
 
+} // inline namespace avx512 / scalar
 } // namespace q4nx
 } // namespace flm
 

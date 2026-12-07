@@ -226,13 +226,19 @@ void test_gqa_attention_and_striped_kv() {
                     const uint16_t vv = kv[striped_kv_index(true, kh, static_cast<uint32_t>(j), d, num_kv_heads, DH, K03, K47, V03, V47)];
                     acc += (sc[j] / sum) * static_cast<double>(bf2f(vv));
                 }
-                const double got = static_cast<double>(bf2f(out[static_cast<size_t>(t) * DQ + hd * DH + d]));
+                const uint16_t raw_got = out[static_cast<size_t>(t) * DQ + hd * DH + d];
+                check_true((raw_got & 0x7F80u) != 0x7F80u, "gqa_attention_host output is finite (causal mask held)");
+                const double got = static_cast<double>(bf2f(raw_got));
                 dot += got * acc;
                 na += got * got;
                 nb += acc * acc;
             }
         }
     }
+    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+    check_true(cos >= 0.99999,
+               "gqa_attention_host causal attention matches FP64 reference (cos=" + std::to_string(cos) + ")");
+
     // Verify bidirectional full and symmetric sliding-window attention (e.g. EmbeddingGemma W=257 -> radius=256).
     {
         const int L = 11;
@@ -337,12 +343,170 @@ void test_gqa_attention_and_striped_kv() {
     }
 }
 
+void test_scalar_q4nx_fallbacks() {
+    // Exercise the non-AVX-512 scalar fallback implementations of dequant_block_row,
+    // dequant_submatrix_bf16, matmul_vec_fused, matmul_vec_swiglu_fused, and matmul.
+    auto fill_qmat = [](qmat& m, std::vector<uint8_t>& buf, int rows, int cols,
+                        bool is_signed, int slice_rb, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> scale_dist(0.01f, 0.08f);
+        std::uniform_real_distribution<float> min_dist(-0.25f, 0.25f);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+
+        m.rows = rows;
+        m.cols = cols;
+        m.is_signed = is_signed;
+        m.vblocks = 2;
+        m.slice_rb = slice_rb;
+
+        const int rbs = rows / QB_ROWS;
+        const int cbs = cols / QB_COLS;
+        const int per_slice = slice_rb > 0 ? slice_rb : rbs;
+        const size_t one_slice = static_cast<size_t>(per_slice) * cbs * QB_BYTES;
+        m.slice_stride = slice_rb > 0 ? 2 * one_slice : 0;
+        buf.assign(slice_rb > 0 ? static_cast<size_t>(rbs / per_slice) * 2 * one_slice : one_slice, 0);
+        m.base = buf.data();
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                uint8_t* blk = const_cast<uint8_t*>(m.block(rb, cb));
+                uint16_t* sc = reinterpret_cast<uint16_t*>(blk);
+                uint16_t* mn = sc + 8 * 32;
+                uint8_t* qs = blk + 1024;
+                for (int i = 0; i < 8 * 32; ++i) {
+                    float sv = scale_dist(rng);
+                    if (is_signed && (i & 1)) sv = -sv;
+                    sc[i] = f2bf(sv);
+                    mn[i] = is_signed ? f2bf(0.0f) : f2bf(min_dist(rng));
+                }
+                for (int i = 0; i < 4096; ++i) qs[i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+    };
+
+    // Independent nibble-level FP64 oracle for one Q4NX matrix W[rows, cols].
+    auto dequant_oracle = [](const qmat& m) {
+        std::vector<double> w(static_cast<size_t>(m.rows) * m.cols, 0.0);
+        const int rbs = m.rows / QB_ROWS;
+        const int cbs = m.cols / QB_COLS;
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                const uint8_t* blk = m.block(rb, cb);
+                const uint16_t* sc = reinterpret_cast<const uint16_t*>(blk);
+                const uint16_t* mn = sc + 8 * 32;
+                const uint8_t* qs = blk + 1024;
+                for (int g = 0; g < 8; ++g) {
+                    for (int c = g * QB_GROUP; c < (g + 1) * QB_GROUP; ++c) {
+                        const int col = cb * QB_COLS + c;
+                        for (int p = 0; p < 2; ++p) {
+                            const uint8_t* b8 = qs + (static_cast<size_t>(p) * QB_COLS + c) * 8;
+                            for (int j = 0; j < 8; ++j) {
+                                int qlo = b8[j] & 0x0F;
+                                int qhi = (b8[j] >> 4) & 0x0F;
+                                if (m.is_signed) {
+                                    qlo = (qlo ^ 8) - 8;
+                                    qhi = (qhi ^ 8) - 8;
+                                }
+                                const int r0 = p * 16 + 2 * j;
+                                const int r1 = r0 + 1;
+                                const double v0 = m.is_signed
+                                    ? static_cast<double>(bf2f(sc[g * 32 + r0])) * qlo
+                                    : static_cast<double>(bf2f(sc[g * 32 + r0])) * qlo + static_cast<double>(bf2f(mn[g * 32 + r0]));
+                                const double v1 = m.is_signed
+                                    ? static_cast<double>(bf2f(sc[g * 32 + r1])) * qhi
+                                    : static_cast<double>(bf2f(sc[g * 32 + r1])) * qhi + static_cast<double>(bf2f(mn[g * 32 + r1]));
+                                w[static_cast<size_t>(rb * QB_ROWS + r0) * m.cols + col] = v0;
+                                w[static_cast<size_t>(rb * QB_ROWS + r1) * m.cols + col] = v1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return w;
+    };
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> xdist(0.0f, 0.5f);
+    for (bool is_signed : {true, false}) {
+        const std::string kind = is_signed ? "scalar_q4_0" : "scalar_q4_1";
+        const int rows = 128, cols = 256;
+        qmat W{};
+        std::vector<uint8_t> storage;
+        fill_qmat(W, storage, rows, cols, is_signed, 2, is_signed ? 11 : 22);
+        const auto w_ref = dequant_oracle(W);
+
+        // 1. Strided dequant_submatrix_bf16 + canary
+        const int stride = cols + 32;
+        const uint16_t kCanary = 0xBEEF;
+        std::vector<uint16_t> sub(static_cast<size_t>(rows) * stride, kCanary);
+        dequant_submatrix_bf16(sub.data(), W, 0, 0, rows, cols, stride);
+        bool sub_ok = true;
+        for (int r = 0; r < rows && sub_ok; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                if (sub[static_cast<size_t>(r) * stride + c] != f2bf(static_cast<float>(w_ref[static_cast<size_t>(r) * cols + c]))) {
+                    sub_ok = false;
+                    break;
+                }
+            }
+            for (int c = cols; c < stride && sub_ok; ++c) {
+                if (sub[static_cast<size_t>(r) * stride + c] != kCanary) sub_ok = false;
+            }
+        }
+        check_true(sub_ok, kind + ": dequant_submatrix_bf16 exact and canary intact");
+
+        // 2. matmul (L = 1 fused + L = 3 strided)
+        for (int L : {1, 3}) {
+            const int ldx = cols + 8, ldy = rows + 4;
+            std::vector<uint16_t> x(static_cast<size_t>(L) * ldx, 0x7FC0u);
+            std::vector<uint16_t> y(static_cast<size_t>(L) * ldy, kCanary);
+            for (int l = 0; l < L; ++l)
+                for (int k = 0; k < cols; ++k)
+                    x[static_cast<size_t>(l) * ldx + k] = f2bf(xdist(rng));
+            matmul(y.data(), ldy, W, x.data(), ldx, L);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool can_ok = true;
+            for (int l = 0; l < L; ++l) {
+                for (int r = 0; r < rows; ++r) {
+                    double acc = 0.0;
+                    for (int k = 0; k < cols; ++k) {
+                        acc += static_cast<double>(bf2f(x[static_cast<size_t>(l) * ldx + k])) *
+                               w_ref[static_cast<size_t>(r) * cols + k];
+                    }
+                    const double got = static_cast<double>(bf2f(y[static_cast<size_t>(l) * ldy + r]));
+                    dot += got * acc; na += got * got; nb += acc * acc;
+                }
+                if (L > 1) {
+                    for (int r = rows; r < ldy; ++r) {
+                        if (y[static_cast<size_t>(l) * ldy + r] != kCanary) can_ok = false;
+                    }
+                }
+            }
+            const double mcos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(mcos >= 0.99999, kind + ": matmul L=" + std::to_string(L) + " cos=" + std::to_string(mcos));
+            check_true(can_ok, kind + ": matmul L=" + std::to_string(L) + " canary intact");
+        }
+
+        // 3. matmul_vec_swiglu_fused scalar fallback
+        qmat Wg{};
+        std::vector<uint8_t> storage_g;
+        fill_qmat(Wg, storage_g, rows, cols, is_signed, 2, is_signed ? 33 : 44);
+        std::vector<uint16_t> x1(cols), out_fused(rows), u_ref(rows), g_ref(rows), out_ref(rows);
+        for (auto& v : x1) v = f2bf(xdist(rng));
+        matmul_vec_fused(u_ref.data(), W, x1.data());
+        matmul_vec_fused(g_ref.data(), Wg, x1.data());
+        swiglu_bf16(out_ref.data(), g_ref.data(), u_ref.data(), static_cast<size_t>(rows));
+        matmul_vec_swiglu_fused(out_fused.data(), W, Wg, x1.data());
+        check_true(out_fused == out_ref, kind + ": matmul_vec_swiglu_fused bit-exact vs unfused");
+    }
+}
+
 } // namespace
 
 int main() {
     test_detect_q4_signed();
     test_rms_rope_swiglu_residual();
     test_gqa_attention_and_striped_kv();
+    test_scalar_q4nx_fallbacks();
 
     if (host_has_avx512()) {
         if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {
