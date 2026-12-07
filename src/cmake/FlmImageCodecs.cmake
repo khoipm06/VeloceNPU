@@ -58,12 +58,13 @@ ExternalProject_Add(flm_libjpeg_turbo
     CMAKE_ARGS ${_flm_ljt_args}
     BUILD_BYPRODUCTS ${_flm_ljt_lib})
 
-# The include directory must exist at configure time for the imported target.
+# The include directory must exist at configure time; it is exported as a
+# non-system -I path on flm_image_codecs (not on the IMPORTED target, which
+# CMake would treat as -isystem behind system/package-manager include paths).
 file(MAKE_DIRECTORY ${_flm_ljt_prefix}/include)
 add_library(flm_libjpeg STATIC IMPORTED GLOBAL)
 set_target_properties(flm_libjpeg PROPERTIES
-    IMPORTED_LOCATION ${_flm_ljt_lib}
-    INTERFACE_INCLUDE_DIRECTORIES ${_flm_ljt_prefix}/include)
+    IMPORTED_LOCATION ${_flm_ljt_lib})
 add_dependencies(flm_libjpeg flm_libjpeg_turbo)
 
 set(FLM_LIBWEBP_VERSION 1.6.0)
@@ -115,10 +116,14 @@ ExternalProject_Add(flm_libwebp
 file(MAKE_DIRECTORY ${_flm_webp_prefix}/include)
 add_library(flm_libwebpdecoder STATIC IMPORTED GLOBAL)
 set_target_properties(flm_libwebpdecoder PROPERTIES
-    IMPORTED_LOCATION ${_flm_webp_lib}
-    INTERFACE_INCLUDE_DIRECTORIES ${_flm_webp_prefix}/include)
+    IMPORTED_LOCATION ${_flm_webp_lib})
 add_dependencies(flm_libwebpdecoder flm_libwebp)
 
 add_library(flm_image_codecs INTERFACE)
 target_sources(flm_image_codecs INTERFACE ${CMAKE_CURRENT_LIST_DIR}/../include/lodepng/lodepng.cpp)
+# Prepend vendored codec headers as non-system -I paths so system or package-manager headers
+# (e.g. a mismatched libjpeg ABI vs the static libjpeg-turbo v62 archive) cannot shadow them.
+target_include_directories(flm_image_codecs BEFORE INTERFACE
+    ${_flm_ljt_prefix}/include
+    ${_flm_webp_prefix}/include)
 target_link_libraries(flm_image_codecs INTERFACE flm_libjpeg flm_libwebpdecoder)

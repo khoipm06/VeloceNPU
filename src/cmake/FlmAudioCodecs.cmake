@@ -82,14 +82,15 @@ _flm_audio_project(vorbis
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
 ExternalProject_Add_StepDependencies(flm_vorbis configure flm_ogg)
 
-# The include directory must exist at configure time for the imported targets.
+# The include directory must exist at configure time; export it only on the
+# non-imported INTERFACE target so CMake emits -I ahead of system -isystem paths.
 file(MAKE_DIRECTORY ${_flm_audio_prefix}/include)
 add_library(flm_audio_codecs INTERFACE)
+target_include_directories(flm_audio_codecs BEFORE INTERFACE ${_flm_audio_prefix}/include)
 foreach(_lib vorbisfile vorbis ogg opus)
     add_library(flm_${_lib}_imported STATIC IMPORTED GLOBAL)
     set_target_properties(flm_${_lib}_imported PROPERTIES
-        IMPORTED_LOCATION ${_flm_${_lib}_lib}
-        INTERFACE_INCLUDE_DIRECTORIES ${_flm_audio_prefix}/include)
+        IMPORTED_LOCATION ${_flm_${_lib}_lib})
     target_link_libraries(flm_audio_codecs INTERFACE flm_${_lib}_imported)
 endforeach()
 add_dependencies(flm_vorbisfile_imported flm_vorbis)
