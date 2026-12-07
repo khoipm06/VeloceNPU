@@ -22,6 +22,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -265,10 +266,12 @@ public:
     GemmEngine& operator=(const GemmEngine&) = delete;
 
     bool ready() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return !shapes_.empty();
     }
 
     size_t overlay_count() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return shapes_.size();
     }
 
@@ -280,19 +283,26 @@ public:
         return stats_;
     }
 
+    GemmStats stats_snapshot() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return stats_;
+    }
+
     void reset_stats() {
+        std::lock_guard<std::mutex> lock(mtx_);
         stats_.reset();
     }
 
     bool supports_dims(int M, int K, int N) const {
-        return ready() && M > 0 && K > 0 && N > 0 &&
-               (K % kTileUnitK) == 0 && (N % kTileUnitN) == 0;
+        std::lock_guard<std::mutex> lock(mtx_);
+        return supports_dims_unlocked(M, K, N);
     }
 
 #if FLM_AIE2_HAS_XRT
     /// \brief Initialize overlays from `overlay_dir` sharing an existing `xrt::device*`.
     /// Returns true if at least the mandatory universal base tile (`128x512x512`) loaded.
     bool init(xrt::device* shared_device, const std::string& overlay_dir, bool verbose = false) {
+        std::lock_guard<std::mutex> lock(mtx_);
         shapes_.clear();
         overlays_.clear();
         stats_.reset();
@@ -350,7 +360,8 @@ public:
                          uint16_t* Y,
                          int ldy,
                          const TileBFiller& fill_b) {
-        if (!supports_dims(M, K, N) || !X || !Y || !fill_b) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!supports_dims_unlocked(M, K, N) || ldx < K || ldy < N || !X || !Y || !fill_b) {
             return false;
         }
         const auto t_start = std::chrono::steady_clock::now();
@@ -415,7 +426,7 @@ public:
                    int ldb,
                    uint16_t* Y,
                    int ldy) {
-        if (!B) {
+        if (!B || ldb < K) {
             return false;
         }
         return gemm_bf16_tiled(
@@ -545,8 +556,23 @@ private:
         int loaded_mv[2] = {-1, -1};
         int loaded_k0[2] = {-1, -1};
 
+        struct InFlightRunGuard {
+            xrt::run* run = nullptr;
+            void arm(xrt::run* r) noexcept { run = r; }
+            void disarm() noexcept { run = nullptr; }
+            ~InFlightRunGuard() noexcept {
+                if (run) {
+                    try {
+                        (void)run->wait();
+                    } catch (...) {
+                    }
+                }
+            }
+        } in_flight;
+
         prepare_slot(rt, 0, jobs[begin], loaded_m0, loaded_mv, loaded_k0, X, ldx, fill_b);
         rt.run[0].start();
+        in_flight.arm(&rt.run[0]);
 
         for (size_t idx = begin; idx < end; ++idx) {
             const int cur = static_cast<int>((idx - begin) & 1u);
@@ -559,6 +585,7 @@ private:
 
             const auto tw0 = std::chrono::steady_clock::now();
             const ert_cmd_state state = rt.run[cur].wait();
+            in_flight.disarm();
             const auto tw1 = std::chrono::steady_clock::now();
             stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
@@ -570,6 +597,7 @@ private:
 
             if (has_next) {
                 rt.run[nxt].start();
+                in_flight.arm(&rt.run[nxt]);
             }
 
             rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
@@ -612,6 +640,12 @@ private:
 #endif
 
 private:
+    bool supports_dims_unlocked(int M, int K, int N) const {
+        return !shapes_.empty() && M > 0 && K > 0 && N > 0 &&
+               (K % kTileUnitK) == 0 && (N % kTileUnitN) == 0;
+    }
+
+    mutable std::mutex mtx_;
     std::vector<OverlayShape> shapes_;
     GemmStats stats_;
 };

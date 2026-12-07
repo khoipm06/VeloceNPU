@@ -3,6 +3,7 @@
 
 #include "modules/aie2_gemm.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -10,7 +11,9 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -272,11 +275,83 @@ void test_live_silicon() {
     verify_silicon_shape(eng, 384, 2048, 2048);
     const int64_t active_after = read_npu_active_ms();
 
+    // Verify invalid leading dimensions are rejected before touching memory or launching NPU.
+    {
+        std::vector<uint16_t> small_x(128 * 512, 0);
+        std::vector<uint16_t> small_b(512 * 512, 0);
+        std::vector<uint16_t> small_y(128 * 512, 0);
+        check_true(!eng.gemm_bf16(128, 512, 512, small_x.data(), 100, small_b.data(), 512, small_y.data(), 512),
+                   "reject ldx < K");
+        check_true(!eng.gemm_bf16(128, 512, 512, small_x.data(), 512, small_b.data(), 512, small_y.data(), 100),
+                   "reject ldy < N");
+        check_true(!eng.gemm_bf16(128, 512, 512, small_x.data(), 512, small_b.data(), 100, small_y.data(), 512),
+                   "reject ldb < K");
+    }
+
+    // Verify concurrent multi-threaded callers serialize safely with exact outputs.
+    {
+        const std::vector<uint16_t> x1(128 * 512, float_to_bf16_rne_scalar(1.0f));
+        const std::vector<uint16_t> b1(512 * 512, float_to_bf16_rne_scalar(0.25f));  // 512 * 0.25 = 128.0
+        const std::vector<uint16_t> x2(128 * 512, float_to_bf16_rne_scalar(-2.0f));
+        const std::vector<uint16_t> b2(512 * 512, float_to_bf16_rne_scalar(0.5f));   // 512 * -1.0 = -512.0
+        std::atomic<int> conc_errors{0};
+        auto worker = [&](const std::vector<uint16_t>& xw, const std::vector<uint16_t>& bw, float expected) {
+            std::vector<uint16_t> yw(128 * 512, 0);
+            for (int iter = 0; iter < 8; ++iter) {
+                bool ok = false;
+                try {
+                    ok = eng.gemm_bf16(128, 512, 512, xw.data(), 512, bw.data(), 512, yw.data(), 512);
+                } catch (...) {
+                    conc_errors.fetch_add(1);
+                    return;
+                }
+                if (!ok) {
+                    conc_errors.fetch_add(1);
+                    return;
+                }
+                for (size_t i = 0; i < yw.size(); i += 64) {
+                    if (std::fabs(bf16_to_float_scalar(yw[i]) - expected) > 1.0f) {
+                        conc_errors.fetch_add(1);
+                        return;
+                    }
+                }
+            }
+        };
+        std::thread t1(worker, std::cref(x1), std::cref(b1), 128.0f);
+        std::thread t2(worker, std::cref(x2), std::cref(b2), -512.0f);
+        t1.join();
+        t2.join();
+        check_true(conc_errors.load() == 0, "concurrent GemmEngine::gemm_bf16 produces zero errors");
+    }
+
+    // Verify exception safety when TileBFiller throws mid-batch (while slot 0 is in flight on NPU).
+    {
+        const std::vector<uint16_t> x(128 * 1024, float_to_bf16_rne_scalar(0.5f));
+        std::vector<uint16_t> y(128 * 512, 0);
+        int calls = 0;
+        bool caught = false;
+        try {
+            (void)eng.gemm_bf16_tiled(
+                128, 1024, 512, x.data(), 1024, y.data(), 512,
+                [&calls](uint16_t* dst, int, int, int n_tile, int k_tile) {
+                    if (++calls == 2) {
+                        throw std::runtime_error("injected mid-batch filler error");
+                    }
+                    std::fill_n(dst, static_cast<size_t>(n_tile) * k_tile, float_to_bf16_rne_scalar(0.25f));
+                });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        check_true(caught, "injected mid-batch filler exception propagated");
+        // Engine must recover cleanly after unwinding the in-flight run.
+        verify_silicon_shape(eng, 128, 512, 512);
+    }
+
     if (active_before >= 0 && active_after >= 0) {
         std::cout << "  NPU runtime_active_time delta: " << (active_after - active_before) << " ms\n";
         check_true(active_after > active_before, "NPU runtime_active_time increased during GEMM");
     }
-    const auto& st = eng.stats();
+    const auto st = eng.stats_snapshot();
     std::cout << "  Engine stats: calls=" << st.calls << ", dispatches=" << st.dispatches
               << ", total_ms=" << st.total_ms << ", wait_ms=" << st.wait_ms
               << ", prep_ms=" << st.prep_ms << "\n";

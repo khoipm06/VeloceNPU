@@ -12,7 +12,9 @@ set(XRT_ROOT "" CACHE PATH "Optional XRT install prefix containing include/xrt a
 
 set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
 
+find_package(Threads REQUIRED)
 add_executable(test_aie2_gemm test_aie2_gemm.cpp)
+target_link_libraries(test_aie2_gemm PRIVATE Threads::Threads)
 target_include_directories(test_aie2_gemm PRIVATE
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/include")
 target_compile_definitions(test_aie2_gemm PRIVATE
@@ -21,7 +23,7 @@ target_compile_definitions(test_aie2_gemm PRIVATE
 if(FLM_TEST_ENABLE_XRT AND NOT WIN32)
     if(XRT_ROOT)
         target_include_directories(test_aie2_gemm PRIVATE "${XRT_ROOT}/include")
-        target_link_directories(test_aie2_gemm PRIVATE "${XRT_ROOT}/lib")
+        target_link_directories(test_aie2_gemm PRIVATE "${XRT_ROOT}/lib" "${XRT_ROOT}/lib64")
     endif()
     find_path(UUID_INCLUDE_DIR NAMES uuid/uuid.h)
     if(UUID_INCLUDE_DIR)
