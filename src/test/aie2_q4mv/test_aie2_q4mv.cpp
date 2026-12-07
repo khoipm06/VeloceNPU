@@ -167,7 +167,11 @@ void test_pack_x_header_and_hybrid_planner() {
                 (lm_head_hybrid % kQ4MvRowGroup) == 0,
                 "high npu_ratio hybrid split must clamp to kQ4MvMaxChunkRows");
     EXPECT_TRUE(compute_hybrid_npu_rows(128000, 2048, 1.0, 6.0, 64) == 128000,
-                "full-NPU ratio=1.0 must return full N");
+                "full-NPU ratio=1.0 must return full N when aligned");
+    const int unaligned_full = compute_hybrid_npu_rows(128256, 2048, 1.0, 6.0, 1024, kQ4MvMaxChunkRows);
+    EXPECT_TRUE(unaligned_full >= kQ4MvMinN && unaligned_full <= kQ4MvMaxChunkRows &&
+                (unaligned_full % 1024) == 0,
+                "ratio=1.0 on non-row_align-divisible N must clamp to max_npu_rows");
 }
 
 #if FLM_AIE2_HAS_XRT
@@ -411,7 +415,28 @@ void test_live_silicon() {
         EXPECT_TRUE(cos_v >= 0.99999, "multi-chunk cosine too low");
     }
 
-    // Case F: Invalid bounds/offsets must fail cleanly without disturbing state
+    // Case F: K=8192 boundary (Q4_0 + Q4_1)
+    {
+        const int N_k8 = 448;
+        const int K_k8 = 8192;
+        Q4MvWeightBo bo_k8 = eng.alloc_weight_bo(q4mv_weight_bytes(N_k8, K_k8));
+        EXPECT_TRUE(bo_k8.valid(), "alloc_weight_bo for 448x8192 failed");
+        for (bool is_s : {true, false}) {
+            std::vector<float> W_deq;
+            pack_q4nx_vblocks2_ref(make_rand(N_k8 * K_k8), N_k8, K_k8, is_s, bo_k8.ptr, W_deq);
+            bo_k8.sync_to_device();
+            auto x = make_x(K_k8);
+            std::vector<float> y_ref, y_npu(static_cast<size_t>(N_k8));
+            compute_ref_matvec(W_deq, x, N_k8, K_k8, y_ref);
+            EXPECT_TRUE(eng.matvec_f32(bo_k8, 0, N_k8, K_k8, is_s, x.data(), y_npu.data()),
+                        "K=8192 boundary matvec failed");
+            const double cos_v = cosine_sim(y_npu.data(), y_ref.data(), N_k8);
+            std::printf("[aie2_q4mv] live %s 448x8192: cos=%.8f\n", is_s ? "Q4_0" : "Q4_1", cos_v);
+            EXPECT_TRUE(cos_v >= 0.99999, "K=8192 boundary cosine too low");
+        }
+    }
+
+    // Case G: Invalid bounds/offsets must fail cleanly without disturbing state
     {
         auto x = make_x(256);
         std::vector<float> y(448);
@@ -421,14 +446,41 @@ void test_live_silicon() {
                     "unaligned offset must fail");
     }
 
+    // Case H: Reverse co-load order (Q4MV + 4 chat GEMM = 5 slots first, then embedding GEMM claims slot 6)
+    {
+        GemmEngine chat_gemm;
+        GemmEngine emb_gemm;
+        EXPECT_TRUE(chat_gemm.init(&dev, FLM_TEST_XCLBINS_AIE2_DIR, false, 0, 0, 4) &&
+                    chat_gemm.overlay_count() == 4,
+                    "reverse co-load chat 4-overlay init failed");
+        EXPECT_TRUE(emb_gemm.init(&dev, FLM_TEST_XCLBINS_AIE2_DIR, false, 1152, 2304, 0) &&
+                    emb_gemm.overlay_count() == 1,
+                    "reverse co-load embedding 6th-slot fallback failed");
+        std::vector<uint16_t> X(64 * 768, float_to_bf16_rne_scalar(0.25f));
+        std::vector<uint16_t> B(2304 * 768, float_to_bf16_rne_scalar(0.5f));
+        std::vector<uint16_t> Y(64 * 2304, 0);
+        EXPECT_TRUE(emb_gemm.gemm_bf16(64, 768, 2304, X.data(), 768, B.data(), 768, Y.data(), 2304),
+                    "reverse co-load embedding GEMM failed");
+        EXPECT_TRUE(std::fabs(bf16_to_float_scalar(Y[0]) - 96.0f) < 0.5f,
+                    "reverse co-load embedding GEMM numerical mismatch");
+    }
+
     const auto st = eng.stats();
-    std::printf("[aie2_q4mv] stats: calls=%llu dispatches=%llu bytes=%.2f MB total_ms=%.2f wait_ms=%.2f\n",
+    std::printf("[aie2_q4mv] stats: calls=%llu (sync=%llu async=%llu) dispatches=%llu "
+                "bytes=%.2f MB total_ms=%.2f sync_ms=%.2f async_wall_ms=%.2f wait_ms=%.2f\n",
                 static_cast<unsigned long long>(st.calls),
+                static_cast<unsigned long long>(st.sync_calls),
+                static_cast<unsigned long long>(st.async_calls),
                 static_cast<unsigned long long>(st.dispatches),
                 static_cast<double>(st.total_bytes) / (1024.0 * 1024.0),
                 st.total_ms,
+                st.sync_ms,
+                st.async_wall_ms,
                 st.wait_ms);
-    EXPECT_TRUE(st.calls >= 5 && st.dispatches >= 6, "stats accounting mismatch");
+    EXPECT_TRUE(st.calls >= 7 && st.sync_calls >= 6 && st.async_calls == 1 && st.dispatches >= 8,
+                "stats accounting mismatch");
+    EXPECT_TRUE(st.sync_ms > 0.0 && st.async_wall_ms > 0.0 && st.sync_bytes > 0,
+                "sync/async telemetry fields must be populated");
 }
 #else
 void test_cpu_only_stubs() {

@@ -74,16 +74,26 @@ struct Q4MvPatchTable {
 
 struct Q4MvStats {
     uint64_t calls = 0;
+    uint64_t sync_calls = 0;
+    uint64_t async_calls = 0;
     uint64_t dispatches = 0;
     uint64_t total_bytes = 0;
-    double total_ms = 0.0;
-    double wait_ms = 0.0;
+    uint64_t sync_bytes = 0;
+    double total_ms = 0.0;       ///< sync wall time + async host overhead (submit + wait + copy), excluding caller CPU work
+    double sync_ms = 0.0;        ///< wall time across synchronous NPU-only calls
+    double async_wall_ms = 0.0;  ///< start->finish wall time across async calls (includes caller concurrent CPU work)
+    double wait_ms = 0.0;        ///< time spent blocked in run.wait()
 
     void reset() {
         calls = 0;
+        sync_calls = 0;
+        async_calls = 0;
         dispatches = 0;
         total_bytes = 0;
+        sync_bytes = 0;
         total_ms = 0.0;
+        sync_ms = 0.0;
+        async_wall_ms = 0.0;
         wait_ms = 0.0;
     }
 };
@@ -330,16 +340,19 @@ inline int compute_hybrid_npu_rows(int total_rows,
     if (max_valid < min_valid) {
         return 0;
     }
-    if (npu_ratio >= 1.0) {
-        return max_valid;
-    }
-
     int effective_max = max_valid;
     if (max_npu_rows > 0 && max_npu_rows < effective_max) {
         effective_max = (max_npu_rows / row_align) * row_align;
         if (effective_max < min_valid) {
             return 0;
         }
+    }
+
+    if (npu_ratio >= 1.0) {
+        // Full-matrix dispatch is only valid when row_align evenly divides total_rows (so the
+        // caller routes through chunked matvec_bf16/matvec_f32); otherwise clamp to effective_max
+        // so single-chunk start_async() stays within max_npu_rows.
+        return (max_valid == total_rows) ? total_rows : effective_max;
     }
 
     const int snap = (row_align == kQ4MvRowGroup && total_rows >= 2 * kQ4MvMinN) ? kQ4MvMinN : row_align;
@@ -452,6 +465,7 @@ public:
             active_ = false;
             n_rows_ = 0;
             w_bytes_ = 0;
+            submit_ms_ = 0.0;
 #if FLM_AIE2_HAS_XRT
             run_ = nullptr;
 #endif
@@ -464,6 +478,7 @@ public:
         bool active_ = false;
         int n_rows_ = 0;
         uint64_t w_bytes_ = 0;
+        double submit_ms_ = 0.0;
         std::chrono::steady_clock::time_point t_start_{};
 #if FLM_AIE2_HAS_XRT
         xrt::run* run_ = nullptr;
@@ -579,7 +594,11 @@ public:
         try {
             out.bo = xrt::bo(*device_, aligned, xrt::bo::flags::host_only, kernel_.group_id(3));
             out.ptr = out.bo.map<uint8_t*>();
-            out.bytes = aligned;
+            if (!out.ptr) {
+                out = Q4MvWeightBo{};
+            } else {
+                out.bytes = aligned;
+            }
         } catch (const std::exception&) {
             out = Q4MvWeightBo{};
         }
@@ -617,11 +636,13 @@ public:
         run_.set_arg(1, *instr_bo);
         run_.set_arg(3, w_bo.bo);
         run_.start();
+        const auto t_sub1 = std::chrono::steady_clock::now();
 
         op.lock_ = std::move(lock);
         op.active_ = true;
         op.n_rows_ = N;
         op.w_bytes_ = w_bytes;
+        op.submit_ms_ = std::chrono::duration<double, std::milli>(t_sub1 - t0).count();
         op.t_start_ = t0;
         op.run_ = &run_;
         return true;
@@ -674,12 +695,14 @@ private:
         xrt::run* run_ptr = op.run_;
         const int n_rows = op.n_rows_;
         const uint64_t w_bytes = op.w_bytes_;
+        const double submit_ms = op.submit_ms_;
         const auto t_start = op.t_start_;
 
         op.active_ = false;
         op.run_ = nullptr;
         op.n_rows_ = 0;
         op.w_bytes_ = 0;
+        op.submit_ms_ = 0.0;
 
         const auto tw0 = std::chrono::steady_clock::now();
         const ert_cmd_state state = run_ptr->wait();
@@ -697,11 +720,14 @@ private:
         }
         if (ok) {
             const auto t1 = std::chrono::steady_clock::now();
+            const double finish_ms = std::chrono::duration<double, std::milli>(t1 - tw0).count();
             stats_.calls += 1;
+            stats_.async_calls += 1;
             stats_.dispatches += 1;
             stats_.total_bytes += w_bytes;
             stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-            stats_.total_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
+            stats_.total_ms += submit_ms + finish_ms;
+            stats_.async_wall_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
         }
         return ok;
     }
@@ -771,11 +797,15 @@ private:
         }
 
         const auto t_end = std::chrono::steady_clock::now();
+        const double wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         stats_.calls += 1;
+        stats_.sync_calls += 1;
         stats_.dispatches += chunks.size();
         stats_.total_bytes += total_w_bytes;
+        stats_.sync_bytes += total_w_bytes;
         stats_.wait_ms += wait_accum_ms;
-        stats_.total_ms += std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        stats_.sync_ms += wall_ms;
+        stats_.total_ms += wall_ms;
         return true;
     }
     struct InstrKey {

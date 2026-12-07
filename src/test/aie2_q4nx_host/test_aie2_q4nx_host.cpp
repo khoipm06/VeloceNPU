@@ -563,6 +563,11 @@ void test_mapped_q4nx_and_embedding() {
         {"shape", {32, 256}},
         {"data_offsets", {emb_bytes, emb_bytes + w_bytes}}
     };
+    hdr["token_embd_fp16.weight"] = {
+        {"dtype", "F16"},
+        {"shape", {vocab, d_model}},
+        {"data_offsets", {0, emb_bytes}}
+    };
     const std::string hdr_str = hdr.dump();
     const uint64_t hdr_len = hdr_str.size();
 
@@ -578,7 +583,7 @@ void test_mapped_q4nx_and_embedding() {
     {
         MappedQ4nxReader reader;
         check_true(reader.open(valid_p.string()), "MappedQ4nxReader::open valid file");
-        check_true(reader.valid() && reader.tensor_count() == 2, "MappedQ4nxReader tensor count == 2");
+        check_true(reader.valid() && reader.tensor_count() == 3, "MappedQ4nxReader tensor count == 3");
         check_true(reader.has_tensor("token_embd.weight"), "has token_embd.weight");
         check_true(reader.has_tensor("blk.0.attn_q.weight"), "has blk.0.attn_q.weight");
         check_true(!reader.has_tensor("missing.weight"), "does not have missing.weight");
@@ -588,10 +593,12 @@ void test_mapped_q4nx_and_embedding() {
         check_true(ws != nullptr && ws->byte_size == w_bytes && ws->dtype == "Q4NX", "view blk.0.attn_q metadata");
         check_true(ws != nullptr && std::memcmp(ws->data, w_data.data(), w_bytes) == 0, "view blk.0.attn_q bytes");
 
-        // Mismatched dims must fail cleanly.
+        // Mismatched dims and non-BF16 dtypes must fail cleanly.
         MappedEmbedding bad_emb;
         check_true(!reader.open_embedding("token_embd.weight", vocab + 1, d_model, bad_emb),
                    "open_embedding rejects size mismatch");
+        check_true(!reader.open_embedding("token_embd_fp16.weight", vocab, d_model, bad_emb) && !bad_emb.valid(),
+                   "open_embedding rejects non-BF16 dtype");
         check_true(reader.open_embedding("token_embd.weight", vocab, d_model, emb),
                    "open_embedding succeeds on exact match");
     }
@@ -636,6 +643,60 @@ void test_mapped_q4nx_and_embedding() {
         MappedQ4nxReader r;
         check_true(!r.open(badjson_p.string()), "MappedQ4nxReader rejects invalid JSON");
         check_true(!r.open((base.string() + "_nonexistent.q4nx")), "MappedQ4nxReader rejects missing file");
+    }
+
+    // Zero-copy Q4NX vblocks=2 and interleaved up/gate reorder helpers.
+    {
+        const int rows = 128, cols = 512;
+        const size_t one_bytes = static_cast<size_t>(rows / QB_ROWS) * (cols / QB_COLS) * QB_BYTES;
+        std::vector<uint8_t> plain_up(one_bytes), plain_gate(one_bytes);
+        for (size_t i = 0; i < one_bytes; ++i) {
+            plain_up[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
+            plain_gate[i] = static_cast<uint8_t>((i * 73u + 29u) & 0xFFu);
+        }
+        std::vector<uint8_t> v2_out(one_bytes, 0);
+        check_true(reorder_q4nx_vblocks2(v2_out.data(), plain_up.data(), one_bytes, cols),
+                   "reorder_q4nx_vblocks2 succeeds");
+        check_true(!reorder_q4nx_vblocks2(v2_out.data(), plain_up.data(), one_bytes - QB_BYTES, cols),
+                   "reorder_q4nx_vblocks2 rejects odd row-block count");
+        qmat m_plain{plain_up.data(), rows, cols, true, 1, 0, 0};
+        qmat m_v2{v2_out.data(), rows, cols, true, 2, 0, 0};
+        bool blk_ok = true;
+        for (int rb = 0; rb < rows / QB_ROWS && blk_ok; ++rb) {
+            for (int cb = 0; cb < cols / QB_COLS && blk_ok; ++cb) {
+                if (std::memcmp(m_plain.block(rb, cb), m_v2.block(rb, cb), QB_BYTES) != 0) blk_ok = false;
+            }
+        }
+        check_true(blk_ok, "reorder_q4nx_vblocks2 matches plain vblocks=1 blocks");
+
+        const int slice_rows = 64;
+        std::vector<uint8_t> ug_out(2 * one_bytes, 0);
+        check_true(reorder_q4nx_up_gate_vblocks2(ug_out.data(), plain_up.data(), plain_gate.data(),
+                                                 one_bytes, cols, rows, slice_rows),
+                   "reorder_q4nx_up_gate_vblocks2 succeeds");
+        check_true(!reorder_q4nx_up_gate_vblocks2(ug_out.data(), plain_up.data(), plain_gate.data(),
+                                                  one_bytes, cols, rows, 32),
+                   "reorder_q4nx_up_gate_vblocks2 rejects slice_rows not multiple of 64");
+        const size_t sb = one_bytes / (rows / slice_rows);
+        qmat m_up{ug_out.data(), rows, cols, true, 2, slice_rows / QB_ROWS, 2 * sb};
+        qmat m_gt{ug_out.data() + sb, rows, cols, true, 2, slice_rows / QB_ROWS, 2 * sb};
+        qmat m_gt_plain{plain_gate.data(), rows, cols, true, 1, 0, 0};
+        bool ug_ok = true;
+        for (int rb = 0; rb < rows / QB_ROWS && ug_ok; ++rb) {
+            for (int cb = 0; cb < cols / QB_COLS && ug_ok; ++cb) {
+                if (std::memcmp(m_plain.block(rb, cb), m_up.block(rb, cb), QB_BYTES) != 0 ||
+                    std::memcmp(m_gt_plain.block(rb, cb), m_gt.block(rb, cb), QB_BYTES) != 0) {
+                    ug_ok = false;
+                }
+            }
+        }
+        check_true(ug_ok, "reorder_q4nx_up_gate_vblocks2 matches interleaved up/gate qmat views");
+
+        // Non-positive L guard in scalar matmul.
+        uint16_t sentinel = 0xCAFE;
+        matmul(&sentinel, rows, m_v2, &sentinel, cols, 0);
+        matmul(&sentinel, rows, m_v2, &sentinel, cols, -3);
+        check_true(sentinel == 0xCAFE, "scalar matmul ignores L <= 0 cleanly");
     }
 }
 

@@ -401,5 +401,81 @@ int run_aie2_q4nx_avx512_tests() {
         check_true(finite_ok, "swiglu_bf16 finite under -ffast-math for extreme negative/positive gates");
     }
 
+    // Directly exercise the non-AVX512-BF16 AVX-512F fallback kernels (dequant_block_to_tile_avx512,
+    // matmul_vec_row_block_avx512, matmul_vec_row_pair_avx512) even on AVX-512-BF16 CPUs, plus L <= 0 guard.
+    for (bool is_signed : {true, false}) {
+        const std::string tag = is_signed ? "avx512f_fallback_q4_0" : "avx512f_fallback_q4_1";
+        qmat W{};
+        auto storage = make_synthetic_q4nx(W, 128, 512, is_signed, 2, 0, is_signed ? 8801 : 8802);
+
+        uint16_t sentinel = 0xCAFE;
+        matmul(&sentinel, W.rows, W, &sentinel, W.cols, 0);
+        matmul(&sentinel, W.rows, W, &sentinel, W.cols, -2);
+        check_true(sentinel == 0xCAFE, tag + ": avx512 matmul ignores L <= 0");
+
+        alignas(64) uint16_t tile_avx[QB_ROWS][QB_COLS];
+        dequant_block_to_tile_avx512(tile_avx, W.block(0, 0), is_signed);
+        std::vector<float> row_f(static_cast<size_t>(W.cols) * QB_ROWS + 16);
+        dequant_block_row(row_f.data(), W, 0);
+        bool tile_ok = true;
+        for (int r = 0; r < QB_ROWS && tile_ok; ++r) {
+            for (int c = 0; c < QB_COLS; ++c) {
+                if (tile_avx[r][c] != f2bf(row_f[static_cast<size_t>(c) * QB_ROWS + r])) {
+                    tile_ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(tile_ok, tag + ": dequant_block_to_tile_avx512 bit-exact vs FP32 reference");
+
+        std::mt19937 rng(is_signed ? 8901 : 8902);
+        std::normal_distribution<float> xdist(0.0f, 0.5f);
+        std::vector<uint16_t> x(static_cast<size_t>(W.cols));
+        for (auto& v : x) v = f2bf(xdist(rng));
+        std::vector<float> xf, x_gsum;
+        prep_x_f32_and_gsums(xf, x_gsum, x.data(), W.cols, true);
+
+        std::vector<float> y_ref_f32(64, 0.0f);
+        for (int rb = 0; rb < 2; ++rb) {
+            dequant_block_row(row_f.data(), W, rb);
+            for (int r = 0; r < QB_ROWS; ++r) {
+                float acc = 0.0f;
+                for (int k = 0; k < W.cols; ++k) {
+                    acc += bf2f(x[k]) * row_f[static_cast<size_t>(k) * QB_ROWS + r];
+                }
+                y_ref_f32[static_cast<size_t>(rb) * QB_ROWS + r] = acc;
+            }
+        }
+
+        __m512 a0, a1, p00, p01, p10, p11;
+        matmul_vec_row_block_avx512(W, 0, xf.data(), x_gsum.data(), a0, a1);
+        matmul_vec_row_pair_avx512(W, 0, 1, xf.data(), x_gsum.data(), p00, p01, p10, p11);
+        float out_single[32], out_pair[64];
+        _mm512_storeu_ps(out_single, a0);
+        _mm512_storeu_ps(out_single + 16, a1);
+        _mm512_storeu_ps(out_pair, p00);
+        _mm512_storeu_ps(out_pair + 16, p01);
+        _mm512_storeu_ps(out_pair + 32, p10);
+        _mm512_storeu_ps(out_pair + 48, p11);
+
+        double max_err1 = 0.0, max_err2 = 0.0;
+        double dot1 = 0.0, na1 = 0.0, nb1 = 0.0;
+        double dot2 = 0.0, na2 = 0.0, nb2 = 0.0;
+        for (int i = 0; i < 32; ++i) {
+            max_err1 = std::max(max_err1, std::fabs(static_cast<double>(out_single[i]) - y_ref_f32[i]));
+            const double g = bf2f(f2bf(out_single[i])), r = bf2f(f2bf(y_ref_f32[i]));
+            dot1 += g * r; na1 += g * g; nb1 += r * r;
+        }
+        for (int i = 0; i < 64; ++i) {
+            max_err2 = std::max(max_err2, std::fabs(static_cast<double>(out_pair[i]) - y_ref_f32[i]));
+            const double g = bf2f(f2bf(out_pair[i])), r = bf2f(f2bf(y_ref_f32[i]));
+            dot2 += g * r; na2 += g * g; nb2 += r * r;
+        }
+        check_true(max_err1 < 1e-4 && dot1 / (std::sqrt(na1 * nb1) + 1e-30) >= 0.999999,
+                   tag + ": matmul_vec_row_block_avx512 matches FP32 reference");
+        check_true(max_err2 < 1e-4 && dot2 / (std::sqrt(na2 * nb2) + 1e-30) >= 0.999999,
+                   tag + ": matmul_vec_row_pair_avx512 matches FP32 reference");
+    }
+
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

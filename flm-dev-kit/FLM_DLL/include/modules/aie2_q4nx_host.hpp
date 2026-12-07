@@ -23,6 +23,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -290,17 +295,22 @@ public:
         }
     }
 
-    /// \brief Open a standalone `MappedEmbedding` on `tensor_name` (validating exact BF16 byte size)
-    /// so the full-file `MappedQ4nxReader` can be unmapped immediately after weight loading.
+    /// \brief Open a standalone `MappedEmbedding` on `tensor_name` (validating BF16 dtype and exact
+    /// byte size) so the full-file `MappedQ4nxReader` can be unmapped immediately after weight loading.
     bool open_embedding(const std::string& tensor_name,
                         int vocab_size,
                         int d_model,
                         MappedEmbedding& out) const {
         const TensorSlice* s = view(tensor_name);
-        if (!s || vocab_size <= 0 || d_model <= 0) {
+        if (!s || s->dtype != "BF16" || vocab_size <= 0 || d_model <= 0) {
             return false;
         }
-        const size_t expected = static_cast<size_t>(vocab_size) * static_cast<size_t>(d_model) * sizeof(uint16_t);
+        const size_t rows = static_cast<size_t>(vocab_size);
+        const size_t cols = static_cast<size_t>(d_model);
+        if (rows > (static_cast<size_t>(-1) / sizeof(uint16_t)) / cols) {
+            return false;
+        }
+        const size_t expected = rows * cols * sizeof(uint16_t);
         if (s->byte_size != expected) {
             return false;
         }
@@ -312,6 +322,67 @@ private:
     mapped_file map_;
     std::unordered_map<std::string, TensorSlice> tensors_;
 };
+
+/// \brief Reorder a plain `vblocks=1` Q4NX weight tensor (`src_bytes` bytes, `cols` input features)
+/// directly into native `vblocks=2` interleaved block order at `dst` with zero intermediate copy.
+inline bool reorder_q4nx_vblocks2(uint8_t* dst,
+                                  const uint8_t* src,
+                                  size_t src_bytes,
+                                  int cols,
+                                  int nthreads = 1) noexcept {
+    constexpr size_t kBlkBytes = 5120;
+    constexpr int kColUnit = 256;
+    if (!dst || !src || cols <= 0 || (cols % kColUnit) != 0) {
+        return false;
+    }
+    const size_t cbs = static_cast<size_t>(cols / kColUnit);
+    const size_t pair_bytes = 2ull * cbs * kBlkBytes;
+    if (src_bytes == 0 || (src_bytes % pair_bytes) != 0) {
+        return false;
+    }
+    const size_t row_pairs = src_bytes / pair_bytes;
+    (void)nthreads;
+    #pragma omp parallel for if(nthreads > 1 && row_pairs >= 16) num_threads(nthreads) schedule(static)
+    for (long rp_i = 0; rp_i < static_cast<long>(row_pairs); ++rp_i) {
+        const size_t rp = static_cast<size_t>(rp_i);
+        const size_t r = rp * 2;
+        uint8_t* dst_pair = dst + rp * pair_bytes;
+        for (size_t c = 0; c < cbs; ++c) {
+            std::memcpy(dst_pair + (c * 2) * kBlkBytes,
+                        src + (r * cbs + c) * kBlkBytes, kBlkBytes);
+            std::memcpy(dst_pair + (c * 2 + 1) * kBlkBytes,
+                        src + ((r + 1) * cbs + c) * kBlkBytes, kBlkBytes);
+        }
+    }
+    return true;
+}
+
+/// \brief Reorder `up` and `gate` Q4NX tensors into interleaved `slice_rows`-row `[up, gate]` bands,
+/// each slice in native `vblocks=2` order, directly from mapped read-only bytes.
+inline bool reorder_q4nx_up_gate_vblocks2(uint8_t* dst,
+                                          const uint8_t* up_src,
+                                          const uint8_t* gate_src,
+                                          size_t one_bytes,
+                                          int cols,
+                                          int out_rows,
+                                          int slice_rows) noexcept {
+    if (!dst || !up_src || !gate_src || out_rows <= 0 || slice_rows <= 0 ||
+        (out_rows % slice_rows) != 0 || (slice_rows % 64) != 0) {
+        return false;
+    }
+    const size_t slices = static_cast<size_t>(out_rows / slice_rows);
+    if (one_bytes == 0 || (one_bytes % slices) != 0) {
+        return false;
+    }
+    const size_t sb = one_bytes / slices;
+    for (size_t i = 0; i < slices; ++i) {
+        if (!reorder_q4nx_vblocks2(dst + (2 * i) * sb, up_src + i * sb, sb, cols) ||
+            !reorder_q4nx_vblocks2(dst + (2 * i + 1) * sb, gate_src + i * sb, sb, cols)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 #if FLM_Q4NX_HAS_AVX512
 inline namespace avx512 {
@@ -1306,6 +1377,9 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const u
 }
 
 FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+    if (L <= 0 || W.rows < QB_ROWS || W.cols < QB_COLS) {
+        return;
+    }
     if (L == 1) {
         (void)ldy;
         (void)ldx;
@@ -1522,6 +1596,9 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const u
 }
 
 FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+    if (L <= 0 || W.rows < QB_ROWS || W.cols < QB_COLS) {
+        return;
+    }
     if (L == 1) {
         matmul_vec_fused(y, W, x);
         return;
@@ -2079,7 +2156,9 @@ public:
               int max_n = 0,
               const char* host_fallback_msg = nullptr,
               bool enable_decode_npu = true,
-              bool force_host_prefill = false) {
+              bool force_host_prefill = false,
+              bool force_profile = false,
+              bool force_verify = false) {
         engine_name_ = engine_name ? engine_name : "aie2";
         prefill_min_ = std::max(1, default_prefill_min);
         std::string prefill_mode = force_host_prefill ? "host" : "aie2";
@@ -2087,6 +2166,8 @@ public:
         if (const char* e = std::getenv("FLM_AIE2_PREFILL_MIN")) {
             prefill_min_ = std::max(1, std::atoi(e));
         }
+        verify_ = force_verify;
+        profile_ = force_profile;
         if (const char* e = std::getenv("FLM_AIE2_VERIFY")) verify_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("FLM_AIE2_PROFILE")) profile_ = (std::atoi(e) != 0);
 
@@ -2205,14 +2286,31 @@ public:
         }
         if (decode_profile_ && st.calls > 0) {
             const double mb = static_cast<double>(st.total_bytes) / (1024.0 * 1024.0);
-            const double gbps = st.total_ms > 0.0 ? (static_cast<double>(st.total_bytes) / (st.total_ms * 1e-3) / 1e9) : 0.0;
-            std::fprintf(stderr,
-                         "[%s-aie2-decode-profile] q4mv_calls=%llu dispatches=%llu npu_mb=%.1f "
-                         "npu_ms=%.1f (wait=%.1f) eff_bw=%.2f GB/s\n",
-                         engine_name,
-                         static_cast<unsigned long long>(st.calls),
-                         static_cast<unsigned long long>(st.dispatches),
-                         mb, st.total_ms, st.wait_ms, gbps);
+            if (st.async_calls > 0 && st.sync_calls == 0) {
+                const double overlap_pct = st.async_wall_ms > 0.0
+                    ? std::clamp(100.0 * (1.0 - st.wait_ms / st.async_wall_ms), 0.0, 100.0)
+                    : 0.0;
+                std::fprintf(stderr,
+                             "[%s-aie2-decode-profile] q4mv_calls=%llu dispatches=%llu npu_mb=%.1f "
+                             "hybrid_wall_ms=%.1f npu_host_ms=%.1f (wait=%.1f) overlap=%.1f%%\n",
+                             engine_name,
+                             static_cast<unsigned long long>(st.calls),
+                             static_cast<unsigned long long>(st.dispatches),
+                             mb, st.async_wall_ms, st.total_ms, st.wait_ms, overlap_pct);
+            } else {
+                const double gbps = st.sync_ms > 0.0
+                    ? (static_cast<double>(st.sync_bytes) / (st.sync_ms * 1e-3) / 1e9)
+                    : 0.0;
+                std::fprintf(stderr,
+                             "[%s-aie2-decode-profile] q4mv_calls=%llu (sync=%llu async=%llu) dispatches=%llu "
+                             "npu_mb=%.1f npu_ms=%.1f (wait=%.1f) solo_bw=%.2f GB/s\n",
+                             engine_name,
+                             static_cast<unsigned long long>(st.calls),
+                             static_cast<unsigned long long>(st.sync_calls),
+                             static_cast<unsigned long long>(st.async_calls),
+                             static_cast<unsigned long long>(st.dispatches),
+                             mb, st.total_ms, st.wait_ms, gbps);
+            }
             q4mv_->reset_stats();
         }
     }
@@ -2375,17 +2473,25 @@ public:
             std::vector<float> ref(static_cast<size_t>(W.rows));
             matmul_vec_fused_f32_range(ref.data(), W, x, 0, W.rows / QB_ROWS);
             double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            int nf_y = 0, nf_ref = 0;
             for (int i = 0; i < W.rows; ++i) {
                 const double a = y_f32[i], b = ref[i];
+                if (!std::isfinite(a)) ++nf_y;
+                if (!std::isfinite(b)) ++nf_ref;
                 dot += a * b; na += a * a; nb += b * b;
                 max_abs = std::max(max_abs, std::fabs(a - b));
             }
-            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+            if (!std::isfinite(cos)) cos = -1.0;
             decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
             decode_verified_count_++;
-            if (cos < 0.9999 || decode_profile_) {
-                std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f\n",
+            if (!(cos >= 0.9999) || decode_profile_) {
+                std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f",
                              tag, W.rows, W.cols, cos, max_abs);
+                if (nf_y || nf_ref) {
+                    std::fprintf(stderr, " (nf_y=%d nf_ref=%d)", nf_y, nf_ref);
+                }
+                std::fprintf(stderr, "\n");
             }
         }
     }
@@ -2445,7 +2551,8 @@ public:
         bool ran_npu = false;
         if (decode_ready() && bo.valid() && W_up.vblocks == 2 && W_gate.vblocks == 2 &&
             W_up.is_signed == W_gate.is_signed && slice_rows > 0 && (I % slice_rows) == 0 &&
-            (pair_rows % flm::aie2::kQ4MvRowGroup) == 0 &&
+            (slice_rows % flm::aie2::kQ4MvRowGroup) == 0 &&
+            W_up.slice_rb == slice_rows / QB_ROWS && W_gate.slice_rb == slice_rows / QB_ROWS &&
             flm::aie2::q4mv_supports_shape(2 * I, D)) {
             int npu_total_rows = 0;
             if (decode_mode_ == DecodeMode::Npu) {
@@ -2497,18 +2604,26 @@ public:
             std::vector<uint16_t> ref(static_cast<size_t>(I));
             matmul_vec_swiglu_fused(ref.data(), W_up, W_gate, x);
             double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            int nf_y = 0, nf_ref = 0;
             for (int i = 0; i < I; ++i) {
+                if ((out[i] & 0x7F80u) == 0x7F80u) ++nf_y;
+                if ((ref[i] & 0x7F80u) == 0x7F80u) ++nf_ref;
                 const double a = static_cast<double>(bf2f(out[i]));
                 const double b = static_cast<double>(bf2f(ref[i]));
                 dot += a * b; na += a * a; nb += b * b;
                 max_abs = std::max(max_abs, std::fabs(a - b));
             }
-            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+            if (!std::isfinite(cos)) cos = -1.0;
             decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
             decode_verified_count_++;
-            if (cos < 0.9999 || decode_profile_) {
-                std::fprintf(stderr, "[aie2-decode-verify] ffn_swiglu %dx%d: cosine=%.8f max_abs=%.6f\n",
+            if (!(cos >= 0.9999) || decode_profile_) {
+                std::fprintf(stderr, "[aie2-decode-verify] ffn_swiglu %dx%d: cosine=%.8f max_abs=%.6f",
                              I, D, cos, max_abs);
+                if (nf_y || nf_ref) {
+                    std::fprintf(stderr, " (nf_y=%d nf_ref=%d)", nf_y, nf_ref);
+                }
+                std::fprintf(stderr, "\n");
             }
         }
     }
@@ -2560,18 +2675,26 @@ private:
         std::vector<uint16_t> ref(static_cast<size_t>(W.rows));
         matmul_vec_fused(ref.data(), W, x);
         double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        int nf_y = 0, nf_ref = 0;
         for (int i = 0; i < W.rows; ++i) {
+            if ((y[i] & 0x7F80u) == 0x7F80u) ++nf_y;
+            if ((ref[i] & 0x7F80u) == 0x7F80u) ++nf_ref;
             const double a = static_cast<double>(bf2f(y[i]));
             const double b = static_cast<double>(bf2f(ref[i]));
             dot += a * b; na += a * a; nb += b * b;
             max_abs = std::max(max_abs, std::fabs(a - b));
         }
-        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+        if (!std::isfinite(cos)) cos = -1.0;
         decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
         decode_verified_count_++;
-        if (cos < 0.9999 || decode_profile_) {
-            std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f\n",
+        if (!(cos >= 0.9999) || decode_profile_) {
+            std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f",
                          tag, W.rows, W.cols, cos, max_abs);
+            if (nf_y || nf_ref) {
+                std::fprintf(stderr, " (nf_y=%d nf_ref=%d)", nf_y, nf_ref);
+            }
+            std::fprintf(stderr, "\n");
         }
     }
 
