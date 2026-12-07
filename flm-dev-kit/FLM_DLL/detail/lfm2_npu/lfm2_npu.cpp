@@ -181,6 +181,8 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
     std::vector<uint16_t> x_buf(static_cast<size_t>(n) * D);
     std::vector<uint16_t> h_buf(static_cast<size_t>(n) * D);
     std::vector<uint16_t> mix_buf(static_cast<size_t>(n) * D);
+    std::vector<uint16_t> up_buf(static_cast<size_t>(n) * I);
+    std::vector<uint16_t> gate_buf(static_cast<size_t>(n) * I);
     for (int t = 0; t < n; t++) {
         if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= desc.vocab_size) {
             throw std::runtime_error("lfm2_npu: token id out of range");
@@ -286,11 +288,7 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
         for (int t = 0; t < n; t++) {
             rms_norm_vec(&h_buf[static_cast<size_t>(t) * D], &x_buf[static_cast<size_t>(t) * D], post_norm, D, kEps);
         }
-        std::vector<uint16_t> up_buf(static_cast<size_t>(n) * I);
-        std::vector<uint16_t> gate_buf(static_cast<size_t>(n) * I);
-        aie2_runner->linear(up_buf.data(), I, lw.ffn_up, h_buf.data(), D, n, "ffn_up");
-        aie2_runner->linear(gate_buf.data(), I, lw.ffn_gate, h_buf.data(), D, n, "ffn_gate");
-        swiglu_bf16(gate_buf.data(), gate_buf.data(), up_buf.data(), static_cast<size_t>(n) * I);
+        aie2_runner->linear_swiglu(gate_buf.data(), up_buf.data(), lw.ffn_up, lw.ffn_gate, h_buf.data(), D, I, n);
         aie2_runner->linear(mix_buf.data(), D, lw.ffn_down, gate_buf.data(), I, n, "ffn_down");
         residual_add(x_buf.data(), mix_buf.data(), static_cast<size_t>(n) * D);
     }

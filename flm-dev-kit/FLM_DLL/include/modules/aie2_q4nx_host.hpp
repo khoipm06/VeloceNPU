@@ -189,7 +189,8 @@ inline void transpose_16x16_u16_store(uint16_t* dst, size_t stride, const __m256
 inline void dequant_block_row(float* dst, const qmat& m, int rb) {
     const int cbs = m.cols / QB_COLS;
     const __m128i nib = _mm_set1_epi8(0x0F);
-    const __m512i eight = _mm512_set1_epi32(8);
+    const __m128i nib88 = _mm_set1_epi8(static_cast<char>(0x88));
+    const __m512 neg8 = _mm512_set1_ps(-8.0f);
     for (int cb = 0; cb < cbs; cb++) {
         const uint8_t* blk = m.block(rb, cb);
         const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
@@ -197,20 +198,23 @@ inline void dequant_block_row(float* dst, const qmat& m, int rb) {
         const uint8_t* qs = blk + 1024;
         if (m.is_signed) {
             for (int g = 0; g < 8; g++) {
-                __m512 s[2];
+                __m512 s[2], bias[2];
                 for (int p = 0; p < 2; p++) {
                     __m256i sb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + p * 16));
                     s[p] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb), 16));
+                    bias[p] = _mm512_mul_ps(s[p], neg8);
                 }
                 for (int c = g * QB_GROUP; c < (g + 1) * QB_GROUP; c++) {
                     float* out = dst + static_cast<size_t>(cb * QB_COLS + c) * QB_ROWS;
                     for (int p = 0; p < 2; p++) {
-                        __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + (static_cast<size_t>(p) * QB_COLS + c) * 8));
+                        __m128i b8 = _mm_xor_si128(
+                            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + (static_cast<size_t>(p) * QB_COLS + c) * 8)),
+                            nib88);
                         __m128i lo = _mm_and_si128(b8, nib);
                         __m128i hi = _mm_and_si128(_mm_srli_epi16(b8, 4), nib);
                         __m128i rows16 = _mm_unpacklo_epi8(lo, hi);
-                        __m512i q = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(rows16), eight), eight);
-                        _mm512_storeu_ps(out + p * 16, _mm512_mul_ps(_mm512_cvtepi32_ps(q), s[p]));
+                        __m512 w = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(rows16)), s[p], bias[p]);
+                        _mm512_storeu_ps(out + p * 16, w);
                     }
                 }
             }
@@ -253,7 +257,8 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
     for (int rbi = 0; rbi < rb_cnt; rbi++) {
         const int rb = rb0 + rbi;
         const __m128i nib = _mm_set1_epi8(0x0F);
-        const __m512i eight = _mm512_set1_epi32(8);
+        const __m128i nib88 = _mm_set1_epi8(static_cast<char>(0x88));
+        const __m512 neg8 = _mm512_set1_ps(-8.0f);
         __m256i cols_p0[16];
         __m256i cols_p1[16];
         for (int cbi = 0; cbi < cb_cnt; cbi++) {
@@ -267,20 +272,20 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
                     __m256i sb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + 16));
                     __m512 s0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb0), 16));
                     __m512 s1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(sb1), 16));
+                    __m512 z0 = _mm512_mul_ps(s0, neg8);
+                    __m512 z1 = _mm512_mul_ps(s1, neg8);
                     for (int half = 0; half < 2; half++) {
                         const int c_base = g * QB_GROUP + half * 16;
                         const uint8_t* qp0 = qs + static_cast<size_t>(c_base) * 8;
                         const uint8_t* qp1 = qp0 + static_cast<size_t>(QB_COLS) * 8;
                         for (int j = 0; j < 16; j++) {
-                            __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp0 + j * 8));
+                            __m128i b0 = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp0 + j * 8)), nib88);
                             __m128i r0 = _mm_unpacklo_epi8(_mm_and_si128(b0, nib), _mm_and_si128(_mm_srli_epi16(b0, 4), nib));
-                            __m512i q0 = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r0), eight), eight);
-                            cols_p0[j] = f2bf_512(_mm512_mul_ps(_mm512_cvtepi32_ps(q0), s0));
+                            cols_p0[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0)), s0, z0));
 
-                            __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp1 + j * 8));
+                            __m128i b1 = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qp1 + j * 8)), nib88);
                             __m128i r1 = _mm_unpacklo_epi8(_mm_and_si128(b1, nib), _mm_and_si128(_mm_srli_epi16(b1, 4), nib));
-                            __m512i q1 = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r1), eight), eight);
-                            cols_p1[j] = f2bf_512(_mm512_mul_ps(_mm512_cvtepi32_ps(q1), s1));
+                            cols_p1[j] = f2bf_512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r1)), s1, z1));
                         }
                         const size_t col_off = static_cast<size_t>(cbi) * QB_COLS + static_cast<size_t>(c_base);
                         uint16_t* block_dst = dst + static_cast<size_t>(rbi) * QB_ROWS * row_stride + col_off;
@@ -347,15 +352,19 @@ inline void matmul_vec_row_block_avx512(const qmat& W, int rb, const float* xr, 
                                         __m512& a0, __m512& a1) {
     const int cbs = W.cols / QB_COLS;
     const __m128i nib = _mm_set1_epi8(0x0F);
-    const __m512i eight = _mm512_set1_epi32(8);
+    const __m128i nib88 = _mm_set1_epi8(static_cast<char>(0x88));
     a0 = _mm512_setzero_ps();
     a1 = _mm512_setzero_ps();
     if (W.is_signed) {
+        // Signed two's-complement 4-bit nibble: q = (u ^ 8) - 8.
+        // XOR 0x88 on packed bytes flips bit 3 of both nibbles in one 128-bit op, and the -8 offset
+        // is folded once per 32-column group via precomputed x_gsum (eliminating 128 512-bit integer ops/group).
         for (int cb = 0; cb < cbs; cb++) {
             const uint8_t* blk = W.block(rb, cb);
             const uint16_t* scale = reinterpret_cast<const uint16_t*>(blk);
             const uint8_t* qs = blk + 1024;
             const float* xb = xr + static_cast<size_t>(cb) * QB_COLS;
+            const float* gs_cb = x_gsum + static_cast<size_t>(cb) * 8;
             for (int g = 0; g < 8; g++) {
                 __m256i sb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32));
                 __m256i sb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scale + g * 32 + 16));
@@ -374,29 +383,26 @@ inline void matmul_vec_row_block_avx512(const qmat& W, int rb, const float* xr, 
                     const __m512 xv0 = _mm512_set1_ps(xg[c]);
                     const __m512 xv1 = _mm512_set1_ps(xg[c + 1]);
 
-                    __m128i b0a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + c * 8));
+                    __m128i b0a = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + c * 8)), nib88);
                     __m128i r0a = _mm_unpacklo_epi8(_mm_and_si128(b0a, nib), _mm_and_si128(_mm_srli_epi16(b0a, 4), nib));
-                    __m512i i0a = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r0a), eight), eight);
-                    ga0a = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(i0a), ga0a);
+                    ga0a = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0a)), ga0a);
 
-                    __m128i b0b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + (c + 1) * 8));
+                    __m128i b0b = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q0 + (c + 1) * 8)), nib88);
                     __m128i r0b = _mm_unpacklo_epi8(_mm_and_si128(b0b, nib), _mm_and_si128(_mm_srli_epi16(b0b, 4), nib));
-                    __m512i i0b = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r0b), eight), eight);
-                    ga0b = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(i0b), ga0b);
+                    ga0b = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r0b)), ga0b);
 
-                    __m128i b1a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + c * 8));
+                    __m128i b1a = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + c * 8)), nib88);
                     __m128i r1a = _mm_unpacklo_epi8(_mm_and_si128(b1a, nib), _mm_and_si128(_mm_srli_epi16(b1a, 4), nib));
-                    __m512i i1a = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r1a), eight), eight);
-                    ga1a = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(i1a), ga1a);
+                    ga1a = _mm512_fmadd_ps(xv0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r1a)), ga1a);
 
-                    __m128i b1b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + (c + 1) * 8));
+                    __m128i b1b = _mm_xor_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q1 + (c + 1) * 8)), nib88);
                     __m128i r1b = _mm_unpacklo_epi8(_mm_and_si128(b1b, nib), _mm_and_si128(_mm_srli_epi16(b1b, 4), nib));
-                    __m512i i1b = _mm512_sub_epi32(_mm512_xor_si512(_mm512_cvtepu8_epi32(r1b), eight), eight);
-                    ga1b = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(i1b), ga1b);
+                    ga1b = _mm512_fmadd_ps(xv1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(r1b)), ga1b);
                 }
 
-                a0 = _mm512_fmadd_ps(_mm512_add_ps(ga0a, ga0b), s0, a0);
-                a1 = _mm512_fmadd_ps(_mm512_add_ps(ga1a, ga1b), s1, a1);
+                const __m512 bias = _mm512_set1_ps(8.0f * gs_cb[g]);
+                a0 = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_add_ps(ga0a, ga0b), bias), s0, a0);
+                a1 = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_add_ps(ga1a, ga1b), bias), s1, a1);
             }
         }
     } else {
@@ -461,7 +467,7 @@ inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
     const int row_blocks = W.rows / QB_ROWS;
     static thread_local std::vector<float> xf;
     static thread_local std::vector<float> x_gsum;
-    prep_x_f32_and_gsums(xf, x_gsum, x, K, !W.is_signed);
+    prep_x_f32_and_gsums(xf, x_gsum, x, K, true);
     const float* xr = xf.data();
     const float* gs = x_gsum.data();
 
@@ -695,7 +701,7 @@ inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W_up, const qmat&
     const int row_blocks = W_up.rows / QB_ROWS;
     static thread_local std::vector<float> xf;
     static thread_local std::vector<float> x_gsum;
-    prep_x_f32_and_gsums(xf, x_gsum, x, K, !W_up.is_signed || !W_gate.is_signed);
+    prep_x_f32_and_gsums(xf, x_gsum, x, K, true);
     const float* xr = xf.data();
     const float* gs = x_gsum.data();
 
@@ -1221,6 +1227,21 @@ public:
             }
         }
         matmul(y, ldy, W, x, ldx, n);
+    }
+
+    /// SwiGLU MLP up+gate projection: out = bf16(bf16(silu(bf16(x @ W_gate^T))) * bf16(x @ W_up^T)).
+    /// Uses single-pass fused AVX-512 matmul_vec_swiglu_fused when decoding a single token on host,
+    /// and dispatches to 16-core AIE2 GemmEngine during prefill.
+    void linear_swiglu(uint16_t* out, uint16_t* up_scratch, const qmat& W_up, const qmat& W_gate,
+                       const uint16_t* x, int D, int I, int n) {
+        const bool use_npu = engine_ && engine_->ready() && n >= prefill_min_;
+        if (n == 1 && !use_npu) {
+            matmul_vec_swiglu_fused(out, W_up, W_gate, x);
+            return;
+        }
+        linear(up_scratch, I, W_up, x, D, n, "ffn_up");
+        linear(out, I, W_gate, x, D, n, "ffn_gate");
+        swiglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
     }
 
     /// Dense BF16 linear projection: Y[M, N] = bf16(X[M, K] @ W[N, K]^T).

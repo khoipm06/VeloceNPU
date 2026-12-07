@@ -12,7 +12,8 @@ find_package(OpenMP)
 
 add_library(lfm3_fused_checks OBJECT fused_kernel_checks.cpp)
 target_include_directories(lfm3_fused_checks PRIVATE
-    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/lfm3_npu")
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/lfm3_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/include")
 target_compile_definitions(lfm3_fused_checks PRIVATE FLM_LFM3_CPU_STANDALONE=1)
 if(NOT MSVC)
     target_compile_options(lfm3_fused_checks PRIVATE -O3 -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -ffast-math)

@@ -260,14 +260,20 @@ void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, 
 
 void lfm3_npu::Impl::ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
     const int D = desc.D, I = desc.intermediate_size;
-    std::vector<uint16_t> a((size_t)n * I), b((size_t)n * I);
-    linear_proj(a.data(), I, w.w1, h, D, n, "w1");          // gate
-    linear_proj(b.data(), I, w.w3, h, D, n, "w3");          // up
-    // g = bf16( bf16(silu(a)) * b )
-    #pragma omp parallel for num_threads(host_threads()) schedule(static)
-    for (long i = 0; i < (long)n * I; i++) {
-        const uint16_t s = f2bf(siluf(bf2f(a[i])));
-        a[i] = f2bf(bf2f(s) * bf2f(b[i]));
+    std::vector<uint16_t> a((size_t)n * I);
+    const bool use_npu = aie2_gemm && aie2_gemm->ready() && n >= aie2_prefill_min;
+    if (n == 1 && !use_npu) {
+        matmul_vec_swiglu_fused(a.data(), w.w3, w.w1, h);
+    } else {
+        std::vector<uint16_t> b((size_t)n * I);
+        linear_proj(a.data(), I, w.w1, h, D, n, "w1");          // gate
+        linear_proj(b.data(), I, w.w3, h, D, n, "w3");          // up
+        // g = bf16( bf16(silu(a)) * b )
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (long i = 0; i < (long)n * I; i++) {
+            const uint16_t s = f2bf(siluf(bf2f(a[i])));
+            a[i] = f2bf(bf2f(s) * bf2f(b[i]));
+        }
     }
     linear_proj(out, D, w.w2, a.data(), I, n, "w2");
 }
@@ -358,9 +364,7 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
                 float mx = -3.4e38f;
                 for (int j = lo; j <= pos; j++) {
                     const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
-                    float sc = 0.0f;
-                    for (int d = 0; d < DH; d++) sc += qf[d] * bf2f(kj[d]);
-                    sc *= scale;
+                    const float sc = bf16_dot_f32(qf.data(), kj, DH) * scale;
                     scores[j - lo] = sc;
                     mx = std::max(mx, sc);
                 }
@@ -370,7 +374,7 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
                 for (int j = lo; j <= pos; j++) {
                     const float p = bf2f(f2bf(scores[j - lo] / sum));       // probabilities are cast to bf16
                     const uint16_t* vj = kv + desc.kv_index(true, kh, j, 0, ML);
-                    for (int d = 0; d < DH; d++) acc[d] += p * bf2f(vj[d]);
+                    bf16_axpy_f32(acc.data(), p, vj, DH);
                 }
                 const float g = bf2f(gate[(size_t)t * nh + hd]);
                 for (int d = 0; d < DH; d++) o[(size_t)t * DQ + (size_t)hd * DH + d] = f2bf(bf2f(f2bf(acc[d])) * g);
