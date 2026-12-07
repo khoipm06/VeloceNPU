@@ -1,7 +1,7 @@
 # Feature Specification: AIE2 Runtime Hardening, ODR-Safe Scalar Verification, and Decode/Embedding Hot-Path Optimization
 
 **Spec ID**: `010-aie2-hardening-and-hotpath-opt`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
