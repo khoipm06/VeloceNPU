@@ -111,6 +111,7 @@ private:
         if (in_think_) {
             if (!header_emitted_ && pending_.empty() &&
                 (c == '\r' || c == '\n') && c != end_tag_[0]) {
+                leading_ws_.clear();
                 return;
             }
 

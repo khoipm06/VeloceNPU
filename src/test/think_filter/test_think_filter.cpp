@@ -116,6 +116,19 @@ void test_empty_think_blocks_suppressed() {
 
     check_eq(stream_chunks({"\n", "  indented line", "</think>", "\n", "Done"}, "<think>", "</think>", true, false),
              "<think>\n  indented line\n</think>\n\nDone", "preserves_leading_indentation_when_non_empty");
+
+    // Regression: spaces on a preceding blank line must not bleed into the next line's indentation.
+    check_eq(stream_chunks({"  ", "\n", "  thought", "</think>", "\n", "Done"}, "<think>", "</think>", true, false),
+             "<think>\n  thought\n</think>\n\nDone", "multiline_leading_ws_resets_at_newline");
+
+    check_eq(stream_chunks({"  \n  thought", "</think>", "\n", "Done"}, "<think>", "</think>", true, false),
+             "<think>\n  thought\n</think>\n\nDone", "multiline_leading_ws_single_chunk_resets");
+
+    check_eq(stream_chunks({"\t", "\r", "\n", "  thought", "</think>", "\n", "Done"}, "<think>", "</think>", true, false),
+             "<think>\n  thought\n</think>\n\nDone", "multiline_leading_ws_resets_at_crlf");
+
+    check_eq(stream_chunks({"  ", "\n", "  ", "\n", "</think>", "\n", "Answer"}, "<think>", "</think>", true, true),
+             "Answer", "multiline_whitespace_only_suppressed");
 }
 
 void test_ansi_color_policy() {
