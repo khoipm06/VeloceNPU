@@ -142,6 +142,14 @@ if(NOT WIN32 AND NOT FLM_USE_HRX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-
     set(_flm_build_lfm3_default ON)
 endif()
 option(FLM_BUILD_LFM3 "Build the LFM3 engine from flm-dev-kit instead of using the prebuilt" ${_flm_build_lfm3_default})
+set(_flm_build_aie2_engines_default OFF)
+if(NOT WIN32 AND NOT FLM_USE_HRX
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/lfm2_npu/lfm2_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
+    set(_flm_build_aie2_engines_default ON)
+endif()
+option(FLM_BUILD_AIE2_ENGINES "Build AIE2-capable engines (lfm2_npu, llama_npu, qwen3_npu) from flm-dev-kit" ${_flm_build_aie2_engines_default})
 option(FLM_ENGINE_NATIVE_ARCH "Build the from-source engine with -march=native (host-specific, not redistributable)" OFF)
 set(FLM_ENGINE_VERBOSE 0 CACHE STRING "VERBOSE level for the from-source engine")
 set(FLM_ENGINE_DEBUG_LEVEL 0 CACHE STRING "DEBUG_LEVEL for the from-source engine")
@@ -601,6 +609,12 @@ endif()
 if(FLM_BUILD_LFM3)
     include(cmake/lfm3_source.cmake)
 endif()
+if(FLM_BUILD_AIE2_ENGINES)
+    include(cmake/devkit_engine.cmake)
+    flm_add_devkit_engine(lfm2_npu)
+    flm_add_devkit_engine(llama_npu)
+    flm_add_devkit_engine(qwen3_npu)
+endif()
 
 set(FLM_ENGINE_LINK_LIBS
     q4_npu_eXpress
@@ -762,7 +776,7 @@ endif()
 
 # The source-built engine sits in the build tree rather than lib/<backend>, and
 # has to precede it: a prebuilt of the same name is still sitting there.
-if((FLM_BUILD_GEMMA4E OR FLM_BUILD_LFM3) AND NOT WIN32)
+if((FLM_BUILD_GEMMA4E OR FLM_BUILD_LFM3 OR FLM_BUILD_AIE2_ENGINES) AND NOT WIN32)
     get_target_property(_flm_build_rpath flm BUILD_RPATH)
     if(NOT _flm_build_rpath)
         set(_flm_build_rpath "")
@@ -913,6 +927,13 @@ else()
         list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/liblfm3_npu\\.so[^/]*$")
         set_target_properties(lfm3_npu PROPERTIES INSTALL_RPATH "${FLM_ENGINE_INSTALL_RPATH}")
         install(TARGETS lfm3_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
+    endif()
+    if(FLM_BUILD_AIE2_ENGINES)
+        foreach(_aie2_eng lfm2_npu llama_npu qwen3_npu)
+            list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/lib${_aie2_eng}\\.so[^/]*$")
+            set_target_properties(${_aie2_eng} PROPERTIES INSTALL_RPATH "${FLM_ENGINE_INSTALL_RPATH}")
+            install(TARGETS ${_aie2_eng} LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
+        endforeach()
     endif()
     install(FILES ${_flm_prebuilt_libs} DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     set_target_properties(flm PROPERTIES INSTALL_RPATH "${FLM_FLM_INSTALL_RPATH}")

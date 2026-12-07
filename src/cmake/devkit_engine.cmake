@@ -1,0 +1,113 @@
+# Reusable helper for building an FLM_DLL engine shared library from
+# flm-dev-kit/FLM_DLL/detail/<target>, superseding src/lib/<backend>/lib<target>.so.
+
+function(flm_add_devkit_engine target_name)
+    if(TARGET "${target_name}")
+        return()
+    endif()
+
+    set(_devkit_root "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL")
+    set(_engine_dir "${_devkit_root}/detail/${target_name}")
+
+    file(GLOB _engine_sources "${_engine_dir}/*.cpp")
+    add_library("${target_name}" SHARED ${_engine_sources})
+
+    if(MSVC)
+        set_target_properties("${target_name}" PROPERTIES
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+            WINDOWS_EXPORT_ALL_SYMBOLS ON
+        )
+    endif()
+
+    target_include_directories("${target_name}" BEFORE PRIVATE
+        "${_devkit_root}/include"
+    )
+    if(NOT FLM_USE_HRX)
+        if(NOT WIN32 AND XRT_FOUND)
+            target_include_directories("${target_name}" PRIVATE ${XRT_INCLUDE_DIRS})
+        else()
+            target_include_directories("${target_name}" PRIVATE ${XRT_INCLUDE_DIR})
+        endif()
+        if(NOT WIN32)
+            find_path(_flm_devkit_uuid_inc NAMES uuid/uuid.h)
+            if(_flm_devkit_uuid_inc)
+                target_include_directories("${target_name}" PRIVATE "${_flm_devkit_uuid_inc}")
+            endif()
+        endif()
+    endif()
+
+    target_compile_features("${target_name}" PRIVATE cxx_std_20)
+    target_compile_definitions("${target_name}" PRIVATE
+        VERBOSE=${FLM_ENGINE_VERBOSE}
+        DEBUG_LEVEL=${FLM_ENGINE_DEBUG_LEVEL}
+    )
+    if(FLM_USE_HRX)
+        target_compile_definitions("${target_name}" PRIVATE FLM_USE_HRX=1)
+    endif()
+    if(WIN32)
+        target_compile_definitions("${target_name}" PRIVATE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+            _CRT_SECURE_NO_WARNINGS
+            _CRT_NONSTDC_NO_DEPRECATE
+            __WINDOWS__
+        )
+    endif()
+
+    if(MSVC)
+        target_compile_options("${target_name}" PRIVATE /arch:AVX512)
+    else()
+        target_compile_options("${target_name}" PRIVATE
+            -O3 -Wall -fmax-errors=1
+            -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma
+            -ffast-math
+        )
+        if(FLM_ENGINE_NATIVE_ARCH)
+            target_compile_options("${target_name}" PRIVATE -march=native)
+        endif()
+    endif()
+
+    find_package(OpenMP REQUIRED)
+    target_link_libraries("${target_name}" PRIVATE OpenMP::OpenMP_CXX)
+
+    target_link_directories("${target_name}" PRIVATE "${FLM_ENGINE_LIB_DIR}")
+    if(FLM_USE_HRX)
+        target_link_libraries("${target_name}" PRIVATE hrx::hrx)
+    else()
+        if(NOT WIN32 AND XRT_FOUND)
+            target_link_directories("${target_name}" PRIVATE ${XRT_LIBRARY_DIRS})
+        else()
+            target_link_directories("${target_name}" PRIVATE ${XRT_LIB_DIR})
+        endif()
+        if(XRT_BUILT_FROM_SOURCE AND TARGET xrt_coreutil)
+            target_link_libraries("${target_name}" PRIVATE xrt_coreutil)
+        elseif(NOT WIN32 AND XRT_FOUND)
+            target_link_libraries("${target_name}" PRIVATE ${XRT_LIBRARIES})
+        else()
+            target_link_libraries("${target_name}" PRIVATE xrt_coreutil)
+        endif()
+        if(WIN32)
+            target_link_libraries("${target_name}" PRIVATE aiebu_static)
+        else()
+            target_link_libraries("${target_name}" PRIVATE "${FLM_ENGINE_LIB_DIR}/libaiebu.a")
+        endif()
+    endif()
+
+    if(WIN32)
+        target_link_libraries("${target_name}" PRIVATE q4_npu_eXpress gemm dequant mha)
+    else()
+        target_link_options("${target_name}" PRIVATE -Wl,-Bsymbolic-functions)
+        target_link_options("${target_name}" PRIVATE -Wl,--allow-shlib-undefined)
+    endif()
+
+    set_target_properties("${target_name}" PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/engines"
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/engines"
+    )
+    foreach(_cfg RELEASE DEBUG RELWITHDEBINFO MINSIZEREL)
+        set_target_properties("${target_name}" PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_BINARY_DIR}/engines"
+            RUNTIME_OUTPUT_DIRECTORY_${_cfg} "${CMAKE_BINARY_DIR}/engines"
+        )
+    endforeach()
+endfunction()
