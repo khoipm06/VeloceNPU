@@ -406,7 +406,7 @@ struct lfm2_desc {
             desc.load();
         }
         load_mlp_weights(layer_idx, q4nx, w_ptr_begin, proj_weights);
-        proj_weights.sync_to_device();
+        if (proj_weights.has_bo()) proj_weights.sync_to_device();
     }
 
     /// @brief Loads the projections of one short convolution block.
@@ -427,7 +427,7 @@ struct lfm2_desc {
             desc_out.load();
         }
         load_mlp_weights(layer_idx, q4nx, w_ptr_begin, proj_weights);
-        proj_weights.sync_to_device();
+        if (proj_weights.has_bo()) proj_weights.sync_to_device();
     }
 
     /// @brief Loads one block: its projections, its two norms, and whichever of
@@ -490,9 +490,9 @@ struct lfm2_desc {
             desc.load();
         }
 
-        proj_weights.sync_to_device();
-        rms_weights.sync_to_device();
-        rope_rms_weights.sync_to_device();
+        if (proj_weights.has_bo()) proj_weights.sync_to_device();
+        if (rms_weights.has_bo()) rms_weights.sync_to_device();
+        if (rope_rms_weights.has_bo()) rope_rms_weights.sync_to_device();
     }
 
     /// @brief Writes the rope cos/sin table for position `idx` into the rope/rms
@@ -513,7 +513,7 @@ struct lfm2_desc {
                 w_rope_ptr[j] = cos_buf[j];
                 w_rope_ptr[j + DH / 2] = sin_buf[j];
             }
-            rope_rms_weights[layer_idx].sync_to_device();
+            if (rope_rms_weights[layer_idx].has_bo()) rope_rms_weights[layer_idx].sync_to_device();
         }
     }
 
@@ -524,7 +524,7 @@ struct lfm2_desc {
             buffer<bf16> w_rms;
             q4nx.load_weights(w_rms, final_norm.name);
             memcpy(final_rms_weight.data(), w_rms.data(), D * sizeof(bf16));
-            final_rms_weight.sync_to_device();
+            if (final_rms_weight.has_bo()) final_rms_weight.sync_to_device();
             final_norm.load();
         }
         {
@@ -532,7 +532,7 @@ struct lfm2_desc {
             buffer<u8> w_lm_head;
             q4nx.load_weights(w_lm_head, lm_head.name);
             reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
-            lm_head_weights.sync_to_device();
+            if (lm_head_weights.has_bo()) lm_head_weights.sync_to_device();
             lm_head.load();
         }
     }

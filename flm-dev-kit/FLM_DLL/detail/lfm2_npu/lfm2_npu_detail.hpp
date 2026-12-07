@@ -7,6 +7,7 @@
 #include "lfm2_model_def.hpp"
 #include "lfm2_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 
 struct lfm2_npu::Impl{
 
@@ -94,6 +95,21 @@ struct lfm2_npu::Impl{
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
     int current_context_length;
+
+    // AIE2 (NPU1) 16-core GEMM prefill + fused AVX-512 host decode state
+    struct aie2_layer_qmats {
+        flm::q4nx::qmat q_proj, k_proj, v_proj, o_proj;
+        flm::q4nx::qmat conv_in, conv_out;
+        flm::q4nx::qmat ffn_up, ffn_gate, ffn_down;
+    };
+    bool is_aie2 = false;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+    std::vector<aie2_layer_qmats> aie2_layers;
+    flm::q4nx::qmat aie2_lm_head;
+
+    void _aie2_build_views();
+    buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids);
 };
 
 #endif
