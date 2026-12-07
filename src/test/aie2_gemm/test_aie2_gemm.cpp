@@ -159,6 +159,23 @@ void test_tile_planner() {
     const std::filesystem::path xcl_dir(FLM_TEST_XCLBINS_AIE2_DIR);
     check_true(std::filesystem::equivalent(resolve_overlay_dir(xcl_dir.parent_path().string()), xcl_dir),
                "resolve_overlay_dir locates xclbins_aie2 from parent exec_path");
+
+    // Shape-budgeted overlay selection (conserves amdxdna hw_context slots for co-loaded engines).
+    {
+        const auto all = select_overlays_for_dims(0, 0);
+        check_true(all.size() == 5, "select_overlays_for_dims(0, 0) keeps all 5 overlays");
+        const auto gemma_emb = select_overlays_for_dims(1152, 2304);
+        check_true(gemma_emb.size() == 2 && gemma_emb[0].M == 128 && gemma_emb[0].K == 512 && gemma_emb[0].N == 512 &&
+                       gemma_emb[1].M == 256 && gemma_emb[1].K == 512 && gemma_emb[1].N == 2048,
+                   "select_overlays_for_dims(1152, 2304) selects 128x512x512 and 256x512x2048");
+        const auto small_only = select_overlays_for_dims(512, 512);
+        check_true(small_only.size() == 1 && small_only[0].K == 512 && small_only[0].N == 512,
+                   "select_overlays_for_dims(512, 512) keeps only base overlay");
+        const auto k_wide = select_overlays_for_dims(2048, 512);
+        check_true(k_wide.size() == 2 && k_wide[1].K == 2048 && k_wide[1].N == 512,
+                   "select_overlays_for_dims(2048, 512) selects base + 256x2048x512");
+        verify_exact_coverage(575, 768, 1280, gemma_emb, "gemma_emb_budget_qkv");
+    }
 }
 
 void test_bf16_conversion_and_accum() {

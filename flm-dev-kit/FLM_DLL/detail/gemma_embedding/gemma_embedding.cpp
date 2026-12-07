@@ -20,6 +20,75 @@ gemma_embedding::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance)
 
     this->model_path = config.model_path;
     this->embedding = std::make_unique<Embedding>(config.get("vocab_size"), config.get("hidden_size"));
+    this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
+
+    if (this->is_aie2) {
+        this->gemm_app_manager = nullptr;
+        this->full_attn_app_manager = nullptr;
+        this->window_attn_app_manager = nullptr;
+        this->mv_app_manager = nullptr;
+
+        this->input_layernorm_weights.resize(num_hidden_layers);
+        this->post_attention_layernorm_weights.resize(num_hidden_layers);
+        this->pre_feedforward_layernorm_weights.resize(num_hidden_layers);
+        this->post_feedforward_layernorm_weights.resize(num_hidden_layers);
+        this->q_norm_weights.resize(num_hidden_layers);
+        this->k_norm_weights.resize(num_hidden_layers);
+        this->proj_weights.resize(num_hidden_layers);
+        this->kv_caches.resize(num_hidden_layers);
+        this->norm_weights = buffer<bf16>(D);
+        this->final_tokens_buffer = buffer<bf16>(D);
+
+        for (int i = 0; i < num_hidden_layers; i++) {
+            this->input_layernorm_weights[i] = buffer<bf16>(D);
+            this->post_attention_layernorm_weights[i] = buffer<bf16>(D);
+            this->pre_feedforward_layernorm_weights[i] = buffer<bf16>(D);
+            this->post_feedforward_layernorm_weights[i] = buffer<bf16>(D);
+            this->q_norm_weights[i] = buffer<bf16>(DH);
+            this->k_norm_weights[i] = buffer<bf16>(DH);
+            this->proj_weights[i] = buffer<bf16>(total_proj_weights);
+        }
+
+        this->buf_q = buffer<bf16>(MAX_L * DQ);
+        this->buf_k = buffer<bf16>(MAX_L * DK);
+        this->buf_v = buffer<bf16>(MAX_L * DV);
+        this->buf_up_gate = buffer<bf16>(2 * MAX_L * intermediate_size);
+        this->buf_down = buffer<bf16>(MAX_L * intermediate_size);
+        this->buf_x = buffer<bf16>(MAX_L * D);
+        this->buf_attn_out = buffer<bf16>(MAX_L * DQ);
+        this->buf_pooling_out = buffer<bf16>(D);
+        this->dense_1_weights = buffer<bf16>(dense_intermediate_size * D);
+        this->dense_2_weights = buffer<bf16>(dense_intermediate_size * D);
+        this->buf_dense_1_out = buffer<bf16>(dense_intermediate_size);
+
+        this->residual_buffer = buffer<bf16>(MAX_L * D);
+        this->hidden_states_buffer = buffer<bf16>(MAX_L * D);
+
+        this->tensor_residual.assign(residual_buffer, D, 0);
+        this->tensor_hidden_states.assign(hidden_states_buffer, D, 0);
+        this->tensor_q.assign(buf_q, DQ, 0);
+        this->tensor_k.assign(buf_k, DK, 0);
+        this->tensor_v.assign(buf_v, DV, 0);
+        this->tensor_up_gate.assign(buf_up_gate, intermediate_size, 0);
+        this->tensor_down.assign(buf_down, intermediate_size, 0);
+        this->tensor_x.assign(buf_x, D, 0);
+        this->tensor_attn_out.assign(buf_attn_out, DQ, 0);
+
+        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+        // Conserve amdxdna hw_context slots when co-loaded with a chat model:
+        // largest transformer projections have K <= 1152 and N <= 2304, so 2 overlays
+        // (128x512x512 + 256x512x2048) leave 4 slots for a co-loaded chat engine.
+        this->aie2_runner->init(
+            npu_instance,
+            this->config.exec_path,
+            "gemma_embedding",
+            32,
+            intermediate_size,
+            2 * intermediate_size,
+            "host fallback: AIE2 (NPU1) detected, using AVX-512 BF16 matmul below min_tokens");
+        return;
+    }
+
     gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
     full_attn_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_full_mask.xclbin"));
     window_attn_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "sliding_attn.xclbin"));
@@ -115,11 +184,109 @@ void gemma_embedding::Impl::load_weights(Q4NX& q4nx){
         q4nx.load_weights(this->post_feedforward_layernorm_weights[layer_idx], "layers." + std::to_string(layer_idx) + ".post_feedforward_layernorm.weight");
         q4nx.load_weights(this->q_norm_weights[layer_idx], "layers." + std::to_string(layer_idx) + ".self_attn.q_norm.weight");
         q4nx.load_weights(this->k_norm_weights[layer_idx], "layers." + std::to_string(layer_idx) + ".self_attn.k_norm.weight");
-        this->proj_weights[layer_idx].sync_to_device();
+        if (this->proj_weights[layer_idx].has_bo()) {
+            this->proj_weights[layer_idx].sync_to_device();
+        }
     }
 }
 
+buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens) {
+    using namespace flm::q4nx;
+    int L = static_cast<int>(tokens.size());
+    if (L <= 0) {
+        this->final_tokens_buffer.memset((bf16)0.0f);
+        return this->final_tokens_buffer;
+    }
+    if (L > MAX_L) {
+        header_print("Error", "Sequence length is too long! Clamping to MAX_L.");
+        L = MAX_L;
+    }
+
+    this->aie2_runner->begin_prefill();
+    for (int l = 0; l < L; l++) {
+        this->embedding->forward(tokens[l], this->tensor_residual[l]);
+    }
+
+    constexpr float kAttnScale = 0.0625f;      // 1 / sqrt(DH = 256)
+    constexpr int kSlidingRadius = 256;        // W = 257 => [max(0, t - 256), min(L - 1, t + 256)]
+    constexpr int QKV_N = DQ + DK + DV;        // 1280 <= 2 * intermediate_size (2304)
+    const size_t off_o = static_cast<size_t>(QKV_N) * D;
+    const size_t off_ug = static_cast<size_t>(QKV_N + D) * D;
+    const size_t off_down = static_cast<size_t>(QKV_N + D + 2 * intermediate_size) * D;
+
+    for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++) {
+        const uint16_t* w_base = u16p(this->proj_weights[layer_idx].data());
+        for (int l = 0; l < L; l++) {
+            apply_rms_norm(this->tensor_x[l], this->tensor_residual[l], this->input_layernorm_weights[layer_idx]);
+        }
+
+        // w_q, w_k, w_v are laid out contiguously at w_base ([QKV_N, D]), and buf_up_gate
+        // ([MAX_L, 2 * intermediate_size]) is unused until the MLP stage.
+        this->aie2_runner->linear_bf16(
+            u16p(this->buf_up_gate.data()), QKV_N,
+            w_base, D,
+            u16p(this->buf_x.data()), D,
+            L, D, QKV_N, "qkv_proj");
+
+        const uint16_t* qkv_ptr = u16p(this->buf_up_gate.data());
+        uint16_t* q_ptr = u16p(this->buf_q.data());
+        uint16_t* k_ptr = u16p(this->buf_k.data());
+        uint16_t* v_ptr = u16p(this->buf_v.data());
+        #pragma omp parallel for if(L >= 8) num_threads(host_threads()) schedule(static)
+        for (int i = 0; i < L; i++) {
+            const uint16_t* row = qkv_ptr + static_cast<size_t>(i) * QKV_N;
+            std::memcpy(q_ptr + static_cast<size_t>(i) * DQ, row, static_cast<size_t>(DQ) * sizeof(uint16_t));
+            std::memcpy(k_ptr + static_cast<size_t>(i) * DK, row + DQ, static_cast<size_t>(DK) * sizeof(uint16_t));
+            std::memcpy(v_ptr + static_cast<size_t>(i) * DV, row + DQ + DK, static_cast<size_t>(DV) * sizeof(uint16_t));
+            rope_rms(this->tensor_q[i], i, this->q_norm_weights[layer_idx], layer_idx);
+            rope_rms(this->tensor_k[i], i, this->k_norm_weights[layer_idx], layer_idx);
+        }
+
+        const int radius = is_sliding_window(layer_idx) ? kSlidingRadius : 0;
+        gqa_bidirectional_attention_host(
+            u16p(this->buf_attn_out.data()),
+            u16p(this->buf_q.data()),
+            u16p(this->buf_k.data()),
+            u16p(this->buf_v.data()),
+            L, num_attention_heads, num_key_value_heads, DH, kAttnScale, radius);
+
+        this->aie2_runner->linear_bf16(u16p(this->buf_q.data()), D, w_base + off_o, DQ, u16p(this->buf_attn_out.data()), DQ, L, DQ, D, "o_proj");
+
+        for (int i = 0; i < L; i++) {
+            apply_rms_norm(this->tensor_hidden_states[i], this->tensor_q[i], this->post_attention_layernorm_weights[layer_idx]);
+            residual_add(this->tensor_residual[i], this->tensor_hidden_states[i], this->tensor_residual[i]);
+            apply_rms_norm(this->tensor_x[i], this->tensor_residual[i], this->pre_feedforward_layernorm_weights[layer_idx]);
+        }
+
+        this->aie2_runner->linear_bf16(u16p(this->buf_up_gate.data()), 2 * intermediate_size, w_base + off_ug, D, u16p(this->buf_x.data()), D, L, D, 2 * intermediate_size, "up_gate_proj");
+        element_wise(this->buf_down, this->buf_up_gate, L);
+        this->aie2_runner->linear_bf16(u16p(this->buf_q.data()), D, w_base + off_down, intermediate_size, u16p(this->buf_down.data()), intermediate_size, L, intermediate_size, D, "down_proj");
+
+        for (int i = 0; i < L; i++) {
+            apply_rms_norm(this->tensor_hidden_states[i], this->tensor_q[i], this->post_feedforward_layernorm_weights[layer_idx]);
+            residual_add(this->tensor_residual[i], this->tensor_hidden_states[i], this->tensor_residual[i]);
+        }
+    }
+
+    for (int i = 0; i < L; i++) {
+        apply_rms_norm(this->tensor_residual[i], this->tensor_residual[i], this->norm_weights);
+    }
+    pooling_mean(this->buf_pooling_out, this->residual_buffer, L, D);
+    this->aie2_runner->linear_bf16(u16p(this->buf_dense_1_out.data()), dense_intermediate_size,
+                                   u16p(this->dense_1_weights.data()), D,
+                                   u16p(this->buf_pooling_out.data()), D, 1, D, dense_intermediate_size, "dense_1");
+    this->aie2_runner->linear_bf16(u16p(this->buf_pooling_out.data()), D,
+                                   u16p(this->dense_2_weights.data()), dense_intermediate_size,
+                                   u16p(this->buf_dense_1_out.data()), dense_intermediate_size, 1, dense_intermediate_size, D, "dense_2");
+    l2_norm(this->final_tokens_buffer, this->buf_pooling_out);
+    this->aie2_runner->end_prefill(L, "gemma_embedding");
+    return this->final_tokens_buffer;
+}
+
 buffer<bf16> gemma_embedding::Impl::embed(std::vector<int>& tokens){
+    if (this->is_aie2) {
+        return this->_aie2_embed(tokens);
+    }
     int L = tokens.size();
 
     if (L > MAX_L) {

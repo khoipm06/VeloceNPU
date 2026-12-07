@@ -5,9 +5,12 @@
 #include "models/gemma_embedding/gemma_embedding.hpp"
 #include "gemma_embedding_params.hpp"
 #include "gemma_embedding_sequences.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include <thread>
 #include <future>
+#ifndef VERBOSE
 #define VERBOSE 1
+#endif
 struct gemma_embedding::Impl{
 private:
     /// @brief constexprs
@@ -428,6 +431,12 @@ private:
 
     flm_rt::runlist layers_run;
     inline bool is_sliding_window(int layer_idx) {return (layer_idx + 1) % 6 != 0;}
+
+    // AIE2 (NPU1 / Phoenix / Hawk Point) execution path: genuine 16-core AIE2
+    // BF16->FP32 GEMM projections with AVX-512 bidirectional full/sliding attention.
+    bool is_aie2 = false;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+    buffer<bf16> _aie2_embed(std::vector<int>& tokens);
 public:
 
     /// @brief  initialize the gemma_embedding

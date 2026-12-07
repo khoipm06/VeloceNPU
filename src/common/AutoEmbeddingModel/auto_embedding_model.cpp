@@ -7,6 +7,7 @@
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
 #include "models/gemma_embedding/flm/aie2p/gemma_embedding.hpp"
+#include "utils/npu_platform.hpp"
 
 std::string AutoEmbeddingModel::get_current_model() {
     return this->current_model;
@@ -54,7 +55,10 @@ void AutoEmbeddingModel::_shared_load_model(std::string model_path, json model_i
         header_print("ERROR", "NPU device instance is nullptr");
         exit(1);
     }
-    this->npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, this->npu_device_inst, enable_preemption);
+    const npu_device dev_gen = utils::is_aie2_host()
+        ? npu_device::device_npu1
+        : npu_device::device_npu2;
+    this->npu = std::make_unique<npu_xclbin_manager>(dev_gen, this->npu_device_inst, enable_preemption);
     this->enable_preemption = enable_preemption;
 
     this->is_model_loaded = true;

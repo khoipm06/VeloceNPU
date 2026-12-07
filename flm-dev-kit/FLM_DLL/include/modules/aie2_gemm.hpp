@@ -99,6 +99,29 @@ inline std::vector<OverlayShape> default_overlay_catalog() {
     };
 }
 
+/// \brief Filter the overlay catalog to tiles useful for a model's maximum projection (max_k, max_n).
+/// Index 0 (`128x512x512`) is always kept. Optional overlays whose tile K exceeds max_k (when
+/// max_k > 0) or tile N exceeds max_n (when max_n > 0) beyond the base tile are skipped, conserving
+/// amdxdna hw_context slots (6 per device on AIE2) when multiple engines are co-loaded.
+inline std::vector<OverlayShape> select_overlays_for_dims(int max_k, int max_n) {
+    const auto catalog = default_overlay_catalog();
+    std::vector<OverlayShape> selected;
+    if (catalog.empty()) {
+        return selected;
+    }
+    const auto& base = catalog[0];
+    selected.push_back(base);
+    for (size_t i = 1; i < catalog.size(); ++i) {
+        const auto& s = catalog[i];
+        const bool k_ok = (max_k <= 0) || (s.K <= max_k) || (s.K <= base.K);
+        const bool n_ok = (max_n <= 0) || (s.N <= max_n) || (s.N <= base.N);
+        if (k_ok && n_ok) {
+            selected.push_back(s);
+        }
+    }
+    return selected;
+}
+
 inline std::string overlay_stem(const OverlayShape& s) {
     return "gemm_bf16_" + std::to_string(s.M) + "x" + std::to_string(s.K) + "x" + std::to_string(s.N);
 }
@@ -343,8 +366,13 @@ public:
 
 #if FLM_AIE2_HAS_XRT
     /// \brief Initialize overlays from `overlay_dir` sharing an existing `xrt::device*`.
+    /// Optional `max_k` / `max_n` hints skip oversized overlays to conserve amdxdna hw_context slots.
     /// Returns true if at least the mandatory universal base tile (`128x512x512`) loaded.
-    bool init(xrt::device* shared_device, const std::string& overlay_dir, bool verbose = false) {
+    bool init(xrt::device* shared_device,
+              const std::string& overlay_dir,
+              bool verbose = false,
+              int max_k = 0,
+              int max_n = 0) {
         std::lock_guard<std::mutex> lock(mtx_);
         shapes_.clear();
         overlays_.clear();
@@ -354,7 +382,7 @@ public:
             return false;
         }
 
-        const auto catalog = default_overlay_catalog();
+        const auto catalog = select_overlays_for_dims(max_k, max_n);
         for (size_t i = 0; i < catalog.size(); ++i) {
             const auto& shape = catalog[i];
             const std::string stem = overlay_stem(shape);
@@ -711,7 +739,7 @@ private:
     std::vector<float> accum_buf_;
 #else
     template <typename DeviceT>
-    bool init(DeviceT*, const std::string&, bool = false) {
+    bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0) {
         return false;
     }
 

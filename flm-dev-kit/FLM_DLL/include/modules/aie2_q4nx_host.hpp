@@ -1119,7 +1119,13 @@ inline int host_kv_write(const hybrid_engine_state& st, Caches& kv_caches, const
 
 class Aie2LinearRunner {
 public:
-    bool init(npu_xclbin_manager* npu, const std::string& exec_path, const char* engine_name, int default_prefill_min = 96) {
+    bool init(npu_xclbin_manager* npu,
+              const std::string& exec_path,
+              const char* engine_name,
+              int default_prefill_min = 96,
+              int max_k = 0,
+              int max_n = 0,
+              const char* host_fallback_msg = nullptr) {
         prefill_min_ = std::max(1, default_prefill_min);
         std::string mode = "aie2";
         if (const char* e = std::getenv("FLM_AIE2_PREFILL")) mode = e;
@@ -1135,12 +1141,15 @@ public:
         }
         const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
         auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        if (eng->init(npu->get_device(), overlay_dir, profile_)) {
+        if (eng->init(npu->get_device(), overlay_dir, profile_, max_k, max_n)) {
             engine_ = std::move(eng);
             header_print("FLM", std::string(engine_name) + " prefill: AIE2 16-core BF16->FP32 GEMM ("
                          + std::to_string(engine_->overlay_count()) + " overlays, min_tokens="
                          + std::to_string(prefill_min_) + ")");
-            header_print("FLM", std::string(engine_name) + " decode: AIE2 (NPU1) detected, running fused AVX-512 Q4NX host decode");
+            header_print("FLM", std::string(engine_name) + " "
+                         + (host_fallback_msg
+                                ? std::string(host_fallback_msg)
+                                : std::string("decode: AIE2 (NPU1) detected, running fused AVX-512 Q4NX host decode")));
             return true;
         }
         header_print("FLM", std::string(engine_name) + ": xclbins_aie2 overlays not available in "
