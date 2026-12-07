@@ -68,9 +68,9 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
     P.o.sync_to_device();
     std::fill(P.residual.begin(), P.residual.end(), 0);
 
+    prefetch_embed_tokens(ids, static_cast<size_t>(n));
     for (int t = 0; t < n; t++) {
-        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
-        std::memcpy(&P.residual[(size_t)(r0 + t) * D], u16p(embedding.w.data()) + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
+        copy_embed_row(ids[t], &P.residual[(size_t)(r0 + t) * D]);
     }
     uint16_t* res = &P.residual[(size_t)r0 * D];                 // residual rows of the new tokens
 

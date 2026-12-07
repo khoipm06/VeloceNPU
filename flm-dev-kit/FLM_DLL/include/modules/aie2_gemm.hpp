@@ -366,13 +366,15 @@ public:
 
 #if FLM_AIE2_HAS_XRT
     /// \brief Initialize overlays from `overlay_dir` sharing an existing `xrt::device*`.
-    /// Optional `max_k` / `max_n` hints skip oversized overlays to conserve amdxdna hw_context slots.
+    /// Optional `max_k` / `max_n` hints skip oversized overlays and `max_overlays` caps the count
+    /// loaded to conserve amdxdna hw_context slots (6 per device on AIE2).
     /// Returns true if at least the mandatory universal base tile (`128x512x512`) loaded.
     bool init(xrt::device* shared_device,
               const std::string& overlay_dir,
               bool verbose = false,
               int max_k = 0,
-              int max_n = 0) {
+              int max_n = 0,
+              int max_overlays = 0) {
         std::lock_guard<std::mutex> lock(mtx_);
         shapes_.clear();
         overlays_.clear();
@@ -384,6 +386,9 @@ public:
 
         const auto catalog = select_overlays_for_dims(max_k, max_n);
         for (size_t i = 0; i < catalog.size(); ++i) {
+            if (max_overlays > 0 && static_cast<int>(shapes_.size()) >= max_overlays) {
+                break;
+            }
             const auto& shape = catalog[i];
             const std::string stem = overlay_stem(shape);
             const std::filesystem::path xclbin_p = std::filesystem::path(overlay_dir) / (stem + ".xclbin");
@@ -754,7 +759,7 @@ private:
     std::vector<float> accum_buf_;
 #else
     template <typename DeviceT>
-    bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0) {
+    bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0, int = 0) {
         return false;
     }
 

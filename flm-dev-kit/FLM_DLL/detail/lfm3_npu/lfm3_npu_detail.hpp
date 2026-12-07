@@ -60,17 +60,14 @@ struct lfm3_npu::Impl {
     void attention_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n, int pos0);
     void ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n);
 
-    // ---- NPU prefill stages ----
+    // ---- NPU prefill & AIE2 decode stages ----
     std::unique_ptr<lfm3_prefill_ctx> pctx;  ///< null: everything runs on the host
-    std::unique_ptr<flm::aie2::GemmEngine> aie2_gemm; ///< non-null on AIE2 (NPU1): 16-core BF16->FP32 GEMM prefill
-    int aie2_prefill_min = 96;               ///< minimum prefill chunk length to dispatch to AIE2 GEMM
-    bool aie2_verify = false;                ///< LFM3_VERIFY=1: compare every AIE2 projection against host reference
-    bool aie2_profile = false;               ///< LFM3_PROFILE=1: print AIE2 NPU timing and effective GFLOP/s
-    double aie2_worst_cosine = 1.0;          ///< lowest cosine similarity observed across verified projections
-    uint64_t aie2_verified_count = 0;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner; ///< non-null on AIE2 (NPU1): GEMM prefill + Q4NX L=1 decode
     void linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag);
     void linear_proj_min(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n,
                          const char* tag, int min_tokens);
+    void linear_proj_bo(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const flm::aie2::Q4MvWeightBo& bo, uint64_t w_off,
+                        const uint16_t* x, int ldx, int n, const char* tag);
     void dense_bf16_proj(uint16_t* y, int ldy, const uint16_t* W, int out_dim, int in_dim,
                          const uint16_t* x, int ldx, int n, const char* tag, int min_tokens);
     flm::lfm3::Lfm3VisionEncoder vision_encoder;
@@ -149,11 +146,33 @@ struct lfm3_npu::Impl {
     bool dump_done = false;                 ///< LFM3_DUMP_DIR: only the first call is dumped
 
     std::vector<lfm3_layer_weights> layers;
-    Embedding embedding;
+    Embedding embedding;                     ///< fallback heap embedding when mmap fails
+    flm::q4nx::MappedEmbedding mapped_embedding; ///< zero-copy read-only mmap of model.token_embd.weight
     buffer<bf16> final_norm;                ///< model.embedding_norm
-    bytes lm_head_blob;                     ///< tied embedding as a Q4_1 matrix, plain q4nx block order
-    lfm3_cpu::qmat lm_head;                 ///< view of lm_head_blob
+    bytes lm_head_blob;                     ///< tied embedding as a Q4_1 matrix (plain q4nx block order when not in lm_head_bo)
+    flm::aie2::Q4MvWeightBo lm_head_bo;     ///< persistent vblocks=2 Q4_1 BO on AIE2 for zero-copy L=1 lm_head
+    lfm3_cpu::qmat lm_head;                 ///< view of lm_head_bo or lm_head_blob
     bool weights_loaded = false;
+
+    inline void copy_embed_row(int id, uint16_t* dst) const {
+        if (mapped_embedding.valid()) {
+            if (!mapped_embedding.lookup(id, dst)) {
+                throw std::runtime_error("lfm3_npu: token id out of range");
+            }
+            return;
+        }
+        if (id < 0 || static_cast<uint32_t>(id) >= desc.vocab_size) {
+            throw std::runtime_error("lfm3_npu: token id out of range");
+        }
+        std::memcpy(dst, lfm3_cpu::u16p(embedding.w.data()) + static_cast<size_t>(id) * desc.D,
+                    static_cast<size_t>(desc.D) * sizeof(uint16_t));
+    }
+
+    inline void prefetch_embed_tokens(const int* ids, size_t n) const {
+        if (mapped_embedding.valid()) {
+            mapped_embedding.prefetch_tokens(ids, n);
+        }
+    }
 
     // per-layer state: attention layers hold K and V rows (post-RoPE) in the four-band device layout
     // [K heads 0..h/2-1 | K heads h/2..h-1 | V first half | V second half], each MAX_L rows; conv layers the last K-1 conv inputs
@@ -164,6 +183,14 @@ struct lfm3_npu::Impl {
     bool ckpt_valid = false;
     int ckpt_ctx = 0;
     std::vector<buffer<bf16>> conv_ckpt;
+
+    // Reusable per-pass host scratch buffers to avoid per-token heap allocations during decode.
+    struct HostScratch {
+        std::vector<uint16_t> emb_x, x, h, mix, last;
+        std::vector<uint16_t> ffn_a, ffn_b;
+        std::vector<uint16_t> conv_bcx, conv_y, conv_all;
+        std::vector<uint16_t> attn_q, attn_k, attn_v, attn_g, attn_o;
+    } scratch;
 
     static constexpr int CHUNK = 256;       ///< tokens per host pass
 };

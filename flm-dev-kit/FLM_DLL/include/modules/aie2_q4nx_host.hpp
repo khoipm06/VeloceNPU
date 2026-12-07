@@ -50,10 +50,32 @@
 #include "utils/kv_rows_state.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "modules/aie2_gemm.hpp"
+#include "modules/aie2_q4mv.hpp"
 #endif
 
 namespace flm {
 namespace q4nx {
+
+/// \brief Hint Linux THP (`MADV_HUGEPAGE`) on large host weight buffers so CPU reads avoid 4 KB TLB thrashing.
+inline void advise_hugepage(void* ptr, size_t bytes) noexcept {
+#if !defined(_WIN32) && defined(MADV_HUGEPAGE)
+    if (!ptr || bytes < (2ull * 1024ull * 1024ull)) {
+        return;
+    }
+    const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    if (ps == 0) return;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t aligned = (addr + ps - 1u) & ~(ps - 1u);
+    if (aligned >= addr + bytes) return;
+    const size_t rem = (addr + bytes - aligned) & ~(ps - 1u);
+    if (rem >= (2ull * 1024ull * 1024ull)) {
+        (void)madvise(reinterpret_cast<void*>(aligned), rem, MADV_HUGEPAGE);
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
 
 /// \brief Zero-copy read-only file-backed BF16 token embedding table.
 /// Maps `[vocab_size, d_model]` directly from the model file so untouched vocabulary rows
@@ -112,17 +134,31 @@ public:
         return true;
     }
 
-    /// \brief Batch-prefetch pages for a prompt's token IDs before copying rows.
+    /// \brief Batch-prefetch pages for a prompt's token IDs in ascending file order before copying rows.
     void prefetch_tokens(const int* tokens, size_t count) const noexcept {
         if (!valid() || !tokens || count == 0) {
             return;
         }
         const size_t row_bytes = static_cast<size_t>(d_model_) * sizeof(uint16_t);
-        for (size_t i = 0; i < count; ++i) {
-            const int tok = tokens[i];
+        if (count == 1) {
+            const int tok = tokens[0];
             if (tok >= 0 && tok < vocab_size_) {
                 map_.will_need(static_cast<size_t>(tok) * row_bytes, row_bytes);
             }
+            return;
+        }
+        std::vector<int> uniq;
+        uniq.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const int tok = tokens[i];
+            if (tok >= 0 && tok < vocab_size_) {
+                uniq.push_back(tok);
+            }
+        }
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        for (int tok : uniq) {
+            map_.will_need(static_cast<size_t>(tok) * row_bytes, row_bytes);
         }
     }
 
@@ -1137,7 +1173,9 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused_range(uint16_t* y, const qmat& W, c
     const float* xr = xf.data();
     const float* gs = x_gsum.data();
 
-    if (W.vblocks == 2 && num_rb >= 2) {
+    // Paired vblocks=2 dpbf16_ps shines on Q4_0 (no mins registers -> zero ZMM spills, ~40 GB/s);
+    // on Q4_1, single-rb dpbf16_ps avoids register pressure from the 4 extra mins vectors.
+    if (W.vblocks == 2 && num_rb >= 2 && (!use_bf16 || W.is_signed)) {
         const int n_pairs = num_rb / 2;
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
         for (int p = 0; p < n_pairs; p++) {
@@ -1209,7 +1247,9 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused_f32_range(float* y_f32, const qmat&
     const float* xr = xf.data();
     const float* gs = x_gsum.data();
 
-    if (W.vblocks == 2 && num_rb >= 2) {
+    // Paired vblocks=2 dpbf16_ps shines on Q4_0 (no mins registers -> zero ZMM spills, ~40 GB/s);
+    // on Q4_1, single-rb dpbf16_ps avoids register pressure from the 4 extra mins vectors.
+    if (W.vblocks == 2 && num_rb >= 2 && (!use_bf16 || W.is_signed)) {
         const int n_pairs = num_rb / 2;
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
         for (int p = 0; p < n_pairs; p++) {
@@ -1563,7 +1603,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused_range(uint16_t* out, const q
         }
     };
 
-    if (W_up.vblocks == 2 && W_gate.vblocks == 2 && num_rb >= 2) {
+    if (W_up.vblocks == 2 && W_gate.vblocks == 2 && num_rb >= 2 && (!use_bf16 || (W_up.is_signed && W_gate.is_signed))) {
         const int n_pairs = num_rb / 2;
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
         for (int p = 0; p < n_pairs; p++) {
@@ -2022,57 +2062,158 @@ inline int host_kv_write(const hybrid_engine_state& st, Caches& kv_caches, const
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Unified 16-core AIE2 linear-projection runner for Q4NX engines
+// Unified AIE2 linear-projection runner (16-core BF16 GEMM prefill + 14-core Q4NX L=1 hybrid/NPU decode)
 // ---------------------------------------------------------------------------------------------------------------
 
 class Aie2LinearRunner {
 public:
+    enum class DecodeMode { Hybrid, Npu, Cpu };
+
+    ~Aie2LinearRunner() { flush_decode_profile(engine_name_.c_str()); }
+
     bool init(npu_xclbin_manager* npu,
               const std::string& exec_path,
               const char* engine_name,
               int default_prefill_min = 96,
               int max_k = 0,
               int max_n = 0,
-              const char* host_fallback_msg = nullptr) {
+              const char* host_fallback_msg = nullptr,
+              bool enable_decode_npu = true,
+              bool force_host_prefill = false) {
+        engine_name_ = engine_name ? engine_name : "aie2";
         prefill_min_ = std::max(1, default_prefill_min);
-        std::string mode = "aie2";
-        if (const char* e = std::getenv("FLM_AIE2_PREFILL")) mode = e;
+        std::string prefill_mode = force_host_prefill ? "host" : "aie2";
+        if (const char* e = std::getenv("FLM_AIE2_PREFILL")) prefill_mode = e;
         if (const char* e = std::getenv("FLM_AIE2_PREFILL_MIN")) {
             prefill_min_ = std::max(1, std::atoi(e));
         }
         if (const char* e = std::getenv("FLM_AIE2_VERIFY")) verify_ = (std::atoi(e) != 0);
         if (const char* e = std::getenv("FLM_AIE2_PROFILE")) profile_ = (std::atoi(e) != 0);
 
-        if (mode == "host" || !npu) {
-            header_print("FLM", std::string(engine_name) + ": running prefill and decode on host CPU (FLM_AIE2_PREFILL=host)");
+        decode_mode_ = enable_decode_npu ? DecodeMode::Hybrid : DecodeMode::Cpu;
+        if (enable_decode_npu) {
+            if (const char* e = std::getenv("FLM_AIE2_DECODE")) {
+                const std::string dm(e);
+                if (dm == "cpu" || dm == "host") decode_mode_ = DecodeMode::Cpu;
+                else if (dm == "npu") decode_mode_ = DecodeMode::Npu;
+                else if (dm == "hybrid") decode_mode_ = DecodeMode::Hybrid;
+            }
+        }
+        if (const char* e = std::getenv("FLM_AIE2_DECODE_MIN_MB")) {
+            decode_min_mb_ = std::max(0.0, std::atof(e));
+        }
+        if (const char* e = std::getenv("FLM_AIE2_DECODE_NPU_RATIO")) {
+            decode_npu_ratio_ = std::clamp(std::atof(e), 0.0, 1.0);
+        }
+        decode_verify_ = verify_;
+        if (const char* e = std::getenv("FLM_AIE2_DECODE_VERIFY")) decode_verify_ = (std::atoi(e) != 0);
+        decode_profile_ = profile_;
+        if (const char* e = std::getenv("FLM_AIE2_DECODE_PROFILE")) decode_profile_ = (std::atoi(e) != 0);
+
+        if (!npu) {
+            header_print("FLM", engine_name_ + ": no NPU device, running prefill and decode on host CPU");
             return false;
         }
+
         const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        if (eng->init(npu->get_device(), overlay_dir, profile_, max_k, max_n)) {
-            engine_ = std::move(eng);
-            header_print("FLM", std::string(engine_name) + " prefill: AIE2 16-core BF16->FP32 GEMM ("
-                         + std::to_string(engine_->overlay_count()) + " overlays, min_tokens="
-                         + std::to_string(prefill_min_) + ")");
-            header_print("FLM", std::string(engine_name) + " "
+
+        // Allocate the single dynamic Q4NX L=1 decode context FIRST (1 hw_context slot) so co-loaded
+        // engines retain both prefill and decode acceleration within the 6-hw_context AIE2 limit.
+        if (enable_decode_npu && decode_mode_ != DecodeMode::Cpu) {
+            auto mv = std::make_unique<flm::aie2::Q4MatvecEngine>();
+            if (mv->init(npu->get_device(), overlay_dir, profile_ || decode_profile_)) {
+                q4mv_ = std::move(mv);
+            }
+        }
+
+        if (prefill_mode == "host") {
+            header_print("FLM", engine_name_ + " prefill: running on host CPU (FLM_AIE2_PREFILL=host)");
+        } else {
+            auto eng = std::make_unique<flm::aie2::GemmEngine>();
+            // Cap chat prefill overlays to 4 when Q4MV is active (4 + 1 = 5 <= 6) so a co-loaded
+            // embedding engine can always claim the 6th hw_context slot regardless of load order.
+            const int max_gemm_overlays = (q4mv_ && q4mv_->ready()) ? 4 : 0;
+            if (eng->init(npu->get_device(), overlay_dir, profile_, max_k, max_n, max_gemm_overlays)) {
+                engine_ = std::move(eng);
+                header_print("FLM", engine_name_ + " prefill: AIE2 16-core BF16->FP32 GEMM ("
+                             + std::to_string(engine_->overlay_count()) + " overlays, min_tokens="
+                             + std::to_string(prefill_min_) + ")");
+            } else {
+                header_print("FLM", engine_name_ + ": xclbins_aie2 overlays not available in "
+                             + overlay_dir + ", running prefill on host");
+            }
+        }
+
+        if (q4mv_ && q4mv_->ready()) {
+            const char* mode_str = (decode_mode_ == DecodeMode::Npu) ? "npu" : "hybrid";
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "decode: AIE2 4-col 14-core Q4NX %s (min_mb=%.1f, npu_ratio=%.2f)",
+                          mode_str, decode_min_mb_, decode_npu_ratio_);
+            header_print("FLM", engine_name_ + " " + std::string(buf));
+        } else {
+            header_print("FLM", engine_name_ + " "
                          + (host_fallback_msg
                                 ? std::string(host_fallback_msg)
                                 : std::string("decode: AIE2 (NPU1) detected, running fused AVX-512 Q4NX host decode")));
-            return true;
         }
-        header_print("FLM", std::string(engine_name) + ": xclbins_aie2 overlays not available in "
-                     + overlay_dir + ", running prefill on host");
-        return false;
+        return ready() || decode_ready();
     }
 
+    void set_prefill_min(int min_tokens) { prefill_min_ = std::max(1, min_tokens); }
+    void set_verify(bool v) { verify_ = v; decode_verify_ = decode_verify_ || v; }
+    void set_profile(bool p) { profile_ = p; decode_profile_ = decode_profile_ || p; }
+
     bool ready() const { return engine_ && engine_->ready(); }
+    bool decode_ready() const { return q4mv_ && q4mv_->ready() && decode_mode_ != DecodeMode::Cpu; }
+    DecodeMode decode_mode() const { return decode_mode_; }
+    int prefill_min() const { return prefill_min_; }
+    bool verify_enabled() const { return verify_; }
+    bool profile_enabled() const { return profile_; }
+    bool decode_verify_enabled() const { return decode_verify_; }
+    bool decode_profile_enabled() const { return decode_profile_; }
+    double worst_cosine() const { return worst_cosine_; }
+    uint64_t verified_count() const { return verified_count_; }
+    flm::aie2::GemmEngine* gemm_engine() { return engine_.get(); }
+    flm::aie2::Q4MatvecEngine* q4mv_engine() { return q4mv_.get(); }
+
+    flm::aie2::Q4MvWeightBo alloc_weight_bo(size_t bytes) {
+        if (!decode_ready()) return flm::aie2::Q4MvWeightBo{};
+        return q4mv_->alloc_weight_bo(bytes);
+    }
 
     void begin_prefill() {
+        flush_decode_profile(engine_name_.c_str());
         prefill_t0_ = std::chrono::steady_clock::now();
         worst_cosine_ = 1.0;
         verified_count_ = 0;
         if (engine_ && engine_->ready()) {
             engine_->reset_stats();
+        }
+    }
+
+    void flush_decode_profile(const char* engine_name) {
+        if (!q4mv_ || !q4mv_->ready()) return;
+        const auto st = q4mv_->stats();
+        if (decode_verify_ && decode_verified_count_ > 0) {
+            std::fprintf(stderr, "[%s-aie2-decode-verify] projections=%llu worst_cosine=%.8f\n",
+                         engine_name,
+                         static_cast<unsigned long long>(decode_verified_count_),
+                         decode_worst_cosine_);
+            decode_verified_count_ = 0;
+            decode_worst_cosine_ = 1.0;
+        }
+        if (decode_profile_ && st.calls > 0) {
+            const double mb = static_cast<double>(st.total_bytes) / (1024.0 * 1024.0);
+            const double gbps = st.total_ms > 0.0 ? (static_cast<double>(st.total_bytes) / (st.total_ms * 1e-3) / 1e9) : 0.0;
+            std::fprintf(stderr,
+                         "[%s-aie2-decode-profile] q4mv_calls=%llu dispatches=%llu npu_mb=%.1f "
+                         "npu_ms=%.1f (wait=%.1f) eff_bw=%.2f GB/s\n",
+                         engine_name,
+                         static_cast<unsigned long long>(st.calls),
+                         static_cast<unsigned long long>(st.dispatches),
+                         mb, st.total_ms, st.wait_ms, gbps);
+            q4mv_->reset_stats();
         }
     }
 
@@ -2099,8 +2240,10 @@ public:
         }
     }
 
-    void linear(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int n, const char* tag) {
-        if (engine_ && engine_->ready() && n >= prefill_min_ &&
+    void linear(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int n,
+                const char* tag, int min_tokens_override = -1) {
+        const int min_tok = (min_tokens_override > 0) ? min_tokens_override : prefill_min_;
+        if (engine_ && engine_->ready() && n >= min_tok &&
             (W.rows % QB_ROWS) == 0 && (W.cols % QB_COLS) == 0 &&
             engine_->supports_dims(n, W.cols, W.rows)) {
             const bool ok = engine_->gemm_bf16_tiled(
@@ -2152,6 +2295,119 @@ public:
         matmul(y, ldy, W, x, ldx, n);
     }
 
+    /// \brief Single-token Q4NX matvec (BF16 output) using persistent BO on AIE2 (Hybrid / NPU / CPU).
+    void linear_vec_bo(uint16_t* y,
+                       const qmat& W,
+                       const flm::aie2::Q4MvWeightBo& bo,
+                       uint64_t w_off,
+                       const uint16_t* x,
+                       const char* tag) {
+        bool ran_npu = false;
+        if (decode_ready() && bo.valid() && W.vblocks == 2 && W.slice_rb == 0 &&
+            flm::aie2::q4mv_supports_shape(W.rows, W.cols)) {
+            if (decode_mode_ == DecodeMode::Npu) {
+                ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
+            } else if (decode_mode_ == DecodeMode::Hybrid) {
+                const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
+                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup);
+                if (npu_rows == W.rows) {
+                    ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
+                } else if (npu_rows > 0) {
+                    flm::aie2::Q4MatvecEngine::AsyncOp op;
+                    if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
+                        matmul_vec_fused_range(y, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
+                        if (q4mv_->finish_async_bf16(op, y)) {
+                            ran_npu = true;
+                        } else {
+                            // NPU failed mid-op: complete lower rows on CPU cleanly.
+                            matmul_vec_fused_range(y, W, x, 0, npu_rows / QB_ROWS);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ran_npu) {
+            matmul_vec_fused(y, W, x);
+            return;
+        }
+        if (decode_verify_) {
+            verify_decode_bf16(y, W, x, tag);
+        }
+    }
+
+    /// \brief Single-token Q4NX matvec (FP32 output) using persistent BO on AIE2 (Hybrid / NPU / CPU).
+    void linear_vec_f32_bo(float* y_f32,
+                           const qmat& W,
+                           const flm::aie2::Q4MvWeightBo& bo,
+                           uint64_t w_off,
+                           const uint16_t* x,
+                           const char* tag) {
+        bool ran_npu = false;
+        if (decode_ready() && bo.valid() && W.vblocks == 2 && W.slice_rb == 0 &&
+            flm::aie2::q4mv_supports_shape(W.rows, W.cols)) {
+            if (decode_mode_ == DecodeMode::Npu) {
+                ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
+            } else if (decode_mode_ == DecodeMode::Hybrid) {
+                const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
+                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup);
+                if (npu_rows == W.rows) {
+                    ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
+                } else if (npu_rows > 0) {
+                    flm::aie2::Q4MatvecEngine::AsyncOp op;
+                    if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
+                        matmul_vec_fused_f32_range(y_f32, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
+                        if (q4mv_->finish_async(op, y_f32)) {
+                            ran_npu = true;
+                        } else {
+                            matmul_vec_fused_f32_range(y_f32, W, x, 0, npu_rows / QB_ROWS);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ran_npu) {
+            matmul_vec_fused_f32_range(y_f32, W, x, 0, W.rows / QB_ROWS);
+            return;
+        }
+        if (decode_verify_) {
+            std::vector<float> ref(static_cast<size_t>(W.rows));
+            matmul_vec_fused_f32_range(ref.data(), W, x, 0, W.rows / QB_ROWS);
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            for (int i = 0; i < W.rows; ++i) {
+                const double a = y_f32[i], b = ref[i];
+                dot += a * b; na += a * a; nb += b * b;
+                max_abs = std::max(max_abs, std::fabs(a - b));
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
+            decode_verified_count_++;
+            if (cos < 0.9999 || decode_profile_) {
+                std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f\n",
+                             tag, W.rows, W.cols, cos, max_abs);
+            }
+        }
+    }
+
+    /// \brief Unified projection: routes L=1 through persistent-BO Q4MatvecEngine and L>1 through GemmEngine.
+    void linear_bo(uint16_t* y,
+                   int ldy,
+                   const qmat& W,
+                   const flm::aie2::Q4MvWeightBo& bo,
+                   uint64_t w_off,
+                   const uint16_t* x,
+                   int ldx,
+                   int n,
+                   const char* tag,
+                   int min_tokens_override = -1) {
+        if (n == 1 && !(engine_ && engine_->ready() && 1 >= ((min_tokens_override > 0) ? min_tokens_override : prefill_min_))) {
+            linear_vec_bo(y, W, bo, w_off, x, tag);
+            return;
+        }
+        linear(y, ldy, W, x, ldx, n, tag, min_tokens_override);
+    }
+
     /// SwiGLU MLP up+gate projection: out = bf16(bf16(silu(bf16(x @ W_gate^T))) * bf16(x @ W_up^T)).
     /// Uses single-pass fused AVX-512 matmul_vec_swiglu_fused when decoding a single token on host,
     /// and dispatches to 16-core AIE2 GemmEngine during prefill.
@@ -2167,11 +2423,103 @@ public:
         swiglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
     }
 
+    /// \brief Hybrid/NPU/CPU SwiGLU MLP projection reading interleaved `[up_slice, gate_slice]` pairs
+    /// directly from a persistent `host_only` XRT BO at `upgate_off` during `L = 1` decode.
+    void linear_swiglu_bo(uint16_t* out,
+                          uint16_t* up_scratch,
+                          const qmat& W_up,
+                          const qmat& W_gate,
+                          const flm::aie2::Q4MvWeightBo& bo,
+                          uint64_t upgate_off,
+                          int slice_rows,
+                          const uint16_t* x,
+                          int D,
+                          int I,
+                          int n) {
+        const bool use_prefill_gemm = engine_ && engine_->ready() && n >= prefill_min_;
+        if (n != 1 || use_prefill_gemm) {
+            linear_swiglu(out, up_scratch, W_up, W_gate, x, D, I, n);
+            return;
+        }
+        const int pair_rows = 2 * slice_rows;
+        bool ran_npu = false;
+        if (decode_ready() && bo.valid() && W_up.vblocks == 2 && W_gate.vblocks == 2 &&
+            W_up.is_signed == W_gate.is_signed && slice_rows > 0 && (I % slice_rows) == 0 &&
+            (pair_rows % flm::aie2::kQ4MvRowGroup) == 0 &&
+            flm::aie2::q4mv_supports_shape(2 * I, D)) {
+            int npu_total_rows = 0;
+            if (decode_mode_ == DecodeMode::Npu) {
+                npu_total_rows = 2 * I;
+            } else if (decode_mode_ == DecodeMode::Hybrid) {
+                npu_total_rows = flm::aie2::compute_hybrid_npu_rows(
+                    2 * I, D, decode_npu_ratio_, decode_min_mb_, pair_rows);
+            }
+            if (npu_total_rows > 0 && (npu_total_rows % pair_rows) == 0) {
+                const int npu_slices = npu_total_rows / pair_rows;
+                const int npu_out_rows = npu_slices * slice_rows;
+                if (static_cast<int>(swiglu_npu_f32_.size()) < npu_total_rows) {
+                    swiglu_npu_f32_.resize(static_cast<size_t>(npu_total_rows));
+                }
+                if (npu_total_rows == 2 * I) {
+                    ran_npu = q4mv_->matvec_f32(bo, upgate_off, 2 * I, D, W_up.is_signed, x, swiglu_npu_f32_.data());
+                } else {
+                    flm::aie2::Q4MatvecEngine::AsyncOp op;
+                    if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
+                        matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, npu_out_rows / QB_ROWS, I / QB_ROWS);
+                        if (q4mv_->finish_async(op, swiglu_npu_f32_.data())) {
+                            ran_npu = true;
+                        } else {
+                            matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, 0, npu_out_rows / QB_ROWS);
+                            return;
+                        }
+                    }
+                }
+                if (ran_npu) {
+                    for (int s = 0; s < npu_slices; ++s) {
+                        const float* u_f = swiglu_npu_f32_.data() + static_cast<size_t>(2 * s) * slice_rows;
+                        const float* g_f = u_f + slice_rows;
+                        uint16_t* dst = out + static_cast<size_t>(s) * slice_rows;
+                        for (int r = 0; r < slice_rows; ++r) {
+                            const uint16_t gb = f2bf(g_f[r]);
+                            const uint16_t ub = f2bf(u_f[r]);
+                            const uint16_t sv = f2bf(siluf(bf2f(gb)));
+                            dst[r] = f2bf(bf2f(sv) * bf2f(ub));
+                        }
+                    }
+                }
+            }
+        }
+        if (!ran_npu) {
+            matmul_vec_swiglu_fused(out, W_up, W_gate, x);
+            return;
+        }
+        if (decode_verify_) {
+            std::vector<uint16_t> ref(static_cast<size_t>(I));
+            matmul_vec_swiglu_fused(ref.data(), W_up, W_gate, x);
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            for (int i = 0; i < I; ++i) {
+                const double a = static_cast<double>(bf2f(out[i]));
+                const double b = static_cast<double>(bf2f(ref[i]));
+                dot += a * b; na += a * a; nb += b * b;
+                max_abs = std::max(max_abs, std::fabs(a - b));
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
+            decode_verified_count_++;
+            if (cos < 0.9999 || decode_profile_) {
+                std::fprintf(stderr, "[aie2-decode-verify] ffn_swiglu %dx%d: cosine=%.8f max_abs=%.6f\n",
+                             I, D, cos, max_abs);
+            }
+        }
+    }
+
     /// Dense BF16 linear projection: Y[M, N] = bf16(X[M, K] @ W[N, K]^T).
     /// Dispatches to 16-core AIE2 GemmEngine when M >= prefill_min_, with optional FP32 cosine verification.
     void linear_bf16(uint16_t* y, int ldy, const uint16_t* w, int ldw,
-                     const uint16_t* x, int ldx, int M, int K, int N, const char* tag) {
-        if (engine_ && engine_->ready() && M >= prefill_min_ && engine_->supports_dims(M, K, N)) {
+                     const uint16_t* x, int ldx, int M, int K, int N,
+                     const char* tag, int min_tokens_override = -1) {
+        const int min_tok = (min_tokens_override > 0) ? min_tokens_override : prefill_min_;
+        if (engine_ && engine_->ready() && M >= min_tok && engine_->supports_dims(M, K, N)) {
             if (engine_->gemm_bf16(M, K, N, x, ldx, w, ldw, y, ldy)) {
                 if (verify_) {
                     std::vector<uint16_t> ref(static_cast<size_t>(M) * static_cast<size_t>(N));
@@ -2208,13 +2556,42 @@ public:
     }
 
 private:
+    void verify_decode_bf16(const uint16_t* y, const qmat& W, const uint16_t* x, const char* tag) {
+        std::vector<uint16_t> ref(static_cast<size_t>(W.rows));
+        matmul_vec_fused(ref.data(), W, x);
+        double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+        for (int i = 0; i < W.rows; ++i) {
+            const double a = static_cast<double>(bf2f(y[i]));
+            const double b = static_cast<double>(bf2f(ref[i]));
+            dot += a * b; na += a * a; nb += b * b;
+            max_abs = std::max(max_abs, std::fabs(a - b));
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
+        decode_verified_count_++;
+        if (cos < 0.9999 || decode_profile_) {
+            std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f\n",
+                         tag, W.rows, W.cols, cos, max_abs);
+        }
+    }
+
+    std::string engine_name_ = "aie2";
     std::unique_ptr<flm::aie2::GemmEngine> engine_;
+    std::unique_ptr<flm::aie2::Q4MatvecEngine> q4mv_;
     int prefill_min_ = 96;
+    DecodeMode decode_mode_ = DecodeMode::Hybrid;
+    double decode_min_mb_ = 14.0;
+    double decode_npu_ratio_ = 0.42;
     bool verify_ = false;
     bool profile_ = false;
+    bool decode_verify_ = false;
+    bool decode_profile_ = false;
     double worst_cosine_ = 1.0;
     uint64_t verified_count_ = 0;
+    double decode_worst_cosine_ = 1.0;
+    uint64_t decode_verified_count_ = 0;
     std::chrono::steady_clock::time_point prefill_t0_{};
+    std::vector<float> swiglu_npu_f32_;
 };
 #endif
 

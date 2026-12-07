@@ -188,7 +188,17 @@ public:
     std::vector<uint16_t> proj_linear_2_bias; // [text_D]
 
 #ifndef FLM_Q4NX_HOST_STANDALONE
-    static void load_bf16_vec(Q4NX& q4nx, std::vector<uint16_t>& dst, const std::string& name, size_t expected) {
+    static void load_bf16_vec(Q4NX& q4nx, std::vector<uint16_t>& dst, const std::string& name, size_t expected,
+                              const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
+        if (mmap_reader && mmap_reader->valid()) {
+            const auto* s = mmap_reader->view(name);
+            if (!s || s->dtype != "BF16" || s->byte_size != expected * sizeof(uint16_t)) {
+                throw std::runtime_error("lfm3_vision: tensor " + name + " dtype/size mismatch");
+            }
+            dst.resize(expected);
+            std::memcpy(dst.data(), s->data, s->byte_size);
+            return;
+        }
         bytes raw;
         const std::string dt = q4nx.load_weights(raw, name);
         if (dt != "BF16" || raw.size() != expected * sizeof(uint16_t)) {
@@ -198,7 +208,29 @@ public:
         std::memcpy(dst.data(), raw.data(), raw.size());
     }
 
-    static void load_flex(Q4NX& q4nx, FlexWeight& dst, const std::string& name, int rows, int cols) {
+    static void load_flex(Q4NX& q4nx, FlexWeight& dst, const std::string& name, int rows, int cols,
+                          const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
+        if (mmap_reader && mmap_reader->valid()) {
+            const auto* s = mmap_reader->view(name);
+            if (!s) {
+                throw std::runtime_error("lfm3_vision: missing tensor " + name);
+            }
+            if (s->dtype == "Q4NX") {
+                std::vector<uint8_t> data(s->byte_size);
+                std::memcpy(data.data(), s->data, s->byte_size);
+                dst.set_q4nx(rows, cols, std::move(data), true);
+            } else if (s->dtype == "BF16") {
+                if (s->byte_size != static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(uint16_t)) {
+                    throw std::runtime_error("lfm3_vision: BF16 size mismatch for " + name);
+                }
+                std::vector<uint16_t> data(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+                std::memcpy(data.data(), s->data, s->byte_size);
+                dst.set_bf16(rows, cols, std::move(data));
+            } else {
+                throw std::runtime_error("lfm3_vision: unsupported dtype " + s->dtype + " for " + name);
+            }
+            return;
+        }
         bytes raw;
         const std::string dt = q4nx.load_weights(raw, name);
         if (dt == "Q4NX") {
@@ -256,9 +288,13 @@ public:
         }
     }
 
-    bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size) {
+    bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size,
+                  const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
         loaded = false;
-        if (!q4nx.has_tensor("vision_tower.patchifier.weight")) {
+        const bool has_root = (mmap_reader && mmap_reader->valid())
+                                  ? mmap_reader->has_tensor("vision_tower.patchifier.weight")
+                                  : q4nx.has_tensor("vision_tower.patchifier.weight");
+        if (!has_root) {
             return false;
         }
         parse_config(root_cfg, text_hidden_size);
@@ -269,41 +305,41 @@ public:
         const int DK = cfg.num_key_value_heads * DH;
         const int K = cfg.conv_kernel_size;
 
-        load_flex(q4nx, patchifier, "vision_tower.patchifier.weight", D, cfg.patch_dim());
-        load_bf16_vec(q4nx, embedding_norm, "vision_tower.embedding_norm.weight", static_cast<size_t>(D));
+        load_flex(q4nx, patchifier, "vision_tower.patchifier.weight", D, cfg.patch_dim(), mmap_reader);
+        load_bf16_vec(q4nx, embedding_norm, "vision_tower.embedding_norm.weight", static_cast<size_t>(D), mmap_reader);
 
         layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             auto& lw = layers[static_cast<size_t>(i)];
             const std::string p = "vision_tower.layers." + std::to_string(i) + ".";
             lw.is_attention = cfg.is_attention_layer[static_cast<size_t>(i)];
-            load_bf16_vec(q4nx, lw.operator_norm, p + "operator_norm.weight", static_cast<size_t>(D));
-            load_bf16_vec(q4nx, lw.ffn_norm, p + "ffn_norm.weight", static_cast<size_t>(D));
-            load_flex(q4nx, lw.w1, p + "feed_forward.w1.weight", I, D);
-            load_flex(q4nx, lw.w3, p + "feed_forward.w3.weight", I, D);
-            load_flex(q4nx, lw.w2, p + "feed_forward.w2.weight", D, I);
+            load_bf16_vec(q4nx, lw.operator_norm, p + "operator_norm.weight", static_cast<size_t>(D), mmap_reader);
+            load_bf16_vec(q4nx, lw.ffn_norm, p + "ffn_norm.weight", static_cast<size_t>(D), mmap_reader);
+            load_flex(q4nx, lw.w1, p + "feed_forward.w1.weight", I, D, mmap_reader);
+            load_flex(q4nx, lw.w3, p + "feed_forward.w3.weight", I, D, mmap_reader);
+            load_flex(q4nx, lw.w2, p + "feed_forward.w2.weight", D, I, mmap_reader);
             if (lw.is_attention) {
-                load_flex(q4nx, lw.q_proj, p + "self_attn.q_proj.weight", D, D);
-                load_flex(q4nx, lw.k_proj, p + "self_attn.k_proj.weight", DK, D);
-                load_flex(q4nx, lw.v_proj, p + "self_attn.v_proj.weight", DK, D);
-                load_flex(q4nx, lw.out_proj, p + "self_attn.out_proj.weight", D, D);
-                load_bf16_vec(q4nx, lw.q_layernorm, p + "self_attn.q_layernorm.weight", static_cast<size_t>(DH));
-                load_bf16_vec(q4nx, lw.k_layernorm, p + "self_attn.k_layernorm.weight", static_cast<size_t>(DH));
+                load_flex(q4nx, lw.q_proj, p + "self_attn.q_proj.weight", D, D, mmap_reader);
+                load_flex(q4nx, lw.k_proj, p + "self_attn.k_proj.weight", DK, D, mmap_reader);
+                load_flex(q4nx, lw.v_proj, p + "self_attn.v_proj.weight", DK, D, mmap_reader);
+                load_flex(q4nx, lw.out_proj, p + "self_attn.out_proj.weight", D, D, mmap_reader);
+                load_bf16_vec(q4nx, lw.q_layernorm, p + "self_attn.q_layernorm.weight", static_cast<size_t>(DH), mmap_reader);
+                load_bf16_vec(q4nx, lw.k_layernorm, p + "self_attn.k_layernorm.weight", static_cast<size_t>(DH), mmap_reader);
             } else {
-                load_flex(q4nx, lw.conv_in, p + "conv.in_proj.weight", 3 * D, D);
-                load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D);
+                load_flex(q4nx, lw.conv_in, p + "conv.in_proj.weight", 3 * D, D, mmap_reader);
+                load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D, mmap_reader);
                 load_bf16_vec(q4nx, lw.spatial_conv, p + "conv.spatial_conv.weight",
-                              static_cast<size_t>(D) * static_cast<size_t>(K) * static_cast<size_t>(K));
+                              static_cast<size_t>(D) * static_cast<size_t>(K) * static_cast<size_t>(K), mmap_reader);
             }
         }
 
         const int merge_in = D * cfg.downsample_factor * cfg.downsample_factor;
-        load_bf16_vec(q4nx, proj_ln_weight, "multi_modal_projector.layer_norm.weight", static_cast<size_t>(D));
-        load_bf16_vec(q4nx, proj_ln_bias, "multi_modal_projector.layer_norm.bias", static_cast<size_t>(D));
-        load_flex(q4nx, proj_linear_1, "multi_modal_projector.linear_1.weight", cfg.projector_hidden_size, merge_in);
-        load_bf16_vec(q4nx, proj_linear_1_bias, "multi_modal_projector.linear_1.bias", static_cast<size_t>(cfg.projector_hidden_size));
-        load_flex(q4nx, proj_linear_2, "multi_modal_projector.linear_2.weight", cfg.text_hidden_size, cfg.projector_hidden_size);
-        load_bf16_vec(q4nx, proj_linear_2_bias, "multi_modal_projector.linear_2.bias", static_cast<size_t>(cfg.text_hidden_size));
+        load_bf16_vec(q4nx, proj_ln_weight, "multi_modal_projector.layer_norm.weight", static_cast<size_t>(D), mmap_reader);
+        load_bf16_vec(q4nx, proj_ln_bias, "multi_modal_projector.layer_norm.bias", static_cast<size_t>(D), mmap_reader);
+        load_flex(q4nx, proj_linear_1, "multi_modal_projector.linear_1.weight", cfg.projector_hidden_size, merge_in, mmap_reader);
+        load_bf16_vec(q4nx, proj_linear_1_bias, "multi_modal_projector.linear_1.bias", static_cast<size_t>(cfg.projector_hidden_size), mmap_reader);
+        load_flex(q4nx, proj_linear_2, "multi_modal_projector.linear_2.weight", cfg.text_hidden_size, cfg.projector_hidden_size, mmap_reader);
+        load_bf16_vec(q4nx, proj_linear_2_bias, "multi_modal_projector.linear_2.bias", static_cast<size_t>(cfg.text_hidden_size), mmap_reader);
 
         loaded = true;
         return true;

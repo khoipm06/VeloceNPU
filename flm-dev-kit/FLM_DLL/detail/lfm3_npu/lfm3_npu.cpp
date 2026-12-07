@@ -85,43 +85,39 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         this->MAX_L = m;
     }
 
-    // NPU prefill stages: LFM3_PREFILL = host | aie2 | mm | mm+attn | mm+attn+swa (default: auto by device generation)
+    // NPU prefill & AIE2 decode stages: LFM3_PREFILL = host | aie2 | mm | mm+attn | mm+attn+swa
     if (npu_instance) {
         const bool is_aie2 = (npu_instance->get_device_gen() == npu_device::device_npu1);
         std::string mode = is_aie2 ? "aie2" : "mm+attn+swa";
         if (const char* e = std::getenv("LFM3_PREFILL")) mode = e;
+        int lfm3_prefill_min_override = -1;
         if (const char* e = std::getenv("LFM3_PREFILL_MIN")) {
             npu_prefill_min = std::atoi(e);
-            aie2_prefill_min = std::max(1, std::atoi(e));
+            lfm3_prefill_min_override = std::max(1, std::atoi(e));
         }
-        if (const char* e = std::getenv("LFM3_VERIFY")) aie2_verify = (std::atoi(e) != 0);
-        if (const char* e = std::getenv("LFM3_PROFILE")) aie2_profile = (std::atoi(e) != 0);
+        const bool lfm3_verify = (std::getenv("LFM3_VERIFY") && std::atoi(std::getenv("LFM3_VERIFY")) != 0);
+        const bool lfm3_profile = (std::getenv("LFM3_PROFILE") && std::atoi(std::getenv("LFM3_PROFILE")) != 0);
 
-        if (mode != "host") {
-            if (is_aie2 || mode == "aie2") {
-                const std::string aie2_dir = flm::aie2::resolve_overlay_dir(config.exec_path);
-                auto eng = std::make_unique<flm::aie2::GemmEngine>();
-                if (eng->init(npu_instance->get_device(), aie2_dir, aie2_profile)) {
-                    aie2_gemm = std::move(eng);
-                    header_print("FLM", "lfm3 prefill: AIE2 16-core BF16->FP32 GEMM (" +
-                                 std::to_string(aie2_gemm->overlay_count()) + " overlays, min_tokens=" +
-                                 std::to_string(aie2_prefill_min) + ")");
-                } else {
-                    header_print("FLM", "lfm3: xclbins_aie2 overlays not available in " + aie2_dir + ", running prefill on the host");
-                }
+        if (is_aie2 || mode == "aie2") {
+            aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+            aie2_runner->init(npu_instance, config.exec_path, "lfm3",
+                              lfm3_prefill_min_override > 0 ? lfm3_prefill_min_override : 96,
+                              0, 0, nullptr, true, mode == "host");
+            if (lfm3_prefill_min_override > 0) aie2_runner->set_prefill_min(lfm3_prefill_min_override);
+            if (lfm3_verify) aie2_runner->set_verify(true);
+            if (lfm3_profile) aie2_runner->set_profile(true);
+        } else if (mode != "host") {
+            const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+            bool present = true;
+            for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
+                present = present && std::filesystem::exists(utils::path_join(dir, f));
+            if (!present) {
+                header_print("FLM", "lfm3: mm/dequant/attn xclbins not found in " + dir + ", running prefill on the host");
             } else {
-                const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-                bool present = true;
-                for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
-                    present = present && std::filesystem::exists(utils::path_join(dir, f));
-                if (!present) {
-                    header_print("FLM", "lfm3: mm/dequant/attn xclbins not found in " + dir + ", running prefill on the host");
-                } else {
-                    pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L);
-                    stage_attn_full = mode.find("attn") != std::string::npos;
-                    stage_attn_swa = mode.find("swa") != std::string::npos;
-                    header_print("FLM", "lfm3 prefill stages: mm" + std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
-                }
+                pctx = std::make_unique<lfm3_prefill_ctx>(npu_instance, &desc, config, this->MAX_L);
+                stage_attn_full = mode.find("attn") != std::string::npos;
+                stage_attn_swa = mode.find("swa") != std::string::npos;
+                header_print("FLM", "lfm3 prefill stages: mm" + std::string(stage_attn_full ? "+attn" : "") + std::string(stage_attn_swa ? "+swa" : ""));
             }
         }
     }
@@ -150,70 +146,213 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         h = buffer<bf16>((size_t)(desc.conv_kernel - 1) * desc.D);
         h.memset((bf16)0.0f);
     }
-    embedding = Embedding(desc.vocab_size, desc.D);
 }
 
 lfm3_npu::Impl::~Impl() = default;
 
 void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
     const int D = desc.D, I = desc.intermediate_size, DQ = desc.DQ, DK = desc.DK;
-    this->embedding.init_weights(&q4nx, "model.token_embd");
-    lfm3_load_bf16(q4nx, final_norm, "model.embedding_norm.weight", D);
-    // the tied embedding is stored a second time as a real Q4_1 matrix (unsigned nibbles, non-zero mins), plain block order
-    q4nx.load_weights(lm_head_blob, "lm_head.weight");
-    lm_head.base = reinterpret_cast<const uint8_t*>(lm_head_blob.data());
-    lm_head.rows = desc.vocab_size;
-    lm_head.cols = D;
-    lm_head.is_signed = false;
-    lm_head.vblocks = 1;
-    if (lm_head_blob.size() != lm_head.bytes()) throw std::runtime_error("lfm3: lm_head.weight has the wrong size");
+    const std::string q4nx_path = utils::path_join(config.model_path, "model.q4nx");
+    flm::q4nx::MappedQ4nxReader reader;
+    const bool use_mmap = reader.open(q4nx_path);
 
+    // Zero-copy mmap of model.token_embd.weight avoids copying 524 MB into anonymous RAM on startup.
+    bool emb_mapped = false;
+    if (use_mmap) {
+        emb_mapped = reader.open_embedding("model.token_embd.weight", static_cast<int>(desc.vocab_size), D, mapped_embedding);
+    }
+    if (!emb_mapped) {
+        embedding = Embedding(static_cast<int>(desc.vocab_size), D);
+        this->embedding.init_weights(&q4nx, "model.token_embd");
+    }
+
+    if (use_mmap) {
+        lfm3_load_bf16_raw(reader, final_norm, "model.embedding_norm.weight", D);
+    } else {
+        lfm3_load_bf16(q4nx, final_norm, "model.embedding_norm.weight", D);
+    }
+
+    // Load tied lm_head (Q4_1 unsigned). On AIE2 with Q4MatvecEngine active, reorder directly into a
+    // persistent vblocks=2 host_only XRT BO (skipping lm_head_blob duplication); on AIE2P / host-only,
+    // preserve plain vblocks=1 lm_head_blob expected by build_decode_weights().
+    const size_t lm_want = lfm3_desc::qbytes(desc.vocab_size, D);
+    const bool use_aie2_bo = aie2_runner && aie2_runner->decode_ready() && !proj_on_device();
+    if (use_aie2_bo && !decode_npu) {
+        lm_head_bo = aie2_runner->alloc_weight_bo(lm_want);
+    }
+    if (lm_head_bo.valid()) {
+        const uint8_t* lm_src = nullptr;
+        bytes lm_tmp;
+        if (use_mmap) {
+            const auto* s = reader.view("lm_head.weight");
+            if (!s || s->byte_size != lm_want) throw std::runtime_error("lfm3: lm_head.weight has the wrong size");
+            lm_src = s->data;
+        } else {
+            q4nx.load_weights(lm_tmp, "lm_head.weight");
+            if (lm_tmp.size() != lm_want) throw std::runtime_error("lfm3: lm_head.weight has the wrong size");
+            lm_src = reinterpret_cast<const uint8_t*>(lm_tmp.data());
+        }
+        const int cbs = D / QB_COLS;
+        const size_t rbs = desc.vocab_size / QB_ROWS;
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (long rpair = 0; rpair < static_cast<long>(rbs / 2); rpair++) {
+            const size_t r = static_cast<size_t>(rpair) * 2;
+            uint8_t* dst_pair = lm_head_bo.ptr + static_cast<size_t>(rpair) * static_cast<size_t>(cbs) * 2 * QB_BYTES;
+            for (int c = 0; c < cbs; c++) {
+                std::memcpy(dst_pair + static_cast<size_t>(c) * 2 * QB_BYTES,
+                            lm_src + (r * static_cast<size_t>(cbs) + static_cast<size_t>(c)) * QB_BYTES, QB_BYTES);
+                std::memcpy(dst_pair + (static_cast<size_t>(c) * 2 + 1) * QB_BYTES,
+                            lm_src + ((r + 1) * static_cast<size_t>(cbs) + static_cast<size_t>(c)) * QB_BYTES, QB_BYTES);
+            }
+        }
+        lm_head_bo.sync_to_device();
+        lm_head.base = lm_head_bo.ptr;
+        lm_head.rows = static_cast<int>(desc.vocab_size);
+        lm_head.cols = D;
+        lm_head.is_signed = false;
+        lm_head.vblocks = 2;
+    } else {
+        if (use_mmap) {
+            const auto* s = reader.view("lm_head.weight");
+            if (!s || s->byte_size != lm_want) throw std::runtime_error("lfm3: lm_head.weight has the wrong size");
+            lm_head_blob = bytes(lm_want);
+            flm::q4nx::advise_hugepage(lm_head_blob.data(), lm_want);
+            std::memcpy(lm_head_blob.data(), s->data, lm_want);
+        } else {
+            q4nx.load_weights(lm_head_blob, "lm_head.weight");
+            if (lm_head_blob.size() != lm_want) throw std::runtime_error("lfm3: lm_head.weight has the wrong size");
+            flm::q4nx::advise_hugepage(lm_head_blob.data(), lm_head_blob.size());
+        }
+        lm_head.base = reinterpret_cast<const uint8_t*>(lm_head_blob.data());
+        lm_head.rows = static_cast<int>(desc.vocab_size);
+        lm_head.cols = D;
+        lm_head.is_signed = false;
+        lm_head.vblocks = 1;
+    }
+
+    // Allocate per-layer projection buffers (persistent host_only BO on AIE2, else alloc_proj) upfront.
+    const size_t pbytes = desc.proj_bytes();
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
         lfm3_layer_weights& w = layers[i];
-        const std::string n = "model.layers." + std::to_string(i) + ".";
-        lfm3_load_bf16(q4nx, w.operator_norm, n + "operator_norm.weight", D);
-        lfm3_load_bf16(q4nx, w.post_operator_norm, n + "post_operator_norm.weight", D);
-        lfm3_load_bf16(q4nx, w.ffn_norm, n + "ffn_norm.weight", D);
-        lfm3_load_bf16(q4nx, w.post_ffn_norm, n + "post_ffn_norm.weight", D);
-
-        w.proj = this->alloc_proj(desc.proj_bytes());
-        uint8_t* proj = reinterpret_cast<uint8_t*>(w.proj.data());
-        const size_t cap = w.proj.size();
-        // FFN: up (w3) and gate (w1) as one interleaved band, then down (w2)
-        lfm3_load_up_gate(q4nx, desc, proj + desc.upgate_off(), n + "feed_forward.w3.weight", n + "feed_forward.w1.weight");
-        lfm3_load_into(q4nx, proj + desc.down_off(), cap - desc.down_off(), n + "feed_forward.w2.weight", D, I);
-        const size_t slice = desc.up_gate_slice_bytes();
-        for (int g = 0; g < 2; g++) {                      // g = 0: up, 1: gate
-            lfm3_cpu::qmat& m = g == 0 ? w.w3 : w.w1;
-            m = lfm3_view(w.proj, desc.upgate_off() + (size_t)g * slice, I, D);
-            m.slice_rb = lfm3_desc::UP_GATE_SLICE_ROWS / lfm3_cpu::QB_ROWS;
-            m.slice_stride = 2 * slice;
+        if (use_aie2_bo) {
+            w.proj_bo = aie2_runner->alloc_weight_bo(pbytes);
         }
-        w.w2 = lfm3_view(w.proj, desc.down_off(), D, I);
-
-        if (w.is_attn()) {
-            lfm3_load_into(q4nx, proj + desc.q_off(), cap - desc.q_off(), n + "self_attn.q_proj.weight", DQ, D);
-            lfm3_load_into(q4nx, proj + desc.k_off(), cap - desc.k_off(), n + "self_attn.k_proj.weight", DK, D);
-            lfm3_load_into(q4nx, proj + desc.v_off(), cap - desc.v_off(), n + "self_attn.v_proj.weight", DK, D);
-            lfm3_load_into(q4nx, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "self_attn.o_proj.weight", D, DQ);
-            w.q_proj = lfm3_view(w.proj, desc.q_off(), DQ, D);
-            w.k_proj = lfm3_view(w.proj, desc.k_off(), DK, D);
-            w.v_proj = lfm3_view(w.proj, desc.v_off(), DK, D);
-            w.o_proj = lfm3_view(w.proj, desc.slot1_off(), D, DQ);
-            lfm3_load_bf16(q4nx, w.q_norm, n + "self_attn.q_norm.weight", desc.DH);
-            lfm3_load_bf16(q4nx, w.k_norm, n + "self_attn.k_norm.weight", desc.DH);
-            lfm3_load_bf16(q4nx, w.gate_proj, n + "self_attn.gate_proj.weight", (size_t)desc.num_heads * D);
-        } else {
-            lfm3_load_into(q4nx, proj + desc.slot0_off(), cap, n + "conv.in_proj.weight", 3 * D, D);
-            lfm3_load_into(q4nx, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "conv.out_proj.weight", D, D);
-            w.conv_in = lfm3_view(w.proj, desc.slot0_off(), 3 * D, D);
-            w.conv_out = lfm3_view(w.proj, desc.slot1_off(), D, D);
-            lfm3_load_bf16(q4nx, w.conv_taps, n + "conv.conv.weight", (size_t)D * desc.conv_kernel);
+        if (!w.proj_bo.valid()) {
+            w.proj = this->alloc_proj(pbytes);
+            if (!proj_on_device()) {
+                flm::q4nx::advise_hugepage(w.proj.data(), pbytes);
+            }
         }
-        this->sync_proj(w.proj);
     }
-    const bool has_vis = vision_encoder.try_load(q4nx, config._json_config, D);
-    const bool has_aud = audio_encoder.try_load(q4nx, config._json_config, D);
+
+    if (use_mmap) {
+        std::mutex err_mtx;
+        std::string first_err;
+        #pragma omp parallel for num_threads(host_threads()) schedule(dynamic, 1)
+        for (int li = 0; li < static_cast<int>(desc.num_hidden_layers); li++) {
+            try {
+                const uint32_t i = static_cast<uint32_t>(li);
+                lfm3_layer_weights& w = layers[i];
+                const std::string n = "model.layers." + std::to_string(i) + ".";
+                lfm3_load_bf16_raw(reader, w.operator_norm, n + "operator_norm.weight", D);
+                lfm3_load_bf16_raw(reader, w.post_operator_norm, n + "post_operator_norm.weight", D);
+                lfm3_load_bf16_raw(reader, w.ffn_norm, n + "ffn_norm.weight", D);
+                lfm3_load_bf16_raw(reader, w.post_ffn_norm, n + "post_ffn_norm.weight", D);
+
+                uint8_t* proj = w.proj_bo.valid() ? w.proj_bo.ptr : reinterpret_cast<uint8_t*>(w.proj.data());
+                const size_t cap = w.proj_bo.valid() ? w.proj_bo.bytes : w.proj.size();
+                lfm3_load_up_gate_raw(reader, desc, proj + desc.upgate_off(),
+                                      n + "feed_forward.w3.weight", n + "feed_forward.w1.weight");
+                lfm3_load_into_raw(reader, proj + desc.down_off(), cap - desc.down_off(),
+                                   n + "feed_forward.w2.weight", D, I);
+                const size_t slice = desc.up_gate_slice_bytes();
+                for (int g = 0; g < 2; g++) {
+                    lfm3_cpu::qmat& m = g == 0 ? w.w3 : w.w1;
+                    m = lfm3_view_ptr(proj, desc.upgate_off() + static_cast<size_t>(g) * slice, I, D);
+                    m.slice_rb = lfm3_desc::UP_GATE_SLICE_ROWS / lfm3_cpu::QB_ROWS;
+                    m.slice_stride = 2 * slice;
+                }
+                w.w2 = lfm3_view_ptr(proj, desc.down_off(), D, I);
+
+                if (w.is_attn()) {
+                    lfm3_load_into_raw(reader, proj + desc.q_off(), cap - desc.q_off(), n + "self_attn.q_proj.weight", DQ, D);
+                    lfm3_load_into_raw(reader, proj + desc.k_off(), cap - desc.k_off(), n + "self_attn.k_proj.weight", DK, D);
+                    lfm3_load_into_raw(reader, proj + desc.v_off(), cap - desc.v_off(), n + "self_attn.v_proj.weight", DK, D);
+                    lfm3_load_into_raw(reader, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "self_attn.o_proj.weight", D, DQ);
+                    w.q_proj = lfm3_view_ptr(proj, desc.q_off(), DQ, D);
+                    w.k_proj = lfm3_view_ptr(proj, desc.k_off(), DK, D);
+                    w.v_proj = lfm3_view_ptr(proj, desc.v_off(), DK, D);
+                    w.o_proj = lfm3_view_ptr(proj, desc.slot1_off(), D, DQ);
+                    lfm3_load_bf16_raw(reader, w.q_norm, n + "self_attn.q_norm.weight", desc.DH);
+                    lfm3_load_bf16_raw(reader, w.k_norm, n + "self_attn.k_norm.weight", desc.DH);
+                    lfm3_load_bf16_raw(reader, w.gate_proj, n + "self_attn.gate_proj.weight", static_cast<size_t>(desc.num_heads) * D);
+                } else {
+                    lfm3_load_into_raw(reader, proj + desc.slot0_off(), cap, n + "conv.in_proj.weight", 3 * D, D);
+                    lfm3_load_into_raw(reader, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "conv.out_proj.weight", D, D);
+                    w.conv_in = lfm3_view_ptr(proj, desc.slot0_off(), 3 * D, D);
+                    w.conv_out = lfm3_view_ptr(proj, desc.slot1_off(), D, D);
+                    lfm3_load_bf16_raw(reader, w.conv_taps, n + "conv.conv.weight", static_cast<size_t>(D) * desc.conv_kernel);
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (first_err.empty()) first_err = e.what();
+            }
+        }
+        if (!first_err.empty()) throw std::runtime_error(first_err);
+        for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
+            if (layers[i].proj_bo.valid()) layers[i].proj_bo.sync_to_device();
+            else this->sync_proj(layers[i].proj);
+        }
+    } else {
+        for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
+            lfm3_layer_weights& w = layers[i];
+            const std::string n = "model.layers." + std::to_string(i) + ".";
+            lfm3_load_bf16(q4nx, w.operator_norm, n + "operator_norm.weight", D);
+            lfm3_load_bf16(q4nx, w.post_operator_norm, n + "post_operator_norm.weight", D);
+            lfm3_load_bf16(q4nx, w.ffn_norm, n + "ffn_norm.weight", D);
+            lfm3_load_bf16(q4nx, w.post_ffn_norm, n + "post_ffn_norm.weight", D);
+
+            uint8_t* proj = w.proj_bo.valid() ? w.proj_bo.ptr : reinterpret_cast<uint8_t*>(w.proj.data());
+            const size_t cap = w.proj_bo.valid() ? w.proj_bo.bytes : w.proj.size();
+            lfm3_load_up_gate(q4nx, desc, proj + desc.upgate_off(), n + "feed_forward.w3.weight", n + "feed_forward.w1.weight");
+            lfm3_load_into(q4nx, proj + desc.down_off(), cap - desc.down_off(), n + "feed_forward.w2.weight", D, I);
+            const size_t slice = desc.up_gate_slice_bytes();
+            for (int g = 0; g < 2; g++) {
+                lfm3_cpu::qmat& m = g == 0 ? w.w3 : w.w1;
+                m = lfm3_view_ptr(proj, desc.upgate_off() + static_cast<size_t>(g) * slice, I, D);
+                m.slice_rb = lfm3_desc::UP_GATE_SLICE_ROWS / lfm3_cpu::QB_ROWS;
+                m.slice_stride = 2 * slice;
+            }
+            w.w2 = lfm3_view_ptr(proj, desc.down_off(), D, I);
+
+            if (w.is_attn()) {
+                lfm3_load_into(q4nx, proj + desc.q_off(), cap - desc.q_off(), n + "self_attn.q_proj.weight", DQ, D);
+                lfm3_load_into(q4nx, proj + desc.k_off(), cap - desc.k_off(), n + "self_attn.k_proj.weight", DK, D);
+                lfm3_load_into(q4nx, proj + desc.v_off(), cap - desc.v_off(), n + "self_attn.v_proj.weight", DK, D);
+                lfm3_load_into(q4nx, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "self_attn.o_proj.weight", D, DQ);
+                w.q_proj = lfm3_view_ptr(proj, desc.q_off(), DQ, D);
+                w.k_proj = lfm3_view_ptr(proj, desc.k_off(), DK, D);
+                w.v_proj = lfm3_view_ptr(proj, desc.v_off(), DK, D);
+                w.o_proj = lfm3_view_ptr(proj, desc.slot1_off(), D, DQ);
+                lfm3_load_bf16(q4nx, w.q_norm, n + "self_attn.q_norm.weight", desc.DH);
+                lfm3_load_bf16(q4nx, w.k_norm, n + "self_attn.k_norm.weight", desc.DH);
+                lfm3_load_bf16(q4nx, w.gate_proj, n + "self_attn.gate_proj.weight", static_cast<size_t>(desc.num_heads) * D);
+            } else {
+                lfm3_load_into(q4nx, proj + desc.slot0_off(), cap, n + "conv.in_proj.weight", 3 * D, D);
+                lfm3_load_into(q4nx, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "conv.out_proj.weight", D, D);
+                w.conv_in = lfm3_view_ptr(proj, desc.slot0_off(), 3 * D, D);
+                w.conv_out = lfm3_view_ptr(proj, desc.slot1_off(), D, D);
+                lfm3_load_bf16(q4nx, w.conv_taps, n + "conv.conv.weight", static_cast<size_t>(D) * desc.conv_kernel);
+            }
+            if (w.proj_bo.valid()) w.proj_bo.sync_to_device();
+            else this->sync_proj(w.proj);
+        }
+    }
+
+    const flm::q4nx::MappedQ4nxReader* mm_reader = use_mmap ? &reader : nullptr;
+    const bool has_vis = vision_encoder.try_load(q4nx, config._json_config, D, mm_reader);
+    const bool has_aud = audio_encoder.try_load(q4nx, config._json_config, D, mm_reader);
+    reader.close();
     if (has_vis) {
         header_print("FLM", "lfm3 vision encoder loaded (" +
                      std::to_string(vision_encoder.cfg.num_hidden_layers) + " layers, D=" +
@@ -235,100 +374,65 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
 // ---------------------------------------------------------------------------------------------------------------
 
 void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag) {
-    linear_proj_min(y, ldy, W, x, ldx, n, tag, aie2_prefill_min);
+    if (aie2_runner) {
+        aie2_runner->linear(y, ldy, W, x, ldx, n, tag);
+        return;
+    }
+    matmul(y, ldy, W, x, ldx, n);
 }
 
 void lfm3_npu::Impl::linear_proj_min(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n,
                                      const char* tag, int min_tokens) {
-    if (aie2_gemm && aie2_gemm->ready() && n >= min_tokens &&
-        (W.rows % QB_ROWS) == 0 && (W.cols % QB_COLS) == 0 &&
-        aie2_gemm->supports_dims(n, W.cols, W.rows)) {
-        const bool ok = aie2_gemm->gemm_bf16_tiled(
-            n, W.cols, W.rows, x, ldx, y, ldy,
-            flm::aie2::TileBFillerStrided([&W](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
-                dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride);
-            }));
-        if (ok) {
-            if (aie2_verify) {
-                std::vector<uint16_t> ref((size_t)n * (size_t)W.rows);
-                matmul(ref.data(), W.rows, W, x, ldx, n);
-                double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
-                for (int r = 0; r < n; r++) {
-                    for (int c = 0; c < W.rows; c++) {
-                        const double a = (double)bf2f(y[(size_t)r * ldy + c]);
-                        const double b = (double)bf2f(ref[(size_t)r * W.rows + c]);
-                        dot += a * b;
-                        na += a * a;
-                        nb += b * b;
-                        max_abs = std::max(max_abs, std::fabs(a - b));
-                    }
-                }
-                const double cos = dot / (std::sqrt(na * nb) + 1e-30);
-                aie2_worst_cosine = std::min(aie2_worst_cosine, cos);
-                aie2_verified_count++;
-                if (cos < 0.9999 || aie2_profile) {
-                    std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
-                                 tag, n, W.cols, W.rows, cos, max_abs);
-                }
-            }
-            return;
-        }
+    if (aie2_runner) {
+        aie2_runner->linear(y, ldy, W, x, ldx, n, tag, min_tokens);
+        return;
+    }
+    matmul(y, ldy, W, x, ldx, n);
+}
+
+void lfm3_npu::Impl::linear_proj_bo(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const flm::aie2::Q4MvWeightBo& bo, uint64_t w_off,
+                                    const uint16_t* x, int ldx, int n, const char* tag) {
+    if (aie2_runner) {
+        aie2_runner->linear_bo(y, ldy, W, bo, w_off, x, ldx, n, tag);
+        return;
     }
     matmul(y, ldy, W, x, ldx, n);
 }
 
 void lfm3_npu::Impl::dense_bf16_proj(uint16_t* y, int ldy, const uint16_t* W, int out_dim, int in_dim,
                                      const uint16_t* x, int ldx, int n, const char* tag, int min_tokens) {
-    if (aie2_gemm && aie2_gemm->ready() && n >= min_tokens &&
-        aie2_gemm->supports_dims(n, in_dim, out_dim)) {
-        const bool ok = aie2_gemm->gemm_bf16(n, in_dim, out_dim, x, ldx, W, in_dim, y, ldy);
-        if (ok) {
-            if (aie2_verify) {
-                std::vector<uint16_t> ref((size_t)n * (size_t)out_dim);
-                flm::q4nx::dense_bf16_matmul(ref.data(), out_dim, W, in_dim, x, ldx, n, in_dim, out_dim);
-                double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
-                for (int r = 0; r < n; r++) {
-                    for (int c = 0; c < out_dim; c++) {
-                        const double a = (double)bf2f(y[(size_t)r * ldy + c]);
-                        const double b = (double)bf2f(ref[(size_t)r * out_dim + c]);
-                        dot += a * b;
-                        na += a * a;
-                        nb += b * b;
-                        max_abs = std::max(max_abs, std::fabs(a - b));
-                    }
-                }
-                const double cos = dot / (std::sqrt(na * nb) + 1e-30);
-                aie2_worst_cosine = std::min(aie2_worst_cosine, cos);
-                aie2_verified_count++;
-                if (cos < 0.9999 || aie2_profile) {
-                    std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
-                                 tag, n, in_dim, out_dim, cos, max_abs);
-                }
-            }
-            return;
-        }
+    if (aie2_runner) {
+        aie2_runner->linear_bf16(y, ldy, W, in_dim, x, ldx, n, in_dim, out_dim, tag, min_tokens);
+        return;
     }
     flm::q4nx::dense_bf16_matmul(y, ldy, W, in_dim, x, ldx, n, in_dim, out_dim);
 }
 
 void lfm3_npu::Impl::ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
     const int D = desc.D, I = desc.intermediate_size;
-    std::vector<uint16_t> a((size_t)n * I);
-    const bool use_npu = aie2_gemm && aie2_gemm->ready() && n >= aie2_prefill_min;
-    if (n == 1 && !use_npu) {
+    const size_t need = static_cast<size_t>(n) * I;
+    if (scratch.ffn_a.size() < need) scratch.ffn_a.resize(need);
+    auto& a = scratch.ffn_a;
+    if (aie2_runner) {
+        const bool need_scratch = (n > 1) || (aie2_runner->ready() && n >= aie2_runner->prefill_min());
+        if (need_scratch && scratch.ffn_b.size() < need) scratch.ffn_b.resize(need);
+        aie2_runner->linear_swiglu_bo(a.data(), need_scratch ? scratch.ffn_b.data() : nullptr,
+                                      w.w3, w.w1, w.proj_bo, desc.upgate_off(),
+                                      lfm3_desc::UP_GATE_SLICE_ROWS, h, D, I, n);
+    } else if (n == 1) {
         matmul_vec_swiglu_fused(a.data(), w.w3, w.w1, h);
     } else {
-        std::vector<uint16_t> b((size_t)n * I);
-        linear_proj(a.data(), I, w.w1, h, D, n, "w1");          // gate
-        linear_proj(b.data(), I, w.w3, h, D, n, "w3");          // up
-        // g = bf16( bf16(silu(a)) * b )
+        if (scratch.ffn_b.size() < need) scratch.ffn_b.resize(need);
+        auto& b = scratch.ffn_b;
+        linear_proj(a.data(), I, w.w1, h, D, n, "w1");
+        linear_proj(b.data(), I, w.w3, h, D, n, "w3");
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
-        for (long i = 0; i < (long)n * I; i++) {
+        for (long i = 0; i < static_cast<long>(n) * I; i++) {
             const uint16_t s = f2bf(siluf(bf2f(a[i])));
             a[i] = f2bf(bf2f(s) * bf2f(b[i]));
         }
     }
-    linear_proj(out, D, w.w2, a.data(), I, n, "w2");
+    linear_proj_bo(out, D, w.w2, w.proj_bo, desc.down_off(), a.data(), I, n, "w2");
 }
 
 /// conv block core on the host: bcx = in_proj output [n][3D] (B | C | x); writes y = C * conv(B * x) [n][D] and advances the history
@@ -337,7 +441,9 @@ void lfm3_npu::Impl::conv_core(int layer, const lfm3_layer_weights& w, const uin
     // all = [K-1 history rows][n rows of B*x]; output row t reads rows t .. t+K-1
     buffer<bf16>& hist = conv_hist[conv_index[layer]];
     const int H = K - 1;
-    std::vector<uint16_t> all((size_t)(H + n) * D);
+    const size_t all_need = static_cast<size_t>(H + n) * D;
+    if (scratch.conv_all.size() < all_need) scratch.conv_all.resize(all_need);
+    auto& all = scratch.conv_all;
     std::memcpy(all.data(), u16p(hist.data()), (size_t)H * D * sizeof(uint16_t));
     for (int t = 0; t < n; t++) {
         const uint16_t* row = &bcx[(size_t)t * 3 * D];
@@ -361,10 +467,13 @@ void lfm3_npu::Impl::conv_core(int layer, const lfm3_layer_weights& w, const uin
 
 void lfm3_npu::Impl::conv_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n) {
     const int D = desc.D;
-    std::vector<uint16_t> bcx((size_t)n * 3 * D), y((size_t)n * D);
-    linear_proj(bcx.data(), 3 * D, w.conv_in, h, D, n, "conv_in");
-    conv_core(layer, w, bcx.data(), y.data(), n);
-    linear_proj(out, D, w.conv_out, y.data(), D, n, "conv_out");
+    const size_t bcx_need = static_cast<size_t>(n) * 3 * D;
+    const size_t y_need = static_cast<size_t>(n) * D;
+    if (scratch.conv_bcx.size() < bcx_need) scratch.conv_bcx.resize(bcx_need);
+    if (scratch.conv_y.size() < y_need) scratch.conv_y.resize(y_need);
+    linear_proj_bo(scratch.conv_bcx.data(), 3 * D, w.conv_in, w.proj_bo, desc.slot0_off(), h, D, n, "conv_in");
+    conv_core(layer, w, scratch.conv_bcx.data(), scratch.conv_y.data(), n);
+    linear_proj_bo(out, D, w.conv_out, w.proj_bo, desc.slot1_off(), scratch.conv_y.data(), D, n, "conv_out");
 }
 
 /// q/k norm + RoPE for the n new tokens (q: [n][DQ], k: [n][DK], rows contiguous) and the K/V rows into the cache
@@ -543,37 +652,49 @@ void lfm3_npu::Impl::attn_host_core_emu(int layer, const lfm3_layer_weights& w, 
 
 void lfm3_npu::Impl::attention_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n, int pos0) {
     const int D = desc.D, nh = desc.num_heads, DQ = desc.DQ, DK = desc.DK;
-    std::vector<uint16_t> q((size_t)n * DQ), k((size_t)n * DK), v((size_t)n * DK), g((size_t)n * nh), o((size_t)n * DQ);
-    linear_proj(q.data(), DQ, w.q_proj, h, D, n, "q_proj");
-    linear_proj(k.data(), DK, w.k_proj, h, D, n, "k_proj");
-    linear_proj(v.data(), DK, w.v_proj, h, D, n, "v_proj");
+    const size_t q_need = static_cast<size_t>(n) * DQ;
+    const size_t k_need = static_cast<size_t>(n) * DK;
+    const size_t g_need = static_cast<size_t>(n) * nh;
+    if (scratch.attn_q.size() < q_need) scratch.attn_q.resize(q_need);
+    if (scratch.attn_k.size() < k_need) scratch.attn_k.resize(k_need);
+    if (scratch.attn_v.size() < k_need) scratch.attn_v.resize(k_need);
+    if (scratch.attn_g.size() < g_need) scratch.attn_g.resize(g_need);
+    if (scratch.attn_o.size() < q_need) scratch.attn_o.resize(q_need);
+    auto& q = scratch.attn_q;
+    auto& k = scratch.attn_k;
+    auto& v = scratch.attn_v;
+    auto& g = scratch.attn_g;
+    auto& o = scratch.attn_o;
+    linear_proj_bo(q.data(), DQ, w.q_proj, w.proj_bo, desc.q_off(), h, D, n, "q_proj");
+    linear_proj_bo(k.data(), DK, w.k_proj, w.proj_bo, desc.k_off(), h, D, n, "k_proj");
+    linear_proj_bo(v.data(), DK, w.v_proj, w.proj_bo, desc.v_off(), h, D, n, "v_proj");
     // accuracy study: LFM3_NOISE_QK / LFM3_NOISE_V = relative sigma of multiplicative noise on the q, k / v projections
     {
         static const float nqk = std::getenv("LFM3_NOISE_QK") ? (float)std::atof(std::getenv("LFM3_NOISE_QK")) : 0.0f;
         static const float nv = std::getenv("LFM3_NOISE_V") ? (float)std::atof(std::getenv("LFM3_NOISE_V")) : 0.0f;
-        auto noisy = [](std::vector<uint16_t>& x, float sigma, uint64_t seed) {
+        auto noisy = [](uint16_t* ptr, size_t cnt, float sigma, uint64_t seed) {
             uint64_t st = seed * 6364136223846793005ull + 1442695040888963407ull;
-            for (auto& e : x) {
+            for (size_t idx = 0; idx < cnt; ++idx) {
                 st = st * 6364136223846793005ull + 1442695040888963407ull;
                 const double u1 = ((st >> 11) + 1) * (1.0 / 9007199254740993.0);
                 st = st * 6364136223846793005ull + 1442695040888963407ull;
                 const double u2 = ((st >> 11) + 1) * (1.0 / 9007199254740993.0);
                 const double z = std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
-                e = f2bf(bf2f(e) * (1.0f + sigma * (float)z));
+                ptr[idx] = f2bf(bf2f(ptr[idx]) * (1.0f + sigma * (float)z));
             }
         };
         static uint64_t call = 0;
-        if (nqk > 0) { noisy(q, nqk, 7 + call); noisy(k, nqk, 1000003 + call); }
-        if (nv > 0) noisy(v, nv, 99991 + call);
+        if (nqk > 0) { noisy(q.data(), q_need, nqk, 7 + call); noisy(k.data(), k_need, nqk, 1000003 + call); }
+        if (nv > 0) noisy(v.data(), k_need, nv, 99991 + call);
         call++;
     }
     matmul_dense(g.data(), nh, u16p(w.gate_proj.data()), nh, D, h, D, n);
-    for (auto& x : g) x = f2bf(sigmoidf(bf2f(x)));          // gate = bf16(sigmoid(bf16(h . Wg)))
+    for (size_t gi = 0; gi < g_need; ++gi) g[gi] = f2bf(sigmoidf(bf2f(g[gi])));          // gate = bf16(sigmoid(bf16(h . Wg)))
     attn_norm_rope_cache(layer, w, q.data(), k.data(), v.data(), n, pos0);
     static const int emu = std::getenv("LFM3_ATTN_EMU") ? std::atoi(std::getenv("LFM3_ATTN_EMU")) : 0;
     if (emu) attn_host_core_emu(layer, w, q.data(), g.data(), o.data(), n, pos0, emu);
     else attn_host_core(layer, w, q.data(), g.data(), o.data(), n, pos0);
-    linear_proj(out, D, w.o_proj, o.data(), DQ, n, "o_proj");
+    linear_proj_bo(out, D, w.o_proj, w.proj_bo, desc.slot1_off(), o.data(), DQ, n, "o_proj");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -607,15 +728,21 @@ buffer<bf16> lfm3_npu::Impl::run_embeds(const uint16_t* embeds, int n, bool want
     kv_to_host();
     const int D = desc.D;
 
-    std::vector<uint16_t> x((size_t)n * D), h((size_t)n * D), mix((size_t)n * D);
-    std::memcpy(x.data(), embeds, (size_t)n * D * sizeof(uint16_t));
+    const size_t nd = static_cast<size_t>(n) * D;
+    if (scratch.x.size() < nd) scratch.x.resize(nd);
+    if (scratch.h.size() < nd) scratch.h.resize(nd);
+    if (scratch.mix.size() < nd) scratch.mix.resize(nd);
+    auto& x = scratch.x;
+    auto& h = scratch.h;
+    auto& mix = scratch.mix;
+    std::memcpy(x.data(), embeds, nd * sizeof(uint16_t));
     // LFM3_DUMP_DIR=<dir>: write the residual stream (bf16, n x D) after the embedding and after every layer, for the
     // first call only. Used to find the first layer that disagrees with the PyTorch reference.
     static const char* dump_dir = std::getenv("LFM3_DUMP_DIR");
     auto dump = [&](const std::string& name) {
         if (!dump_dir || dump_done) return;
         std::FILE* f = std::fopen((std::string(dump_dir) + "/" + name + ".bf16").c_str(), "wb");
-        if (f) { std::fwrite(x.data(), sizeof(uint16_t), x.size(), f); std::fclose(f); }
+        if (f) { std::fwrite(x.data(), sizeof(uint16_t), nd, f); std::fclose(f); }
     };
     dump("embed");
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
@@ -627,22 +754,27 @@ buffer<bf16> lfm3_npu::Impl::run_embeds(const uint16_t* embeds, int n, bool want
     note_context();
     if (!want_logits) return buffer<bf16>();
 
-    std::vector<uint16_t> last(D);
-    rms_norm_vec(last.data(), &x[(size_t)(n - 1) * D], u16p(final_norm.data()), D, desc.eps);
+    if (scratch.last.size() < static_cast<size_t>(D)) scratch.last.resize(static_cast<size_t>(D));
+    rms_norm_vec(scratch.last.data(), &x[static_cast<size_t>(n - 1) * D], u16p(final_norm.data()), D, desc.eps);
     buffer<bf16> logits(desc.vocab_size);
-    matmul(u16p(logits.data()), desc.vocab_size, lm_head, last.data(), D, 1);
+    if (aie2_runner) {
+        aie2_runner->linear_vec_bo(u16p(logits.data()), lm_head, lm_head_bo, 0, scratch.last.data(), "lm_head");
+    } else {
+        matmul(u16p(logits.data()), desc.vocab_size, lm_head, scratch.last.data(), D, 1);
+    }
     return logits;
 }
 
 buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
     if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
     const int D = desc.D;
-    std::vector<uint16_t> x((size_t)n * D);
+    prefetch_embed_tokens(ids, static_cast<size_t>(n));
+    const size_t nd = static_cast<size_t>(n) * D;
+    if (scratch.emb_x.size() < nd) scratch.emb_x.resize(nd);
     for (int t = 0; t < n; t++) {
-        if (ids[t] < 0 || (uint32_t)ids[t] >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
-        std::memcpy(&x[(size_t)t * D], u16p(embedding.w.data()) + (size_t)ids[t] * D, (size_t)D * sizeof(uint16_t));
+        copy_embed_row(ids[t], &scratch.emb_x[static_cast<size_t>(t) * D]);
     }
-    return run_embeds(x.data(), n, want_logits);
+    return run_embeds(scratch.emb_x.data(), n, want_logits);
 }
 
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
@@ -673,10 +805,8 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     if (!mm && pctx && (int)ids.size() >= npu_prefill_min) return prefill_npu(ids);
 
     const auto t_prefill = std::chrono::steady_clock::now();
-    if (aie2_gemm && aie2_gemm->ready()) {
-        aie2_gemm->reset_stats();
-        aie2_worst_cosine = 1.0;
-        aie2_verified_count = 0;
+    if (aie2_runner) {
+        aie2_runner->begin_prefill();
     }
 
     const int total = (int)ids.size();
@@ -698,7 +828,7 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
         }
 
         const int D = desc.D;
-        const int mm_min = std::min(aie2_prefill_min, 32);
+        const int mm_min = std::min(aie2_runner ? aie2_runner->prefill_min() : 96, 32);
         const flm::lfm3::Q4LinearFn q4_fn = [this, mm_min](uint16_t* y, int ldy, const flm::q4nx::qmat& W,
                                                             const uint16_t* x, int ldx, int n, const char* tag) {
             this->linear_proj_min(y, ldy, W, x, ldx, n, tag, mm_min);
@@ -756,6 +886,7 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
         }
 
         std::vector<uint16_t> x_all(static_cast<size_t>(total) * D);
+        prefetch_embed_tokens(ids.data(), static_cast<size_t>(total));
         int img_cursor = 0;
         int aud_cursor = 0;
         for (int t = 0; t < total; ++t) {
@@ -765,11 +896,7 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
             } else if (!mm->audios.empty() && ids[static_cast<size_t>(t)] == mm->audio_token_id) {
                 std::memcpy(dst, &aud_embeds[static_cast<size_t>(aud_cursor++) * D], static_cast<size_t>(D) * sizeof(uint16_t));
             } else {
-                const int id = ids[static_cast<size_t>(t)];
-                if (id < 0 || static_cast<uint32_t>(id) >= desc.vocab_size) {
-                    throw std::runtime_error("lfm3_npu: token id out of range");
-                }
-                std::memcpy(dst, u16p(embedding.w.data()) + static_cast<size_t>(id) * D, static_cast<size_t>(D) * sizeof(uint16_t));
+                copy_embed_row(ids[static_cast<size_t>(t)], dst);
             }
         }
 
@@ -788,13 +915,14 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
         }
     }
 
-    if (aie2_gemm && aie2_gemm->ready()) {
-        const auto st = aie2_gemm->stats_snapshot();
-        if (aie2_verify && aie2_verified_count > 0) {
+    if (aie2_runner && aie2_runner->ready()) {
+        const auto st = aie2_runner->gemm_engine()->stats_snapshot();
+        if (aie2_runner->verify_enabled() && aie2_runner->verified_count() > 0) {
             std::fprintf(stderr, "[aie2-verify] summary: projections=%llu worst_cosine=%.8f\n",
-                         static_cast<unsigned long long>(aie2_verified_count), aie2_worst_cosine);
+                         static_cast<unsigned long long>(aie2_runner->verified_count()),
+                         aie2_runner->worst_cosine());
         }
-        if (aie2_profile && st.calls > 0) {
+        if (aie2_runner->profile_enabled() && st.calls > 0) {
             const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill).count();
             const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
             std::fprintf(stderr,

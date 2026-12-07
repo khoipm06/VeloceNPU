@@ -16,7 +16,9 @@ using namespace lfm3_cpu;
 void lfm3_npu::Impl::init_decode() {
     if (!npu) return;
     if (npu->get_device_gen() == npu_device::device_npu1) {
-        header_print("FLM", "lfm3 decode: AIE2 (NPU1) detected, running single-token decode on the host");
+        if (!aie2_runner) {
+            header_print("FLM", "lfm3 decode: AIE2 (NPU1) detected, running single-token decode on the host");
+        }
         return;
     }
     // LFM3_DECODE: host | conv (conv layers + lm_head on the NPU, attention on the host) | full (default: attention too)
@@ -218,7 +220,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     static const bool verify_all = std::getenv("LFM3_VERIFY_ALL") != nullptr;   // print every layer, not only the first tokens
     const int D = desc.D;
     std::vector<uint16_t> x(D), h(D), mix(D), ref(D);
-    std::memcpy(x.data(), u16p(embedding.w.data()) + (size_t)id * D, (size_t)D * sizeof(uint16_t));
+    copy_embed_row(id, x.data());
     std::vector<uint16_t> rope_tab_store(2 * (size_t)desc.DH);
     uint16_t* rope_tab[2] = {rope_tab_store.data(), rope_tab_store.data() + desc.DH};               // cos|sin of this position per attention kind (full, sliding), filled on first use
     bool rope_valid[2] = {false, false};

@@ -152,15 +152,25 @@ public:
         }
     }
 
-    bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size) {
+    bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size,
+                  const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
         loaded = false;
-        if (!q4nx.has_tensor("audio_encoder.downsample.conv_in.weight")) {
+        const bool has_root = (mmap_reader && mmap_reader->valid())
+                                  ? mmap_reader->has_tensor("audio_encoder.downsample.conv_in.weight")
+                                  : q4nx.has_tensor("audio_encoder.downsample.conv_in.weight");
+        if (!has_root) {
             return false;
         }
         parse_config(root_cfg, text_hidden_size);
 
         // Read actual intermediate_size from tensor shape if present (guards against config mismatches).
-        if (q4nx.has_tensor("audio_encoder.lfm.layers.0.feed_forward.w1.weight")) {
+        if (mmap_reader && mmap_reader->valid()) {
+            if (const auto* s = mmap_reader->view("audio_encoder.lfm.layers.0.feed_forward.w1.weight")) {
+                if (s->shape.size() == 2 && s->shape[0] > 0) {
+                    cfg.intermediate_size = static_cast<int>(s->shape[0]);
+                }
+            }
+        } else if (q4nx.has_tensor("audio_encoder.lfm.layers.0.feed_forward.w1.weight")) {
             const auto meta = q4nx.get_tensor_metadata("audio_encoder.lfm.layers.0.feed_forward.w1.weight");
             if (meta.shape.size() == 2 && meta.shape[0] > 0) {
                 cfg.intermediate_size = static_cast<int>(meta.shape[0]);
@@ -175,50 +185,50 @@ public:
         const int K = cfg.conv_kernel_size;
         const int lin_out_in = (cfg.num_mel_bins / 8) * C;
 
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_in_w, "audio_encoder.downsample.conv_in.weight", static_cast<size_t>(C) * 9);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_in_b, "audio_encoder.downsample.conv_in.bias", static_cast<size_t>(C));
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_mid_w, "audio_encoder.downsample.conv_mid.weight", static_cast<size_t>(C) * 9);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_mid_b, "audio_encoder.downsample.conv_mid.bias", static_cast<size_t>(C));
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_mid_w, "audio_encoder.downsample.lin_mid.weight", static_cast<size_t>(C) * C);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_mid_b, "audio_encoder.downsample.lin_mid.bias", static_cast<size_t>(C));
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_end_w, "audio_encoder.downsample.conv_end.weight", static_cast<size_t>(C) * 9);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_end_b, "audio_encoder.downsample.conv_end.bias", static_cast<size_t>(C));
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_w, "audio_encoder.downsample.lin_end.weight", static_cast<size_t>(C) * C);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_b, "audio_encoder.downsample.lin_end.bias", static_cast<size_t>(C));
-        Lfm3VisionEncoder::load_flex(q4nx, ds_lin_out_w, "audio_encoder.downsample.lin_out.weight", D, lin_out_in);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_out_b, "audio_encoder.downsample.lin_out.bias", static_cast<size_t>(D));
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_in_w, "audio_encoder.downsample.conv_in.weight", static_cast<size_t>(C) * 9, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_in_b, "audio_encoder.downsample.conv_in.bias", static_cast<size_t>(C), mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_mid_w, "audio_encoder.downsample.conv_mid.weight", static_cast<size_t>(C) * 9, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_mid_b, "audio_encoder.downsample.conv_mid.bias", static_cast<size_t>(C), mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_mid_w, "audio_encoder.downsample.lin_mid.weight", static_cast<size_t>(C) * C, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_mid_b, "audio_encoder.downsample.lin_mid.bias", static_cast<size_t>(C), mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_end_w, "audio_encoder.downsample.conv_end.weight", static_cast<size_t>(C) * 9, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_end_b, "audio_encoder.downsample.conv_end.bias", static_cast<size_t>(C), mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_w, "audio_encoder.downsample.lin_end.weight", static_cast<size_t>(C) * C, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_b, "audio_encoder.downsample.lin_end.bias", static_cast<size_t>(C), mmap_reader);
+        Lfm3VisionEncoder::load_flex(q4nx, ds_lin_out_w, "audio_encoder.downsample.lin_out.weight", D, lin_out_in, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_out_b, "audio_encoder.downsample.lin_out.bias", static_cast<size_t>(D), mmap_reader);
 
         layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
         for (int i = 0; i < cfg.num_hidden_layers; ++i) {
             auto& lw = layers[static_cast<size_t>(i)];
             const std::string p = "audio_encoder.lfm.layers." + std::to_string(i) + ".";
             lw.is_attention = cfg.is_attention_layer[static_cast<size_t>(i)];
-            Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.operator_norm, p + "operator_norm.weight", static_cast<size_t>(D));
-            Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.ffn_norm, p + "ffn_norm.weight", static_cast<size_t>(D));
-            Lfm3VisionEncoder::load_flex(q4nx, lw.w1, p + "feed_forward.w1.weight", I, D);
-            Lfm3VisionEncoder::load_flex(q4nx, lw.w3, p + "feed_forward.w3.weight", I, D);
-            Lfm3VisionEncoder::load_flex(q4nx, lw.w2, p + "feed_forward.w2.weight", D, I);
+            Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.operator_norm, p + "operator_norm.weight", static_cast<size_t>(D), mmap_reader);
+            Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.ffn_norm, p + "ffn_norm.weight", static_cast<size_t>(D), mmap_reader);
+            Lfm3VisionEncoder::load_flex(q4nx, lw.w1, p + "feed_forward.w1.weight", I, D, mmap_reader);
+            Lfm3VisionEncoder::load_flex(q4nx, lw.w3, p + "feed_forward.w3.weight", I, D, mmap_reader);
+            Lfm3VisionEncoder::load_flex(q4nx, lw.w2, p + "feed_forward.w2.weight", D, I, mmap_reader);
             if (lw.is_attention) {
-                Lfm3VisionEncoder::load_flex(q4nx, lw.q_proj, p + "self_attn.q_proj.weight", D, D);
-                Lfm3VisionEncoder::load_flex(q4nx, lw.k_proj, p + "self_attn.k_proj.weight", DK, D);
-                Lfm3VisionEncoder::load_flex(q4nx, lw.v_proj, p + "self_attn.v_proj.weight", DK, D);
-                Lfm3VisionEncoder::load_flex(q4nx, lw.out_proj, p + "self_attn.out_proj.weight", D, D);
-                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.q_layernorm, p + "self_attn.q_layernorm.weight", static_cast<size_t>(DH));
-                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.k_layernorm, p + "self_attn.k_layernorm.weight", static_cast<size_t>(DH));
+                Lfm3VisionEncoder::load_flex(q4nx, lw.q_proj, p + "self_attn.q_proj.weight", D, D, mmap_reader);
+                Lfm3VisionEncoder::load_flex(q4nx, lw.k_proj, p + "self_attn.k_proj.weight", DK, D, mmap_reader);
+                Lfm3VisionEncoder::load_flex(q4nx, lw.v_proj, p + "self_attn.v_proj.weight", DK, D, mmap_reader);
+                Lfm3VisionEncoder::load_flex(q4nx, lw.out_proj, p + "self_attn.out_proj.weight", D, D, mmap_reader);
+                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.q_layernorm, p + "self_attn.q_layernorm.weight", static_cast<size_t>(DH), mmap_reader);
+                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.k_layernorm, p + "self_attn.k_layernorm.weight", static_cast<size_t>(DH), mmap_reader);
             } else {
-                Lfm3VisionEncoder::load_flex(q4nx, lw.conv_in, p + "conv.in_proj.weight", 3 * D, D);
-                Lfm3VisionEncoder::load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D);
-                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.conv_taps, p + "conv.conv.weight", static_cast<size_t>(D) * K);
+                Lfm3VisionEncoder::load_flex(q4nx, lw.conv_in, p + "conv.in_proj.weight", 3 * D, D, mmap_reader);
+                Lfm3VisionEncoder::load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D, mmap_reader);
+                Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.conv_taps, p + "conv.conv.weight", static_cast<size_t>(D) * K, mmap_reader);
             }
         }
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, final_norm, "audio_encoder.lfm.embedding_norm.weight", static_cast<size_t>(D));
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, final_norm, "audio_encoder.lfm.embedding_norm.weight", static_cast<size_t>(D), mmap_reader);
 
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_ln_weight, "audio_projector.layer_norm.weight", static_cast<size_t>(D));
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_ln_bias, "audio_projector.layer_norm.bias", static_cast<size_t>(D));
-        Lfm3VisionEncoder::load_flex(q4nx, proj_linear_1, "audio_projector.linear_1.weight", cfg.text_hidden_size, D);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_linear_1_bias, "audio_projector.linear_1.bias", static_cast<size_t>(cfg.text_hidden_size));
-        Lfm3VisionEncoder::load_flex(q4nx, proj_linear_2, "audio_projector.linear_2.weight", cfg.text_hidden_size, cfg.text_hidden_size);
-        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_linear_2_bias, "audio_projector.linear_2.bias", static_cast<size_t>(cfg.text_hidden_size));
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_ln_weight, "audio_projector.layer_norm.weight", static_cast<size_t>(D), mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_ln_bias, "audio_projector.layer_norm.bias", static_cast<size_t>(D), mmap_reader);
+        Lfm3VisionEncoder::load_flex(q4nx, proj_linear_1, "audio_projector.linear_1.weight", cfg.text_hidden_size, D, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_linear_1_bias, "audio_projector.linear_1.bias", static_cast<size_t>(cfg.text_hidden_size), mmap_reader);
+        Lfm3VisionEncoder::load_flex(q4nx, proj_linear_2, "audio_projector.linear_2.weight", cfg.text_hidden_size, cfg.text_hidden_size, mmap_reader);
+        Lfm3VisionEncoder::load_bf16_vec(q4nx, proj_linear_2_bias, "audio_projector.linear_2.bias", static_cast<size_t>(cfg.text_hidden_size), mmap_reader);
 
         loaded = true;
         return true;

@@ -18,6 +18,7 @@
 #include "lm_config.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "modules/embedding.hpp"
+#include "modules/aie2_q4mv.hpp"
 #include "lfm3_cpu.hpp"
 
 enum class lfm3_block_kind { conv, sliding_attention, full_attention };
@@ -32,6 +33,7 @@ struct lfm3_layer_weights {
     /// an attention layer keeps q|k|v at the front of slot 0 and o_proj in slot 1; a conv layer keeps in_proj in slot 0
     /// and out_proj in slot 1.
     buffer<u8> proj;
+    flm::aie2::Q4MvWeightBo proj_bo;        ///< persistent host_only XRT BO on AIE2 for zero-copy L=1 Q4NX decode
 
     // sandwich norms, all [D] bf16
     buffer<bf16> operator_norm, post_operator_norm, ffn_norm, post_ffn_norm;
@@ -173,19 +175,37 @@ struct lfm3_desc {
     }
 };
 
+/// \brief Copies a quantized weight from raw q4nx bytes into device layout (`vblocks` row-block interleave).
+inline void lfm3_reorder_cpy_raw(uint8_t* dst, const uint8_t* s, size_t src_bytes, int cols, int vblocks = 2) {
+    using namespace lfm3_cpu;
+    const int cbs = cols / QB_COLS;
+    const size_t rbs = src_bytes / QB_BYTES / static_cast<size_t>(cbs);
+    if (rbs % static_cast<size_t>(vblocks)) {
+        throw std::runtime_error("lfm3: row blocks not a multiple of the interleave");
+    }
+    size_t o = 0;
+    for (size_t r = 0; r < rbs; r += static_cast<size_t>(vblocks))
+        for (int c = 0; c < cbs; c++)
+            for (int i = 0; i < vblocks; i++, o += QB_BYTES)
+                std::memcpy(dst + o, s + ((r + static_cast<size_t>(i)) * static_cast<size_t>(cbs) + static_cast<size_t>(c)) * QB_BYTES, QB_BYTES);
+}
+
 /// \brief Copies a quantized weight into the device layout: the blocks of `vblocks` consecutive row blocks are interleaved
 ///        per column block (what the dequant kernels read). `src` holds the blocks in q4nx order.
 inline void lfm3_reorder_cpy(uint8_t* dst, const bytes& src, int cols, int vblocks = 2) {
-    using namespace lfm3_cpu;
-    const int cbs = cols / QB_COLS;
-    const size_t rbs = src.size() / QB_BYTES / cbs;
-    if (rbs % vblocks) throw std::runtime_error("lfm3: row blocks not a multiple of the interleave");
-    const uint8_t* s = reinterpret_cast<const uint8_t*>(src.data());
-    size_t o = 0;
-    for (size_t r = 0; r < rbs; r += vblocks)
-        for (int c = 0; c < cbs; c++)
-            for (int i = 0; i < vblocks; i++, o += QB_BYTES)
-                std::memcpy(dst + o, s + ((r + i) * cbs + c) * QB_BYTES, QB_BYTES);
+    lfm3_reorder_cpy_raw(dst, reinterpret_cast<const uint8_t*>(src.data()), src.size(), cols, vblocks);
+}
+
+/// \brief Loads one quantized tensor from a memory-mapped Q4NX reader directly into `dst` (zero intermediate copy).
+inline void lfm3_load_into_raw(const flm::q4nx::MappedQ4nxReader& reader, uint8_t* dst, size_t dst_capacity,
+                               const std::string& name, int rows, int cols) {
+    const auto* s = reader.view(name);
+    const size_t want = lfm3_desc::qbytes(rows, cols);
+    if (!s || s->byte_size != want || want > dst_capacity) {
+        throw std::runtime_error("lfm3: tensor " + name + " missing or size mismatch (expected " +
+                                 std::to_string(want) + " for " + std::to_string(rows) + " x " + std::to_string(cols) + ")");
+    }
+    lfm3_reorder_cpy_raw(dst, s->data, s->byte_size, cols);
 }
 
 /// \brief Loads one quantized tensor from the q4nx file (checking its size) and writes it into `dst` in the device layout.
@@ -199,6 +219,23 @@ inline void lfm3_load_into(Q4NX& q4nx, uint8_t* dst, size_t dst_capacity, const 
     lfm3_reorder_cpy(dst, tmp, cols);
 }
 
+/// \brief Loads the up and gate matrices as one interleaved 512-row band directly from mapped Q4NX pages.
+inline void lfm3_load_up_gate_raw(const flm::q4nx::MappedQ4nxReader& reader, const lfm3_desc& d, uint8_t* dst,
+                                  const std::string& up_name, const std::string& gate_name) {
+    const auto* up = reader.view(up_name);
+    const auto* gate = reader.view(gate_name);
+    const size_t want = lfm3_desc::qbytes(d.intermediate_size, d.D);
+    if (!up || !gate || up->byte_size != want || gate->byte_size != want) {
+        throw std::runtime_error("lfm3: up/gate missing or size mismatch for " + up_name);
+    }
+    const int slices = d.intermediate_size / lfm3_desc::UP_GATE_SLICE_ROWS;
+    const size_t sb = d.up_gate_slice_bytes();
+    for (int i = 0; i < slices; i++) {
+        lfm3_reorder_cpy_raw(dst + static_cast<size_t>(2 * i) * sb, up->data + static_cast<size_t>(i) * sb, sb, d.D);
+        lfm3_reorder_cpy_raw(dst + static_cast<size_t>(2 * i + 1) * sb, gate->data + static_cast<size_t>(i) * sb, sb, d.D);
+    }
+}
+
 /// \brief Loads the up and gate matrices as one band: slices of 512 output rows, up first and gate second, each slice interleaved.
 inline void lfm3_load_up_gate(Q4NX& q4nx, const lfm3_desc& d, uint8_t* dst, const std::string& up_name, const std::string& gate_name) {
     bytes up, gate;
@@ -208,23 +245,38 @@ inline void lfm3_load_up_gate(Q4NX& q4nx, const lfm3_desc& d, uint8_t* dst, cons
     if (up.size() != want || gate.size() != want) throw std::runtime_error("lfm3: up/gate size mismatch for " + up_name);
     const int slices = d.intermediate_size / lfm3_desc::UP_GATE_SLICE_ROWS;
     const size_t sb = d.up_gate_slice_bytes();
+    const uint8_t* up_ptr = reinterpret_cast<const uint8_t*>(up.data());
+    const uint8_t* gate_ptr = reinterpret_cast<const uint8_t*>(gate.data());
     for (int i = 0; i < slices; i++) {
-        bytes us(sb), gs(sb);
-        std::memcpy(us.data(), reinterpret_cast<const uint8_t*>(up.data()) + (size_t)i * sb, sb);
-        std::memcpy(gs.data(), reinterpret_cast<const uint8_t*>(gate.data()) + (size_t)i * sb, sb);
-        lfm3_reorder_cpy(dst + (size_t)(2 * i) * sb, us, d.D);
-        lfm3_reorder_cpy(dst + (size_t)(2 * i + 1) * sb, gs, d.D);
+        lfm3_reorder_cpy_raw(dst + static_cast<size_t>(2 * i) * sb, up_ptr + static_cast<size_t>(i) * sb, sb, d.D);
+        lfm3_reorder_cpy_raw(dst + static_cast<size_t>(2 * i + 1) * sb, gate_ptr + static_cast<size_t>(i) * sb, sb, d.D);
     }
 }
 
-/// \brief view of a matrix at `off` bytes into a layer's proj buffer
-inline lfm3_cpu::qmat lfm3_view(const buffer<u8>& proj, size_t off, int rows, int cols, bool is_signed = true) {
+/// \brief view of a matrix at `off` bytes into a raw weight buffer
+inline lfm3_cpu::qmat lfm3_view_ptr(const uint8_t* base, size_t off, int rows, int cols, bool is_signed = true) {
     lfm3_cpu::qmat m;
-    m.base = reinterpret_cast<const uint8_t*>(proj.data()) + off;
+    m.base = base + off;
     m.rows = rows;
     m.cols = cols;
     m.is_signed = is_signed;
     return m;
+}
+
+/// \brief view of a matrix at `off` bytes into a layer's proj buffer
+inline lfm3_cpu::qmat lfm3_view(const buffer<u8>& proj, size_t off, int rows, int cols, bool is_signed = true) {
+    return lfm3_view_ptr(reinterpret_cast<const uint8_t*>(proj.data()), off, rows, cols, is_signed);
+}
+
+inline void lfm3_load_bf16_raw(const flm::q4nx::MappedQ4nxReader& reader, buffer<bf16>& b,
+                               const std::string& name, size_t expected) {
+    const auto* s = reader.view(name);
+    if (!s || s->byte_size != expected * sizeof(bf16)) {
+        throw std::runtime_error("lfm3: tensor " + name + " missing or BF16 size mismatch (expected " +
+                                 std::to_string(expected) + " elements)");
+    }
+    b = buffer<bf16>(expected);
+    std::memcpy(b.data(), s->data, s->byte_size);
 }
 
 inline void lfm3_load_bf16(Q4NX& q4nx, buffer<bf16>& b, const std::string& name, size_t expected) {
