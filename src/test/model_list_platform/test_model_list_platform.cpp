@@ -954,9 +954,12 @@ void test_platform_helpers() {
     TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aie2p") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::platform_from_corelib_arch("") == utils::npu_platform::aie2p);
 
-    // PCI device ID mapping (Linux /sys/class/accel/accel*/device/device).
+    // PCI device ID mapping (Linux /sys/class/accel/accel*/device/device), case-insensitive hex.
     TEST_REQUIRE(utils::platform_from_pci_device_id("0x1502") == utils::npu_platform::aie2);
+    TEST_REQUIRE(utils::platform_from_pci_device_id("0X1502") == utils::npu_platform::aie2);
     TEST_REQUIRE(utils::platform_from_pci_device_id("0x17f0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::platform_from_pci_device_id("0x17F0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::platform_from_pci_device_id("0X17F0") == utils::npu_platform::aie2p);
     TEST_REQUIRE(!utils::platform_from_pci_device_id("0x9999").has_value());
     TEST_REQUIRE(!utils::platform_from_pci_device_id("").has_value());
 
@@ -968,10 +971,11 @@ void test_platform_helpers() {
     TEST_REQUIRE(utils::resolve_platform("", "", "", "0x17f0") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::resolve_platform("", "", "", "") == utils::default_npu_platform());
 
-    // Live detection is idempotent and returns a recognized platform id.
+    // Live detection is idempotent, recognized, and consistent with is_aie2_host().
     const auto detected = utils::get_device();
     TEST_REQUIRE(detected == utils::get_device());
     TEST_REQUIRE(utils::parse_platform(utils::platform_id(detected)) == detected);
+    TEST_REQUIRE(utils::is_aie2_host() == (detected == utils::npu_platform::aie2));
 }
 
 void test_shipped_catalog_is_well_formed() {

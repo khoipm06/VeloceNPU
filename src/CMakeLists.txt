@@ -137,7 +137,11 @@ set(FLM_ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/lib/${FLM_RUNTIME_NAME}")
 # always compiled in -- no probe/gate/macro needed.
 # Gemma4e can be built from source here; the other engines stay prebuilt.
 option(FLM_BUILD_GEMMA4E "Build the Gemma4e engine from src/detail instead of using the prebuilt" OFF)
-option(FLM_BUILD_LFM3 "Build the LFM3 engine from flm-dev-kit instead of using the prebuilt" OFF)
+set(_flm_build_lfm3_default OFF)
+if(NOT WIN32 AND NOT FLM_USE_HRX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/lfm3_npu/lfm3_npu.cpp")
+    set(_flm_build_lfm3_default ON)
+endif()
+option(FLM_BUILD_LFM3 "Build the LFM3 engine from flm-dev-kit instead of using the prebuilt" ${_flm_build_lfm3_default})
 option(FLM_ENGINE_NATIVE_ARCH "Build the from-source engine with -march=native (host-specific, not redistributable)" OFF)
 set(FLM_ENGINE_VERBOSE 0 CACHE STRING "VERBOSE level for the from-source engine")
 set(FLM_ENGINE_DEBUG_LEVEL 0 CACHE STRING "DEBUG_LEVEL for the from-source engine")

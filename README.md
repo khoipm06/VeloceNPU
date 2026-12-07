@@ -21,34 +21,30 @@ See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architec
 
 ### Build
 
-To enable the in-tree AIE2-capable `lfm3_npu` engine alongside the compiled AIE2 overlays in `src/xclbins_aie2/`, pass `-DFLM_BUILD_LFM3=ON`:
+Linux XRT builds automatically compile the in-tree AIE2-capable `lfm3_npu` engine (`-DFLM_BUILD_LFM3=ON` by default) and install the verified AIE2 overlays from `src/xclbins_aie2/`:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git
 cd VeloceNPU
 
-cmake -S src -B build-xrt -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DFLM_BUILD_LFM3=ON
-
-ninja -C build-xrt flm
+cmake -S src --preset linux-default -B build-xrt
+cmake --build build-xrt -j
+cmake --install build-xrt --prefix dist-xrt
 ```
 
 For HRX runtime builds (AIE2P / upstream SDK packaging):
 
 ```bash
 ./hrx-integration/fetch-hrx-release.sh
-cmake -S src -B build-hrx -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DFLM_USE_HRX=ON \
-  -DFLM_PORTABLE_BUILD=ON
-ninja -C build-hrx flm
+cmake -S src --preset linux-portable -B build-hrx \
+  -DFLM_USE_HRX=ON
+cmake --build build-hrx -j
 ```
 
 ### Validate Hardware
 
 ```bash
-./build-xrt/flm validate
+./dist-xrt/bin/flm validate
 ```
 
 Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
@@ -65,13 +61,13 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 
 ```bash
 # List models supported on the detected NPU platform
-./build-xrt/flm list
+./dist-xrt/bin/flm list
 
 # Interactive CLI chat (pulls lfm3:1.7b automatically if absent)
-./build-xrt/flm run lfm3:1.7b
+./dist-xrt/bin/flm run lfm3:1.7b
 
-# OpenAI-compatible HTTP server
-./build-xrt/flm serve lfm3:1.7b --port 52625
+# OpenAI-compatible HTTP server (with multi-slot prefix caching on AIE2)
+./dist-xrt/bin/flm serve lfm3:1.7b --port 52625
 ```
 
 ## Environment Variables
@@ -82,7 +78,7 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 | `FLM_MODEL_PATH` | default `~/.config/flm/models` | Directory for downloaded model weights |
 | `FLM_XCLBIN_PATH` | asset root path | Override directory containing `xclbins/` and `xclbins_aie2/` |
 | `LFM3_PREFILL` | `aie2` (on `aie2`), `mm+attn+swa` (on `aie2p`), `host` | Select LFM3 prefill backend |
-| `LFM3_PREFILL_MIN` | default `64` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
+| `LFM3_PREFILL_MIN` | default `96` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
 | `LFM3_DECODE` | `host` (on `aie2`), `conv`, `full` (on `aie2p`) | Select LFM3 decode backend |
 | `LFM3_VERIFY` | `0` / `1` | Compare every AIE2 NPU linear projection against CPU FP32 reference |
 | `LFM3_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s |

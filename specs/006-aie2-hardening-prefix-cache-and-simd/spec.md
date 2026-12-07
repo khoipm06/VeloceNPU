@@ -1,7 +1,7 @@
 # Feature Specification: AIE2 Runtime Hardening, Host Prefix Cache & SIMD Weight Prep
 
 **Spec ID**: `006-aie2-hardening-prefix-cache-and-simd`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 

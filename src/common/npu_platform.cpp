@@ -32,7 +32,11 @@ npu_platform detect_device_impl() {
 }  // namespace
 
 npu_platform get_device() {
-    static const npu_platform platform = detect_device_impl();
+    static const npu_platform platform = [] {
+        const npu_platform p = detect_device_impl();
+        detail::cached_device_platform().store(static_cast<int>(p), std::memory_order_release);
+        return p;
+    }();
     return platform;
 }
 

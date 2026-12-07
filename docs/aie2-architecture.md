@@ -28,22 +28,24 @@ The execution engine is implemented in [flm-dev-kit/FLM_DLL/include/modules/aie2
 ### Tiling & Pipelining
 
 - **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary `(M, K, N)` (`K % 512 == 0`, `N % 512 == 0`) into minimum-cost tile dispatches across the loaded overlays, zero-padding partial `M` strips cleanly.
-- **Weight-Format Agnosticism**: `GemmEngine::gemm_bf16_tiled()` accepts a caller-supplied `TileBFiller` callback filling row-major BF16 tiles `[n_tile, k_tile]`. In `lfm3_npu`, an OpenMP AVX-512 submatrix dequantizer (`lfm3_cpu::dequant_submatrix_bf16`) unpacks Q4NX weight slices directly into DMA-mapped BO memory.
-- **Double-Buffered Async Execution**: Each overlay holds ping-pong `A`, `B`, and `C` host-only DMA BOs bound to two `xrt::run` handles. While tile `t` executes on the 16 AIE2 cores, the host dequantizes tile `t + 1` into the opposite BO and accumulates/converts tile `t - 1`'s FP32 output.
+- **Weight-Format Agnosticism**: `GemmEngine::gemm_bf16_tiled()` accepts a caller-supplied `TileBFiller` callback filling row-major BF16 tiles `[n_tile, k_tile]`. In `lfm3_npu`, an OpenMP AVX-512 submatrix dequantizer (`lfm3_cpu::dequant_submatrix_bf16`) uses an in-register 16×16 SIMD transpose (~56.2 GB/s output bandwidth on DDR5-5600) to unpack Q4NX weight slices directly into DMA-mapped BO memory.
+- **Double-Buffered Async Execution & Concurrency Safety**: Each overlay holds ping-pong `A`, `B`, and `C` host-only DMA BOs bound to two `xrt::run` handles. While tile `t` executes on the 16 AIE2 cores, the host dequantizes tile `t + 1` into the opposite BO and accumulates/converts tile `t - 1`'s FP32 output. `GemmEngine` serializes concurrent callers via an internal mutex, validates leading-dimension bounds (`ldx >= K`, `ldy >= N`, `ldb >= K`), and waits any in-flight `xrt::run` via an RAII guard if a `TileBFiller` throws mid-batch.
 - **Single Shared XRT Device**: `GemmEngine::init()` reuses `npu_xclbin_manager::get_device()` rather than opening a second `xrt::device`.
 
 ## LFM3-1.7B End-to-End Verification
 
 All measurements below were collected on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) running `FastFlowLM/LFM3-1.7B-NPU2` via `lfm3_engine_run`:
 
-- **Coverage**: All 142 Q4 linear projections across all 24 layers (`conv_in`, `conv_out`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `w1`, `w3`, `w2`) execute on the 16 AIE2 cores for chunks `n >= LFM3_PREFILL_MIN` (default `64`).
-- **Per-Projection Numerical Accuracy (`LFM3_VERIFY=1`, 256 tokens)**: 142/142 projections verified against CPU FP32 reference; worst-case cosine similarity = `0.99999739`.
+- **Coverage**: All 142 Q4 linear projections across all 24 layers (`conv_in`, `conv_out`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `w1`, `w3`, `w2`) execute on the 16 AIE2 cores for chunks `n >= LFM3_PREFILL_MIN` (default `96`, tuned to the empirical CPU-vs-AIE2 breakeven point; shorter chunks stay on the AVX-512 host path).
+- **Per-Projection Numerical Accuracy (`LFM3_VERIFY=1`, 256 tokens)**: 142/142 projections verified against CPU FP32 reference; worst-case cosine similarity = `0.99999684`.
+- **Multi-Slot Prefix Caching (`flm_state_api`)**: Host-backed KV and convolution state snapshots are enabled on AIE2 (`lfm3_engine_run --aie2 --state-test --greedy 16` passes; multi-turn `flm serve lfm3:1.7b` reuses 151/171 cached tokens, cutting turn-2 TTFT from `0.865 s` to `0.228 s`, **3.8×** faster).
 
-| Prompt Length | 8-Core AVX-512 CPU | 16-Core AIE2 NPU | Speedup | Final Logit Cosine | 16-Token Greedy Match | Effective NPU GFLOP/s |
-| --- | --- | --- | --- | --- | --- | --- |
-| `128` tokens | `745 ms` (`171.8 tok/s`) | `724 ms` (`176.8 tok/s`) | `1.03×` | `0.99989950` | `16 / 16` | `550.9 GFLOP/s` |
-| `256` tokens | `1483 ms` (`172.6 tok/s`) | `892 ms` (`287.0 tok/s`) | `1.66×` | `0.99991478` | `64 / 64` | `875.1 GFLOP/s` |
-| `512` tokens | `3022 ms` (`169.4 tok/s`) | `1904 ms` (`268.9 tok/s`) | `1.59×` | `0.99992869` | `16 / 16` | `867.3 GFLOP/s` |
+| Prompt Length | 8-Core AVX-512 CPU | 16-Core AIE2 NPU | Speedup | Effective NPU GFLOP/s |
+| --- | --- | --- | --- | --- |
+| `96` tokens | `916 ms` (`104.8 tok/s`) | `728 ms` (`131.9 tok/s`) | `1.26×` | `404.6 GFLOP/s` |
+| `128` tokens | `753–1108 ms` | `711–958 ms` | `1.06–1.16×` | `414.8–556.1 GFLOP/s` |
+| `256` tokens | `1483–1520 ms` | `892–1027 ms` (`249–287 tok/s`) | `1.48–1.66×` | `796.1–875.1 GFLOP/s` |
+| `512` tokens | `3022–3247 ms` | `1904–2003 ms` (`256–269 tok/s`) | `1.59–1.62×` | `829.2–867.3 GFLOP/s` |
 
 ### Single-Token Decode Optimization (Fused AVX-512 Q4NX Matvec)
 

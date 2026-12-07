@@ -12,6 +12,7 @@
 ///        and nothing a user has downloaded is named after it.
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <optional>
@@ -55,8 +56,10 @@ constexpr npu_platform platform_from_corelib_arch(std::string_view arch) {
 /// \param pci_id hex device id string, e.g. "0x1502" (AIE2) or "0x17f0" (AIE2P)
 /// \return the generation, or nullopt when unrecognized
 constexpr std::optional<npu_platform> platform_from_pci_device_id(std::string_view pci_id) {
-    if (pci_id == "0x1502") return npu_platform::aie2;
-    if (pci_id == "0x17f0") return npu_platform::aie2p;
+    if (pci_id == "0x1502" || pci_id == "0X1502") return npu_platform::aie2;
+    if (pci_id == "0x17f0" || pci_id == "0x17F0" || pci_id == "0X17f0" || pci_id == "0X17F0") {
+        return npu_platform::aie2p;
+    }
     return std::nullopt;
 }
 
@@ -91,7 +94,7 @@ inline npu_platform resolve_platform(std::string_view env_veloce,
 /// \brief probe Linux accel sysfs for a recognized AMD NPU PCI device id
 inline std::string probe_linux_pci_device_id() {
 #if defined(__linux__)
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 16; ++i) {
         std::string pci_path = "/sys/class/accel/accel" + std::to_string(i) + "/device/device";
         std::ifstream f(pci_path);
         if (f.is_open()) {
@@ -106,8 +109,20 @@ inline std::string probe_linux_pci_device_id() {
     return {};
 }
 
-/// \brief header-only check for AIE2 (NPU1) hosts, usable without linking npu_platform.cpp
+namespace detail {
+inline std::atomic<int>& cached_device_platform() {
+    static std::atomic<int> cached{-1};
+    return cached;
+}
+}  // namespace detail
+
+/// \brief header-only check for AIE2 (NPU1) hosts, usable without linking npu_platform.cpp.
+/// Reuses the platform already resolved by get_device() when available (including corelib detection).
 inline bool is_aie2_host() {
+    const int cached = detail::cached_device_platform().load(std::memory_order_acquire);
+    if (cached >= 0) {
+        return static_cast<npu_platform>(cached) == npu_platform::aie2;
+    }
     const char* env_veloce = std::getenv("VELOCE_PLATFORM");
     const char* env_force = std::getenv("FLM_FORCE_PLATFORM");
     const std::string pci_id = probe_linux_pci_device_id();
