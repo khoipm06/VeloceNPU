@@ -63,8 +63,14 @@ inline uint16_t* u16p(bf16* p) { return reinterpret_cast<uint16_t*>(p); }
 inline const uint16_t* u16p(const bf16* p) { return reinterpret_cast<const uint16_t*>(p); }
 #endif
 
+#if defined(__GNUC__) && !defined(_WIN32)
+#define FLM_Q4NX_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define FLM_Q4NX_HIDDEN
+#endif
+
 /// Physical core count for host kernels (override with FLM_PREFILL_THREADS).
-inline int host_threads() {
+FLM_Q4NX_HIDDEN inline int host_threads() {
     static const int nt = [] {
 #ifdef _OPENMP
         int n = omp_get_max_threads();
@@ -462,7 +468,7 @@ inline void matmul_vec_row_block_avx512(const qmat& W, int rb, const float* xr, 
     }
 }
 
-inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
+FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
     const int K = W.cols;
     const int row_blocks = W.rows / QB_ROWS;
     static thread_local std::vector<float> xf;
@@ -480,7 +486,7 @@ inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
     }
 }
 
-inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
     if (L == 1) {
         (void)ldy;
         (void)ldx;
@@ -629,7 +635,7 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
     }
 }
 
-inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
+FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
     const int K = W.cols;
     const int row_blocks = W.rows / QB_ROWS;
     std::vector<float> xf(static_cast<size_t>(K));
@@ -645,7 +651,7 @@ inline void matmul_vec_fused(uint16_t* y, const qmat& W, const uint16_t* x) {
     }
 }
 
-inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
+FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
     if (L == 1) {
         matmul_vec_fused(y, W, x);
         return;
@@ -694,7 +700,7 @@ inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up,
 /// Fused single-token SwiGLU MLP projection: out = bf16(bf16(silu(bf16(W_gate * x))) * bf16(W_up * x)).
 /// Runs one OpenMP region over row blocks sharing x conversion and group sums in L1 cache,
 /// avoiding intermediate up/gate buffers and eliminating two OpenMP barriers per layer.
-inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W_up, const qmat& W_gate, const uint16_t* x) {
+FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W_up, const qmat& W_gate, const uint16_t* x) {
     assert(W_up.rows == W_gate.rows && W_up.cols == W_gate.cols);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
     const int K = W_up.cols;
