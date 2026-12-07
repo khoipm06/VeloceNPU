@@ -22,7 +22,7 @@
 - **XRT Executor (`Q4MatvecEngine`)**:
   - Initializes opportunistically on the shared `xrt::device*` (1 `xrt::hw_context` slot; safely returns `false` if device slots are full).
   - Provides `alloc_weight_bo(bytes)` returning an RAII `WeightBo` (`xrt::bo::flags::host_only` mapped read/write pointer + BO handle, falling back cleanly if allocation fails).
-  - Caches patched `instr_bo` by `(N, K, w_byte_offset)` and automatically splits dispatches exceeding 64 MB into sequential chunks.
+  - Caches patched `instr_bo` by `(N, K, w_byte_offset)` and automatically splits dispatches exceeding `kQ4MvMaxChunkRows` (`65,536` output rows, matching the 16-bit BD iteration limit) into sequential chunks.
   - Exposes `start_async()` / `finish_async()` with an internal mutex and RAII in-flight wait guard so concurrent callers and exceptions never leave dangling XRT runs.
 
 ### 3. Host Kernel & Cold-Start `GemmEngine` Optimizations (`aie2_q4nx_host.hpp`, `aie2_gemm.hpp`)
@@ -47,7 +47,7 @@
 - **`lfm3_npu`**:
   - Uses `MappedEmbedding` (eliminates 524 MB heap copy), `MappedQ4nxReader` for parallel zero-double-copy backbone + vision + audio weight loading, persistent `host_only` BOs for `w.proj` and `vblocks=2` `lm_head`, and Hybrid/NPU/CPU `L = 1` decode on `w1+w3`, `w2`, `conv_in`, `lm_head` (plus all projections in `npu` mode).
 - **`lfm2_npu`, `llama_npu`, `qwen3_npu`**:
-  - Use `MappedEmbedding` (eliminates 268–788 MB heap copy), persistent `host_only` BOs for `proj_weights` and `lm_head_weights` on AIE2, and Hybrid/NPU/CPU `L = 1` decode via `Aie2LinearRunner`.
+  - Use `MappedEmbedding` (eliminates 268–788 MB heap copy), `MappedQ4nxReader` + parallel zero-copy `vblocks=2` direct reorder (`reorder_q4nx_vblocks2` / `reorder_q4nx_up_gate_vblocks2`), persistent `host_only` BOs for `proj_weights` and `lm_head_weights` on AIE2, and Hybrid/NPU/CPU `L = 1` decode via `Aie2LinearRunner`.
 - **`gemma_embedding`**:
   - Uses `MappedEmbedding` (eliminates 403 MB heap copy) while keeping its 2-overlay `GemmEngine` budget untouched (zero `Q4MatvecEngine` contexts) for chat+embedding co-loading.
 
