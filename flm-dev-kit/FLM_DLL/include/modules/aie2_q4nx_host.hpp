@@ -570,8 +570,16 @@ inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
     }
 }
 
-inline float sigmoidf(float v) { return 1.0f / (1.0f + std::exp(-v)); }
-inline float siluf(float v) { return v * sigmoidf(v); }
+inline float sigmoidf(float v) {
+    if (v <= -88.0f) return 0.0f;
+    if (v >= 88.0f) return 1.0f;
+    return 1.0f / (1.0f + std::exp(-v));
+}
+inline float siluf(float v) {
+    if (v <= -88.0f) return 0.0f;
+    if (v >= 88.0f) return v;
+    return v / (1.0f + std::exp(-v));
+}
 
 inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
@@ -640,7 +648,7 @@ inline void gqa_attention_host(uint16_t* out,
                 const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
                 for (uint32_t d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
 
-                float mx = -INFINITY;
+                float mx = -3.4e38f;
                 for (int j = 0; j <= pos; j++) {
                     const uint16_t* kj = kv + striped_kv_index(false, kh, static_cast<uint32_t>(j), 0,
                                                                num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
@@ -821,22 +829,37 @@ public:
                     std::vector<uint16_t> ref(static_cast<size_t>(n) * static_cast<size_t>(W.rows));
                     matmul(ref.data(), W.rows, W, x, ldx, n);
                     double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+                    int nf_y = 0, nf_ref = 0, nf_x = 0;
                     for (int r = 0; r < n; r++) {
+                        for (int c = 0; c < W.cols; c++) {
+                            const uint16_t raw_x = x[static_cast<size_t>(r) * ldx + c];
+                            if ((raw_x & 0x7F80u) == 0x7F80u) ++nf_x;
+                        }
                         for (int c = 0; c < W.rows; c++) {
-                            const double a = static_cast<double>(bf2f(y[static_cast<size_t>(r) * ldy + c]));
-                            const double b = static_cast<double>(bf2f(ref[static_cast<size_t>(r) * W.rows + c]));
+                            const uint16_t raw_y = y[static_cast<size_t>(r) * ldy + c];
+                            const uint16_t raw_r = ref[static_cast<size_t>(r) * W.rows + c];
+                            if ((raw_y & 0x7F80u) == 0x7F80u) ++nf_y;
+                            if ((raw_r & 0x7F80u) == 0x7F80u) ++nf_ref;
+                            const double a = static_cast<double>(bf2f(raw_y));
+                            const double b = static_cast<double>(bf2f(raw_r));
                             dot += a * b;
                             na += a * a;
                             nb += b * b;
                             max_abs = std::max(max_abs, std::fabs(a - b));
                         }
                     }
-                    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+                    const double denom = std::sqrt(na) * std::sqrt(nb) + 1e-30;
+                    const double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
                     worst_cosine_ = std::min(worst_cosine_, cos);
                     verified_count_++;
                     if (cos < 0.9999 || profile_) {
-                        std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
+                        std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f",
                                      tag, n, W.cols, W.rows, cos, max_abs);
+                        if (nf_x || nf_y || nf_ref || !(cos >= 0.9999)) {
+                            std::fprintf(stderr, " (nf_x=%d nf_y=%d nf_ref=%d dot=%g na=%g nb=%g)",
+                                         nf_x, nf_y, nf_ref, dot, na, nb);
+                        }
+                        std::fprintf(stderr, "\n");
                     }
                 }
                 return;

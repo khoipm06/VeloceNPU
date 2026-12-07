@@ -147,5 +147,31 @@ int run_aie2_q4nx_avx512_tests() {
     verify_case(256, 768, false, 2, 0, "llama_q4_1_v2");
     verify_case(512, 1024, false, 2, 16, "qwen3_q4_1_upgate_sliced");
 
+    // Regression: under -O3 -ffast-math -mavx512f, large negative gates (v < -88.7)
+    // must not overflow exp(-v) into +inf / NaN via reciprocal approximation.
+    {
+        const size_t n = 4096;
+        std::vector<uint16_t> gate(n), up(n), out(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float g = -250.0f + static_cast<float>(i % 500);
+            gate[i] = f2bf(g);
+            up[i] = f2bf(3.5f);
+        }
+        swiglu_bf16(out.data(), gate.data(), up.data(), n);
+        bool finite_ok = true;
+        for (size_t i = 0; i < n; ++i) {
+            if ((out[i] & 0x7F80u) == 0x7F80u) {
+                finite_ok = false;
+                break;
+            }
+            const float g = bf2f(gate[i]);
+            if (g <= -88.0f && out[i] != 0u && out[i] != 0x8000u) {
+                finite_ok = false;
+                break;
+            }
+        }
+        check_true(finite_ok, "swiglu_bf16 finite under -ffast-math for extreme negative/positive gates");
+    }
+
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

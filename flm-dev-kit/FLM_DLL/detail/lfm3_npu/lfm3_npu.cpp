@@ -355,7 +355,7 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
                 const int kh = hd / rep;
                 const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
                 for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
-                float mx = -INFINITY;
+                float mx = -3.4e38f;
                 for (int j = lo; j <= pos; j++) {
                     const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
                     float sc = 0.0f;
@@ -417,7 +417,7 @@ void lfm3_npu::Impl::attn_host_core_emu(int layer, const lfm3_layer_weights& w, 
                 const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
                 for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
                 if (emu & 2) for (int d = 0; d < DH; d += 8) bfp_block(&qf[d], 8);
-                float mx = -INFINITY;
+                float mx = -3.4e38f;
                 for (int j = lo; j <= pos; j++) {
                     const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
                     for (int d = 0; d < DH; d++) kf[d] = bf2f(kj[d]);

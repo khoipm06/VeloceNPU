@@ -189,9 +189,9 @@ inline void accum_fp32_row(float* dst, const float* src, int count) {
 /// \brief Pure deterministic tile planner: decomposes arbitrary positive (M, K, N) into overlay dispatches.
 ///
 /// Guarantees every (m, k, n) coordinate in [0, M) x [0, K) x [0, N) is covered exactly once.
-/// Multiples of 512 keep exact zero-padding tiles; partial tails (< 512) are padded onto the
-/// minimum-cost overlay covering them. Returns an empty vector if dimensions are non-positive
-/// or no valid tiling exists.
+/// Exact non-padded tiles are preferred when estimated latency is comparable, while padded larger
+/// overlays are chosen when cheaper than fragmented multi-dispatch tilings. Returns an empty vector
+/// if dimensions are non-positive or no valid tiling exists.
 inline std::vector<TileJob> plan_gemm_tiles(
     int M, int K, int N, const std::vector<OverlayShape>& overlays) {
     std::vector<TileJob> jobs;
@@ -207,34 +207,19 @@ inline std::vector<TileJob> plan_gemm_tiles(
         }
     }
 
-    // Partition K and N into coarse 2048 blocks, 512 blocks, and at most one partial tail (< 512).
-    auto partition_dim = [](int dim, int large_unit, int base_unit) {
+    // Partition K and N into coarse <= 2048 blocks so intermediate dimensions like 1024
+    // can be evaluated as a unit against padded 2048-wide overlays instead of fragmenting
+    // into 128x512x512 tiles.
+    auto partition_dim = [](int dim, int large_unit) {
         std::vector<std::pair<int, int>> blocks;
-        for (int pos = 0; pos < dim;) {
-            const int rem = dim - pos;
-            int blk = rem;
-            if (rem >= large_unit) {
-                blk = large_unit;
-            } else if (rem >= base_unit) {
-                blk = base_unit;
-            }
-            blocks.emplace_back(pos, blk);
-            pos += blk;
+        for (int pos = 0; pos < dim; pos += large_unit) {
+            blocks.emplace_back(pos, std::min(large_unit, dim - pos));
         }
         return blocks;
     };
-    auto fit_iters = [](int blk, int ov_dim, int base_unit) -> int {
-        if (ov_dim <= 0) {
-            return 0;
-        }
-        if (blk >= base_unit) {
-            return ((blk % ov_dim) == 0) ? (blk / ov_dim) : 0;
-        }
-        return (blk + ov_dim - 1) / ov_dim;
-    };
 
-    const auto k_blocks = partition_dim(K, kLargeTileK, kTileUnitK);
-    const auto n_blocks = partition_dim(N, kLargeTileN, kTileUnitN);
+    const auto k_blocks = partition_dim(K, kLargeTileK);
+    const auto n_blocks = partition_dim(N, kLargeTileN);
 
     // Partition M into 256-row strips (when M > 128 and an M=256 overlay exists) and <=128-row tail.
     for (int m0 = 0; m0 < M;) {
@@ -245,20 +230,21 @@ inline std::vector<TileJob> plan_gemm_tiles(
         for (const auto& [k0, k_blk] : k_blocks) {
             for (const auto& [n0, n_blk] : n_blocks) {
                 int best_idx = -1;
-                double best_cost = std::numeric_limits<double>::infinity();
+                double best_cost = 0.0;
                 for (int oi = 0; oi < static_cast<int>(overlays.size()); ++oi) {
                     const auto& ov = overlays[oi];
                     if (ov.M <= 0 || ov.K <= 0 || ov.N <= 0) {
                         continue;
                     }
-                    const int k_iters = fit_iters(k_blk, ov.K, kTileUnitK);
-                    const int n_iters = fit_iters(n_blk, ov.N, kTileUnitN);
-                    if (k_iters <= 0 || n_iters <= 0) {
-                        continue;
-                    }
+                    const int k_iters = (k_blk + ov.K - 1) / ov.K;
+                    const int n_iters = (n_blk + ov.N - 1) / ov.N;
                     const int m_iters = (strip_m + ov.M - 1) / ov.M;
-                    const double cost = static_cast<double>(m_iters * k_iters * n_iters) * ov.est_ms;
-                    if (cost < best_cost) {
+                    const bool kn_padded = ((k_blk % ov.K) != 0) || ((n_blk % ov.N) != 0);
+                    // Prefer exact non-padded tiles when estimated time is close (e.g. 1536 -> 3x512 vs 1x2048),
+                    // while allowing padded large tiles to replace fragmented multi-dispatch 128x512x512 tilings.
+                    const double pad_factor = kn_padded ? 1.10 : 1.0;
+                    const double cost = static_cast<double>(m_iters * k_iters * n_iters) * ov.est_ms * pad_factor;
+                    if (best_idx < 0 || cost < best_cost) {
                         best_cost = cost;
                         best_idx = oi;
                     }

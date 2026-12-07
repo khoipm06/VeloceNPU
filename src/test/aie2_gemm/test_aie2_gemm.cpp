@@ -144,6 +144,10 @@ void test_tile_planner() {
                    qwen_kv[0].n_len == 512,
                "256x2048x256 dispatches 1x 256x2048x512 with n_valid=256");
 
+    // 1024-wide blocks (Qwen3-0.6B) must avoid fragmenting into 8x 128x512x512 tiles.
+    const auto qwen_small = plan_gemm_tiles(256, 1024, 3072, full_catalog);
+    check_true(qwen_small.size() <= 4, "256x1024x3072 dispatches <= 4 jobs (no 128x512x512 fragmentation)");
+
     // Non-positive or empty inputs must return empty plans.
     check_true(plan_gemm_tiles(0, 2048, 2048, full_catalog).empty(), "reject M=0");
     check_true(plan_gemm_tiles(128, 0, 512, full_catalog).empty(), "reject K=0");

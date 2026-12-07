@@ -447,8 +447,16 @@ inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
     for (size_t i = 0; i < count; i++) x[i] = f2bf(bf2f(x[i]) + bf2f(y[i]));
 }
 
-inline float sigmoidf(float v) { return 1.0f / (1.0f + std::exp(-v)); }
-inline float siluf(float v) { return v * sigmoidf(v); }
+inline float sigmoidf(float v) {
+    if (v <= -88.0f) return 0.0f;
+    if (v >= 88.0f) return 1.0f;
+    return 1.0f / (1.0f + std::exp(-v));
+}
+inline float siluf(float v) {
+    if (v <= -88.0f) return 0.0f;
+    if (v >= 88.0f) return v;
+    return v / (1.0f + std::exp(-v));
+}
 
 /// RoPE on one head vector of DH (already q/k-normed): cos and sin hold DH/2 bf16-rounded values (the angle of
 /// element i and of element i + DH/2 is the same; a zero angle leaves the pair untouched).
