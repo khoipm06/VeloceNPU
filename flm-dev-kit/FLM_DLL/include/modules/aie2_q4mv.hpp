@@ -1,0 +1,890 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+#ifndef __FLM_AIE2_Q4MV_HPP__
+#define __FLM_AIE2_Q4MV_HPP__
+
+/// \file aie2_q4mv.hpp
+/// \brief Reusable 4-column 14-core dynamic-shape AIE2 (NPU1) Q4NX L=1 matvec engine.
+///
+/// Executes single-token quantized matrix-vector products directly from native 5120-byte
+/// `vblocks=2` Q4NX blocks stored in persistent `host_only` XRT BOs without host BF16
+/// dequantization:
+///     Y[N] (fp32) = dequant(W_q4nx[N, K]) @ X[K] (bf16)
+///
+/// One compiled overlay (`q4nx_matvec_4col.{xclbin,bin}`, 1 amdxdna hw_context slot)
+/// serves arbitrary runtime `(N, K, is_signed, w_byte_offset)` via template BD patching
+/// (`N >= 448, N % 64 == 0`; `256 <= K <= 8192, K % 256 == 0`). Supports both synchronous
+/// multi-chunk dispatch and asynchronous non-blocking overlap with CPU threads.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+#include "modules/aie2_gemm.hpp"
+
+namespace flm {
+namespace aie2 {
+
+constexpr int kQ4MvStreams = 7;
+constexpr int kQ4MvRps = 2;
+constexpr int kQ4MvRowBlock = 32;
+constexpr int kQ4MvRowGroup = kQ4MvRowBlock * kQ4MvRps; // 64
+constexpr int kQ4MvMinN = kQ4MvStreams * kQ4MvRowGroup; // 448
+constexpr int kQ4MvColUnit = 256;
+constexpr int kQ4MvMaxK = 8192;
+constexpr int kQ4MvGroupCols = 32;
+constexpr int kQ4MvBlockBytes = 5120;
+constexpr int kQ4MvBlockWords = kQ4MvBlockBytes / 4; // 1280
+constexpr int kQ4MvXWords = 4384;                    // 4096 bf16 pairs + 256 fp32 x_gsum + 32 header
+constexpr int kQ4MvXGsumWordOff = 4096;
+constexpr int kQ4MvHdrWordOff = 4352;
+constexpr int kQ4MvRefN = 8192;
+constexpr int kQ4MvRefK = 2048;
+constexpr int kQ4MvMaxChunkRows = 65536;
+constexpr size_t kQ4MvMaxInstrCache = 512;
+
+struct Q4MvStreamSlot {
+    size_t len_idx = 0;
+    size_t off1_idx = 0;
+    size_t off2_idx = 0;
+};
+
+struct Q4MvPatchTable {
+    std::array<Q4MvStreamSlot, kQ4MvStreams> y_slots{};
+    std::array<Q4MvStreamSlot, kQ4MvStreams> w_slots{};
+    bool valid = false;
+};
+
+struct Q4MvStats {
+    uint64_t calls = 0;
+    uint64_t dispatches = 0;
+    uint64_t total_bytes = 0;
+    double total_ms = 0.0;
+    double wait_ms = 0.0;
+
+    void reset() {
+        calls = 0;
+        dispatches = 0;
+        total_bytes = 0;
+        total_ms = 0.0;
+        wait_ms = 0.0;
+    }
+};
+
+/// \brief Returns true if `(N, K)` satisfies the dynamic Q4NX matvec kernel contract.
+inline bool q4mv_supports_shape(int N, int K) noexcept {
+    return N >= kQ4MvMinN && (N % kQ4MvRowGroup) == 0 &&
+           K >= kQ4MvColUnit && K <= kQ4MvMaxK && (K % kQ4MvColUnit) == 0;
+}
+
+/// \brief Exact byte length of a contiguous `[N, K]` `vblocks=2` Q4NX weight matrix.
+inline uint64_t q4mv_weight_bytes(int N, int K) noexcept {
+    if (N <= 0 || K <= 0 || (N % kQ4MvRowBlock) != 0 || (K % kQ4MvColUnit) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(N / kQ4MvRowBlock) *
+           static_cast<uint64_t>(K / kQ4MvColUnit) *
+           static_cast<uint64_t>(kQ4MvBlockBytes);
+}
+
+/// \brief Balanced per-stream 64-row group counts across the 7 weight streams.
+inline std::array<int, kQ4MvStreams> q4mv_stream_groups(int N) noexcept {
+    std::array<int, kQ4MvStreams> grps{};
+    const int total_grps = N / kQ4MvRowGroup;
+    const int base_g = total_grps / kQ4MvStreams;
+    const int rem_g = total_grps % kQ4MvStreams;
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        grps[s] = base_g + (s < rem_g ? 1 : 0);
+    }
+    return grps;
+}
+
+/// \brief Partition `N` output rows into valid chunks of at most `max_chunk_rows`,
+/// guaranteeing every chunk has `rows >= kQ4MvMinN` and `rows % kQ4MvRowGroup == 0`.
+inline std::vector<std::pair<int, int>> plan_q4mv_row_chunks(
+    int N, int max_chunk_rows = kQ4MvMaxChunkRows) {
+    std::vector<std::pair<int, int>> chunks;
+    if (N < kQ4MvMinN || (N % kQ4MvRowGroup) != 0) {
+        return chunks;
+    }
+    const int cap = (max_chunk_rows / kQ4MvRowGroup) * kQ4MvRowGroup;
+    if (cap < 2 * kQ4MvMinN) {
+        if (N <= cap && cap >= kQ4MvMinN) {
+            chunks.emplace_back(0, N);
+        }
+        return chunks;
+    }
+    int pos = 0;
+    while (pos < N) {
+        const int rem = N - pos;
+        int take = rem;
+        if (rem > cap) {
+            take = (rem - cap < kQ4MvMinN) ? (rem - kQ4MvMinN) : cap;
+        }
+        chunks.emplace_back(pos, take);
+        pos += take;
+    }
+    return chunks;
+}
+
+/// \brief Locate and validate the 7 `(len, off1, off2)` Shim DMA BD word triples for `Y` and `W`
+/// inside the compiled `q4nx_matvec_4col.bin` template instruction stream.
+inline bool parse_q4mv_patch_table(const std::vector<uint32_t>& tpl_words,
+                                   Q4MvPatchTable& out) noexcept {
+    out = Q4MvPatchTable{};
+    if (tpl_words.size() < 64) {
+        return false;
+    }
+    const auto ref_grps = q4mv_stream_groups(kQ4MvRefN);
+    const uint32_t ref_ncb = static_cast<uint32_t>(kQ4MvRefK / kQ4MvColUnit);
+    uint32_t y_off_exp = 0;
+    uint32_t w_off_exp = 0;
+    size_t cursor = 0;
+
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        const uint32_t ylen = static_cast<uint32_t>(ref_grps[s] * kQ4MvRowGroup);
+        const uint32_t wlen = static_cast<uint32_t>(ref_grps[s] * kQ4MvRps) * ref_ncb *
+                              static_cast<uint32_t>(kQ4MvBlockWords);
+
+        size_t yi = tpl_words.size();
+        for (size_t i = cursor; i + 18 < tpl_words.size(); ++i) {
+            if (tpl_words[i] == ylen && tpl_words[i + 1] == y_off_exp && tpl_words[i + 18] == y_off_exp) {
+                yi = i;
+                break;
+            }
+        }
+        if (yi == tpl_words.size()) {
+            return false;
+        }
+        out.y_slots[s] = Q4MvStreamSlot{yi, yi + 1, yi + 18};
+
+        size_t wi = tpl_words.size();
+        for (size_t i = yi + 1; i + 18 < tpl_words.size(); ++i) {
+            if (tpl_words[i] == wlen && tpl_words[i + 1] == w_off_exp && tpl_words[i + 18] == w_off_exp) {
+                wi = i;
+                break;
+            }
+        }
+        if (wi == tpl_words.size()) {
+            return false;
+        }
+        out.w_slots[s] = Q4MvStreamSlot{wi, wi + 1, wi + 18};
+
+        y_off_exp += ylen * 4u;
+        w_off_exp += wlen * 4u;
+        cursor = wi + 19;
+    }
+
+    out.valid = true;
+    return true;
+}
+
+/// \brief Patch a copy of the template instruction stream for runtime `(N, K, w_base_off, y_base_off)`.
+inline bool patch_q4mv_insts(const std::vector<uint32_t>& tpl_words,
+                             const Q4MvPatchTable& table,
+                             int N,
+                             int K,
+                             uint64_t w_base_off,
+                             uint64_t y_base_off,
+                             std::vector<uint32_t>& out_words) {
+    if (!table.valid || !q4mv_supports_shape(N, K)) {
+        return false;
+    }
+    if ((w_base_off % 64ull) != 0 || (y_base_off % 4ull) != 0) {
+        return false;
+    }
+    const uint64_t w_total_bytes = q4mv_weight_bytes(N, K);
+    const uint64_t y_total_bytes = static_cast<uint64_t>(N) * sizeof(float);
+    constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    if (w_base_off > kMaxU32 || y_base_off > kMaxU32 ||
+        w_total_bytes > kMaxU32 - w_base_off || y_total_bytes > kMaxU32 - y_base_off) {
+        return false;
+    }
+
+    out_words = tpl_words;
+    const auto grps = q4mv_stream_groups(N);
+    const uint32_t n_cb = static_cast<uint32_t>(K / kQ4MvColUnit);
+    uint64_t y_off = y_base_off;
+    uint64_t w_off = w_base_off;
+
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        const uint32_t ylen = static_cast<uint32_t>(grps[s] * kQ4MvRowGroup);
+        const uint32_t wlen = static_cast<uint32_t>(grps[s] * kQ4MvRps) * n_cb *
+                              static_cast<uint32_t>(kQ4MvBlockWords);
+        const auto& ys = table.y_slots[s];
+        const auto& ws = table.w_slots[s];
+        if (ys.off2_idx >= out_words.size() || ws.off2_idx >= out_words.size()) {
+            return false;
+        }
+        out_words[ys.len_idx] = ylen;
+        out_words[ys.off1_idx] = static_cast<uint32_t>(y_off);
+        out_words[ys.off2_idx] = static_cast<uint32_t>(y_off);
+
+        out_words[ws.len_idx] = wlen;
+        out_words[ws.off1_idx] = static_cast<uint32_t>(w_off);
+        out_words[ws.off2_idx] = static_cast<uint32_t>(w_off);
+
+        y_off += static_cast<uint64_t>(ylen) * 4ull;
+        w_off += static_cast<uint64_t>(wlen) * 4ull;
+    }
+    return true;
+}
+
+/// \brief Pack activation `x_bf16[K]`, optional Q4_1 FP32 `x_gsum[K/32]`, and runtime dispatch header
+/// into the `kQ4MvXWords`-word `X` buffer consumed by `q4nx_matvec_4col`.
+inline bool pack_q4mv_x_header(int32_t* x_words_out,
+                               const uint16_t* x_bf16,
+                               int N,
+                               int K,
+                               bool is_signed) noexcept {
+    if (!x_words_out || !x_bf16 || !q4mv_supports_shape(N, K)) {
+        return false;
+    }
+    std::memcpy(x_words_out, x_bf16, static_cast<size_t>(K) * sizeof(uint16_t));
+
+    if (!is_signed) {
+        float* gsum_out = reinterpret_cast<float*>(x_words_out + kQ4MvXGsumWordOff);
+        const int n_groups = K / kQ4MvGroupCols;
+        for (int g = 0; g < n_groups; ++g) {
+            const uint16_t* xg = x_bf16 + g * kQ4MvGroupCols;
+#if defined(__AVX512F__)
+            __m512 lo = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg))), 16));
+            __m512 hi = _mm512_castsi512_ps(_mm512_slli_epi32(
+                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + 16))), 16));
+            gsum_out[g] = _mm512_reduce_add_ps(_mm512_add_ps(lo, hi));
+#else
+            float sum = 0.0f;
+            for (int j = 0; j < kQ4MvGroupCols; ++j) {
+                sum += bf16_to_float_scalar(xg[j]);
+            }
+            gsum_out[g] = sum;
+#endif
+        }
+    }
+
+    x_words_out[kQ4MvHdrWordOff] = K / kQ4MvColUnit;
+    x_words_out[kQ4MvHdrWordOff + 1] = is_signed ? 1 : 0;
+    const auto grps = q4mv_stream_groups(N);
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        x_words_out[kQ4MvHdrWordOff + 2 + s] = grps[s];
+    }
+    return true;
+}
+
+/// \brief Update only the 7 per-stream group counts inside an already-packed `X` buffer.
+inline void update_q4mv_x_stream_groups(int32_t* x_words_out, int N) noexcept {
+    const auto grps = q4mv_stream_groups(N);
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        x_words_out[kQ4MvHdrWordOff + 2 + s] = grps[s];
+    }
+}
+
+/// \brief Compute the number of output rows assigned to the NPU for hybrid CPU+NPU `L = 1` decode.
+///
+/// Returns `0` when the projection is below `min_mb` or incompatible with the NPU kernel.
+/// For `row_align == 64` (standard projections), snaps hybrid splits to `kQ4MvMinN` (448) when
+/// feasible so all 7 Shim weight streams / 14 AIE2 cores stay evenly balanced.
+/// For larger alignments (e.g., `row_align = 1024` for 512-row interleaved `[up, gate]` slices),
+/// snaps strictly to `row_align` boundaries.
+inline int compute_hybrid_npu_rows(int total_rows,
+                                   int K,
+                                   double npu_ratio,
+                                   double min_mb,
+                                   int row_align = kQ4MvRowGroup,
+                                   int max_npu_rows = kQ4MvMaxChunkRows) noexcept {
+    if (total_rows < kQ4MvMinN || K < kQ4MvColUnit || K > kQ4MvMaxK ||
+        (K % kQ4MvColUnit) != 0 || (total_rows % kQ4MvRowGroup) != 0 ||
+        npu_ratio <= 0.0) {
+        return 0;
+    }
+    if (row_align < kQ4MvRowGroup) {
+        row_align = kQ4MvRowGroup;
+    }
+    if ((row_align % kQ4MvRowGroup) != 0) {
+        row_align = ((row_align + kQ4MvRowGroup - 1) / kQ4MvRowGroup) * kQ4MvRowGroup;
+    }
+    const double total_mb = static_cast<double>(q4mv_weight_bytes(total_rows, K)) / (1024.0 * 1024.0);
+    if (total_mb < min_mb) {
+        return 0;
+    }
+    const int min_valid = ((kQ4MvMinN + row_align - 1) / row_align) * row_align;
+    const int max_valid = (total_rows / row_align) * row_align;
+    if (max_valid < min_valid) {
+        return 0;
+    }
+    if (npu_ratio >= 1.0) {
+        return max_valid;
+    }
+
+    int effective_max = max_valid;
+    if (max_npu_rows > 0 && max_npu_rows < effective_max) {
+        effective_max = (max_npu_rows / row_align) * row_align;
+        if (effective_max < min_valid) {
+            return 0;
+        }
+    }
+
+    const int snap = (row_align == kQ4MvRowGroup && total_rows >= 2 * kQ4MvMinN) ? kQ4MvMinN : row_align;
+    const int target = static_cast<int>(std::llround(static_cast<double>(total_rows) * npu_ratio));
+    int npu_rows = ((target + snap / 2) / snap) * snap;
+    if (npu_rows < min_valid) {
+        npu_rows = min_valid;
+    }
+    // Keep at least one alignment unit on CPU in hybrid mode when the matrix is larger than min_valid.
+    if (npu_rows >= total_rows && total_rows - row_align >= min_valid) {
+        npu_rows = ((total_rows - row_align) / snap) * snap;
+        if (npu_rows < min_valid) {
+            npu_rows = min_valid;
+        }
+    }
+    if (npu_rows > effective_max) {
+        npu_rows = (effective_max / snap) * snap;
+        if (npu_rows < min_valid) {
+            npu_rows = effective_max;
+        }
+    }
+    return (npu_rows >= kQ4MvMinN && (npu_rows % row_align) == 0) ? npu_rows : 0;
+}
+
+/// \brief Persistent `host_only` XRT weight buffer handle (CPU-safe stub when XRT is disabled).
+struct Q4MvWeightBo {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+#if FLM_AIE2_HAS_XRT
+    xrt::bo bo;
+#endif
+
+    Q4MvWeightBo() = default;
+    Q4MvWeightBo(const Q4MvWeightBo&) = delete;
+    Q4MvWeightBo& operator=(const Q4MvWeightBo&) = delete;
+
+    Q4MvWeightBo(Q4MvWeightBo&& other) noexcept
+        : ptr(other.ptr), bytes(other.bytes)
+#if FLM_AIE2_HAS_XRT
+          , bo(std::move(other.bo))
+#endif
+    {
+        other.ptr = nullptr;
+        other.bytes = 0;
+    }
+
+    Q4MvWeightBo& operator=(Q4MvWeightBo&& other) noexcept {
+        if (this != &other) {
+            ptr = other.ptr;
+            bytes = other.bytes;
+#if FLM_AIE2_HAS_XRT
+            bo = std::move(other.bo);
+#endif
+            other.ptr = nullptr;
+            other.bytes = 0;
+        }
+        return *this;
+    }
+
+    bool valid() const noexcept { return ptr != nullptr && bytes > 0; }
+
+    void sync_to_device(size_t offset = 0, size_t len = 0) {
+#if FLM_AIE2_HAS_XRT
+        if (!valid()) {
+            return;
+        }
+        if (len == 0 && offset == 0) {
+            bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        } else {
+            const size_t sync_len = (len == 0 && offset < bytes) ? (bytes - offset) : len;
+            if (offset < bytes && sync_len > 0 && sync_len <= bytes - offset) {
+                bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, sync_len, offset);
+            }
+        }
+#else
+        (void)offset;
+        (void)len;
+#endif
+    }
+};
+
+/// \brief Dynamic-shape 4-column 14-core AIE2 Q4NX `L = 1` matvec executor.
+class Q4MatvecEngine {
+public:
+    /// \brief RAII handle for an in-flight asynchronous NPU matvec dispatch.
+    /// Holds the engine mutex while active and safely waits on teardown if abandoned.
+    class AsyncOp {
+    public:
+        AsyncOp() = default;
+        AsyncOp(const AsyncOp&) = delete;
+        AsyncOp& operator=(const AsyncOp&) = delete;
+
+        ~AsyncOp() noexcept { abort_if_inflight(); }
+
+        bool active() const noexcept { return active_; }
+        int rows() const noexcept { return n_rows_; }
+
+    private:
+        friend class Q4MatvecEngine;
+
+        void abort_if_inflight() noexcept {
+#if FLM_AIE2_HAS_XRT
+            if (active_ && run_) {
+                try {
+                    (void)run_->wait();
+                } catch (...) {
+                }
+            }
+#endif
+            active_ = false;
+            n_rows_ = 0;
+            w_bytes_ = 0;
+#if FLM_AIE2_HAS_XRT
+            run_ = nullptr;
+#endif
+            if (lock_.owns_lock()) {
+                lock_.unlock();
+            }
+        }
+
+        std::unique_lock<std::mutex> lock_;
+        bool active_ = false;
+        int n_rows_ = 0;
+        uint64_t w_bytes_ = 0;
+        std::chrono::steady_clock::time_point t_start_{};
+#if FLM_AIE2_HAS_XRT
+        xrt::run* run_ = nullptr;
+#endif
+    };
+
+    Q4MatvecEngine() = default;
+    ~Q4MatvecEngine() = default;
+
+    Q4MatvecEngine(const Q4MatvecEngine&) = delete;
+    Q4MatvecEngine& operator=(const Q4MatvecEngine&) = delete;
+
+    bool ready() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return ready_;
+    }
+
+    Q4MvStats stats() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return stats_;
+    }
+
+    void reset_stats() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stats_.reset();
+    }
+
+#if FLM_AIE2_HAS_XRT
+    /// \brief Opportunistically load `q4nx_matvec_4col.{xclbin,bin}` on `shared_device`.
+    /// Returns false cleanly if files are missing or the 6-hw_context budget is exhausted.
+    bool init(xrt::device* shared_device,
+              const std::string& overlay_dir,
+              bool verbose = false) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        reset_unlocked();
+        device_ = shared_device;
+        if (!device_ || overlay_dir.empty()) {
+            return false;
+        }
+        const std::filesystem::path xclbin_p = std::filesystem::path(overlay_dir) / "q4nx_matvec_4col.xclbin";
+        const std::filesystem::path insts_p = std::filesystem::path(overlay_dir) / "q4nx_matvec_4col.bin";
+        if (!std::filesystem::exists(xclbin_p) || !std::filesystem::exists(insts_p)) {
+            return false;
+        }
+
+        std::ifstream ifs(insts_p, std::ios::binary | std::ios::ate);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        const std::streamsize insts_bytes = ifs.tellg();
+        if (insts_bytes <= 0 || (insts_bytes % 4) != 0) {
+            return false;
+        }
+        ifs.seekg(0, std::ios::beg);
+        tpl_words_.resize(static_cast<size_t>(insts_bytes / 4));
+        if (!ifs.read(reinterpret_cast<char*>(tpl_words_.data()), insts_bytes)) {
+            reset_unlocked();
+            return false;
+        }
+        if (!parse_q4mv_patch_table(tpl_words_, patch_table_)) {
+            if (verbose) {
+                std::fprintf(stderr, "[aie2_q4mv] failed to parse BD patch slots from %s\n",
+                             insts_p.string().c_str());
+            }
+            reset_unlocked();
+            return false;
+        }
+
+        try {
+            xrt::xclbin xb(xclbin_p.string());
+            const auto uuid = device_->register_xclbin(xb);
+            hw_ctx_ = xrt::hw_context(*device_, uuid);
+            kernel_ = xrt::kernel(hw_ctx_, "MLIR_AIE");
+            ninstr_ = static_cast<uint32_t>(tpl_words_.size());
+
+            x_bo_ = xrt::bo(*device_, static_cast<size_t>(kQ4MvXWords) * sizeof(int32_t),
+                            xrt::bo::flags::host_only, kernel_.group_id(4));
+            y_bo_ = xrt::bo(*device_, static_cast<size_t>(kQ4MvMaxChunkRows) * sizeof(float),
+                            xrt::bo::flags::host_only, kernel_.group_id(5));
+            x_map_ = x_bo_.map<int32_t*>();
+            y_map_ = y_bo_.map<float*>();
+            std::memset(x_map_, 0, static_cast<size_t>(kQ4MvXWords) * sizeof(int32_t));
+            std::memset(y_map_, 0, static_cast<size_t>(kQ4MvMaxChunkRows) * sizeof(float));
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            y_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+            run_ = xrt::run(kernel_);
+            run_.set_arg(0, uint32_t{3});
+            run_.set_arg(2, ninstr_);
+            run_.set_arg(4, x_bo_);
+            run_.set_arg(5, y_bo_);
+
+            ready_ = true;
+            return true;
+        } catch (const std::exception& e) {
+            if (verbose) {
+                std::fprintf(stderr, "[aie2_q4mv] skipping Q4NX L=1 matvec overlay: %s\n", e.what());
+            }
+            reset_unlocked();
+            return false;
+        }
+    }
+
+    /// \brief Allocate a persistent `host_only` XRT BO suitable for direct NPU weight streaming.
+    Q4MvWeightBo alloc_weight_bo(size_t bytes) {
+        Q4MvWeightBo out;
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ready_ || !device_ || bytes == 0) {
+            return out;
+        }
+        // Round up to 64-byte DMA alignment.
+        const size_t aligned = (bytes + 63ull) & ~size_t{63};
+        try {
+            out.bo = xrt::bo(*device_, aligned, xrt::bo::flags::host_only, kernel_.group_id(3));
+            out.ptr = out.bo.map<uint8_t*>();
+            out.bytes = aligned;
+        } catch (const std::exception&) {
+            out = Q4MvWeightBo{};
+        }
+        return out;
+    }
+
+    /// \brief Launch a single non-blocking NPU matvec (`N <= kQ4MvMaxChunkRows`).
+    bool start_async(AsyncOp& op,
+                     const Q4MvWeightBo& w_bo,
+                     uint64_t w_byte_offset,
+                     int N,
+                     int K,
+                     bool is_signed,
+                     const uint16_t* x_bf16) {
+        op.abort_if_inflight();
+        std::unique_lock<std::mutex> lock(mtx_);
+        if (!ready_ || !w_bo.valid() || !x_bf16 || N > kQ4MvMaxChunkRows || !q4mv_supports_shape(N, K)) {
+            return false;
+        }
+        const uint64_t w_bytes = q4mv_weight_bytes(N, K);
+        if ((w_byte_offset % 64ull) != 0 || w_byte_offset > w_bo.bytes || w_bytes > w_bo.bytes - w_byte_offset) {
+            return false;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        xrt::bo* instr_bo = get_or_create_instr_bo_unlocked(N, K, w_byte_offset, 0);
+        if (!instr_bo) {
+            return false;
+        }
+        if (!pack_q4mv_x_header(x_map_, x_bf16, N, K, is_signed)) {
+            return false;
+        }
+        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+        run_.set_arg(1, *instr_bo);
+        run_.set_arg(3, w_bo.bo);
+        run_.start();
+
+        op.lock_ = std::move(lock);
+        op.active_ = true;
+        op.n_rows_ = N;
+        op.w_bytes_ = w_bytes;
+        op.t_start_ = t0;
+        op.run_ = &run_;
+        return true;
+    }
+
+    /// \brief Wait for an in-flight asynchronous dispatch and write FP32 results to `y_f32_out`.
+    bool finish_async(AsyncOp& op, float* y_f32_out) {
+        return finish_async_impl(op, y_f32_out, nullptr);
+    }
+
+    /// \brief Wait for an in-flight asynchronous dispatch and write BF16 results to `y_bf16_out`.
+    bool finish_async_bf16(AsyncOp& op, uint16_t* y_bf16_out) {
+        return finish_async_impl(op, nullptr, y_bf16_out);
+    }
+
+    /// \brief Synchronous matvec supporting arbitrarily large `N` via automatic chunking (FP32 output).
+    bool matvec_f32(const Q4MvWeightBo& w_bo,
+                    uint64_t w_byte_offset,
+                    int N,
+                    int K,
+                    bool is_signed,
+                    const uint16_t* x_bf16,
+                    float* y_f32_out) {
+        if (!y_f32_out) {
+            return false;
+        }
+        return matvec_sync_impl(w_bo, w_byte_offset, N, K, is_signed, x_bf16, y_f32_out, nullptr);
+    }
+
+    /// \brief Synchronous matvec supporting arbitrarily large `N` via automatic chunking (BF16 output).
+    bool matvec_bf16(const Q4MvWeightBo& w_bo,
+                     uint64_t w_byte_offset,
+                     int N,
+                     int K,
+                     bool is_signed,
+                     const uint16_t* x_bf16,
+                     uint16_t* y_bf16_out) {
+        if (!y_bf16_out) {
+            return false;
+        }
+        return matvec_sync_impl(w_bo, w_byte_offset, N, K, is_signed, x_bf16, nullptr, y_bf16_out);
+    }
+
+private:
+    bool finish_async_impl(AsyncOp& op, float* y_f32_out, uint16_t* y_bf16_out) {
+        if (!op.active_ || !op.run_) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock_guard(std::move(op.lock_));
+        xrt::run* run_ptr = op.run_;
+        const int n_rows = op.n_rows_;
+        const uint64_t w_bytes = op.w_bytes_;
+        const auto t_start = op.t_start_;
+
+        op.active_ = false;
+        op.run_ = nullptr;
+        op.n_rows_ = 0;
+        op.w_bytes_ = 0;
+
+        const auto tw0 = std::chrono::steady_clock::now();
+        const ert_cmd_state state = run_ptr->wait();
+        const auto tw1 = std::chrono::steady_clock::now();
+
+        const bool ok = (state == ERT_CMD_STATE_COMPLETED);
+        if (ok && (y_f32_out || y_bf16_out)) {
+            const size_t y_bytes = static_cast<size_t>(n_rows) * sizeof(float);
+            y_bo_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_bytes, 0);
+            if (y_f32_out) {
+                std::memcpy(y_f32_out, y_map_, y_bytes);
+            } else {
+                convert_fp32_to_bf16_row(y_bf16_out, y_map_, n_rows);
+            }
+        }
+        if (ok) {
+            const auto t1 = std::chrono::steady_clock::now();
+            stats_.calls += 1;
+            stats_.dispatches += 1;
+            stats_.total_bytes += w_bytes;
+            stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            stats_.total_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
+        }
+        return ok;
+    }
+
+    bool matvec_sync_impl(const Q4MvWeightBo& w_bo,
+                          uint64_t w_byte_offset,
+                          int N,
+                          int K,
+                          bool is_signed,
+                          const uint16_t* x_bf16,
+                          float* y_f32_out,
+                          uint16_t* y_bf16_out) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ready_ || !w_bo.valid() || !x_bf16 || !q4mv_supports_shape(N, K)) {
+            return false;
+        }
+        const uint64_t total_w_bytes = q4mv_weight_bytes(N, K);
+        if ((w_byte_offset % 64ull) != 0 || w_byte_offset > w_bo.bytes ||
+            total_w_bytes > w_bo.bytes - w_byte_offset) {
+            return false;
+        }
+        const auto chunks = plan_q4mv_row_chunks(N, kQ4MvMaxChunkRows);
+        if (chunks.empty()) {
+            return false;
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        const uint64_t bytes_per_64_rows = q4mv_weight_bytes(kQ4MvRowGroup, K);
+        double wait_accum_ms = 0.0;
+
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            const int row0 = chunks[ci].first;
+            const int rows = chunks[ci].second;
+            const uint64_t chunk_off = w_byte_offset +
+                                       static_cast<uint64_t>(row0 / kQ4MvRowGroup) * bytes_per_64_rows;
+            xrt::bo* instr_bo = get_or_create_instr_bo_unlocked(rows, K, chunk_off, 0);
+            if (!instr_bo) {
+                return false;
+            }
+            if (ci == 0) {
+                if (!pack_q4mv_x_header(x_map_, x_bf16, rows, K, is_signed)) {
+                    return false;
+                }
+            } else {
+                update_q4mv_x_stream_groups(x_map_, rows);
+            }
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+
+            run_.set_arg(1, *instr_bo);
+            run_.set_arg(3, w_bo.bo);
+            run_.start();
+            const auto tw0 = std::chrono::steady_clock::now();
+            const ert_cmd_state state = run_.wait();
+            const auto tw1 = std::chrono::steady_clock::now();
+            wait_accum_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            if (state != ERT_CMD_STATE_COMPLETED) {
+                return false;
+            }
+
+            const size_t y_bytes = static_cast<size_t>(rows) * sizeof(float);
+            y_bo_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_bytes, 0);
+            if (y_f32_out) {
+                std::memcpy(y_f32_out + row0, y_map_, y_bytes);
+            } else {
+                convert_fp32_to_bf16_row(y_bf16_out + row0, y_map_, rows);
+            }
+        }
+
+        const auto t_end = std::chrono::steady_clock::now();
+        stats_.calls += 1;
+        stats_.dispatches += chunks.size();
+        stats_.total_bytes += total_w_bytes;
+        stats_.wait_ms += wait_accum_ms;
+        stats_.total_ms += std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        return true;
+    }
+    struct InstrKey {
+        int N = 0;
+        int K = 0;
+        uint64_t w_off = 0;
+        uint64_t y_off = 0;
+        bool operator==(const InstrKey& o) const noexcept {
+            return N == o.N && K == o.K && w_off == o.w_off && y_off == o.y_off;
+        }
+    };
+
+    struct InstrKeyHash {
+        size_t operator()(const InstrKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(k.N) * 0x9E3779B97F4A7C15ull;
+            h ^= static_cast<uint64_t>(k.K) * 0xBF58476D1CE4E5B9ull;
+            h ^= k.w_off * 0x94D049BB133111EBull;
+            h ^= (k.y_off + 1ull) * 0xD6E8FEB86659FD93ull;
+            h ^= (h >> 30);
+            return static_cast<size_t>(h);
+        }
+    };
+
+    xrt::bo* get_or_create_instr_bo_unlocked(int N, int K, uint64_t w_off, uint64_t y_off) {
+        const InstrKey key{N, K, w_off, y_off};
+        auto it = instr_cache_.find(key);
+        if (it != instr_cache_.end()) {
+            return &it->second;
+        }
+        if (instr_cache_.size() >= kQ4MvMaxInstrCache) {
+            instr_cache_.clear();
+        }
+        std::vector<uint32_t> patched;
+        if (!patch_q4mv_insts(tpl_words_, patch_table_, N, K, w_off, y_off, patched)) {
+            return nullptr;
+        }
+        try {
+            const size_t bytes = patched.size() * sizeof(uint32_t);
+            xrt::bo bo(*device_, bytes, xrt::bo::flags::cacheable, kernel_.group_id(1));
+            std::memcpy(bo.map<void*>(), patched.data(), bytes);
+            bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            auto [ins_it, inserted] = instr_cache_.emplace(key, std::move(bo));
+            return &ins_it->second;
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }
+
+    void reset_unlocked() {
+        ready_ = false;
+        device_ = nullptr;
+        ninstr_ = 0;
+        x_map_ = nullptr;
+        y_map_ = nullptr;
+        tpl_words_.clear();
+        patch_table_ = Q4MvPatchTable{};
+        instr_cache_.clear();
+        run_ = xrt::run{};
+        x_bo_ = xrt::bo{};
+        y_bo_ = xrt::bo{};
+        kernel_ = xrt::kernel{};
+        hw_ctx_ = xrt::hw_context{};
+        stats_.reset();
+    }
+
+    xrt::device* device_ = nullptr;
+    xrt::hw_context hw_ctx_;
+    xrt::kernel kernel_;
+    xrt::run run_;
+    xrt::bo x_bo_;
+    xrt::bo y_bo_;
+    int32_t* x_map_ = nullptr;
+    float* y_map_ = nullptr;
+    uint32_t ninstr_ = 0;
+    std::vector<uint32_t> tpl_words_;
+    Q4MvPatchTable patch_table_;
+    std::unordered_map<InstrKey, xrt::bo, InstrKeyHash> instr_cache_;
+#else
+    template <typename DeviceT>
+    bool init(DeviceT*, const std::string&, bool = false) {
+        return false;
+    }
+
+    Q4MvWeightBo alloc_weight_bo(size_t) { return Q4MvWeightBo{}; }
+
+    bool start_async(AsyncOp&, const Q4MvWeightBo&, uint64_t, int, int, bool, const uint16_t*) {
+        return false;
+    }
+
+    bool finish_async(AsyncOp&, float*) { return false; }
+
+    bool finish_async_bf16(AsyncOp&, uint16_t*) { return false; }
+
+    bool matvec_f32(const Q4MvWeightBo&, uint64_t, int, int, bool, const uint16_t*, float*) {
+        return false;
+    }
+
+    bool matvec_bf16(const Q4MvWeightBo&, uint64_t, int, int, bool, const uint16_t*, uint16_t*) {
+        return false;
+    }
+#endif
+
+private:
+    mutable std::mutex mtx_;
+    bool ready_ = false;
+    Q4MvStats stats_;
+};
+
+} // namespace aie2
+} // namespace flm
+
+#endif // __FLM_AIE2_Q4MV_HPP__
