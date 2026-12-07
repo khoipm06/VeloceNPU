@@ -6,6 +6,7 @@
 #include "models/qwen3/qwen3_npu.hpp"
 #include "qwen3_model_def.hpp"
 #include "qwen3_prefill.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct qwen3_npu::Impl{
@@ -92,6 +93,27 @@ struct qwen3_npu::Impl{
     int current_context_length;
     /// @brief highest context length reached since the K/V rows past it were last zero (see kv_rows_zero)
     size_t dirty_rows = 0;
+
+    // AIE2 (NPU1 / Phoenix / Hawk Point) execution path: genuine 16-core AIE2
+    // BF16 GEMM prefill with fused AVX-512 Q4NX host decode and host KV cache.
+    struct aie2_layer_views {
+        flm::q4nx::qmat q_proj;
+        flm::q4nx::qmat k_proj;
+        flm::q4nx::qmat v_proj;
+        flm::q4nx::qmat o_proj;
+        flm::q4nx::qmat ffn_up;
+        flm::q4nx::qmat ffn_gate;
+        flm::q4nx::qmat ffn_down;
+    };
+    bool is_aie2 = false;
+    float aie2_rms_eps = qwen3_desc::rms_eps;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+    std::vector<aie2_layer_views> aie2_layers;
+    flm::q4nx::qmat aie2_lm_head;
+
+    void _aie2_build_views();
+    buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids);
 };
 
 #endif

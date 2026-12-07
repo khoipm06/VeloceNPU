@@ -21,6 +21,41 @@ qwen3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
 
+    this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
+    this->aie2_rms_eps = this->config.get<f32>("rms_norm_eps", qwen3_desc::rms_eps);
+    if (this->is_aie2) {
+        this->layer_app_manager = nullptr;
+        rms_weights.resize(desc.num_hidden_layers);
+        proj_weights.resize(desc.num_hidden_layers);
+        kv_caches.resize(desc.num_hidden_layers);
+        rope_rms_weights.resize(desc.num_hidden_layers);
+        const size_t kv_cache_size = desc.get_kv_cache_size(this->MAX_L);
+        for (size_t i = 0; i < desc.num_hidden_layers; i++) {
+            proj_weights[i] = buffer<u8>(desc.total_proj_weights_byte_size);
+            rms_weights[i] = buffer<bf16>(desc.rms_weights_byte_size / sizeof(bf16));
+            kv_caches[i] = buffer<bf16>(kv_cache_size);
+            kv_caches[i].memset((bf16)0.0f);
+            rope_rms_weights[i] = buffer<bf16>(desc.rope_rms_weights_byte_size / sizeof(bf16));
+            rope_rms_weights[i].memset((bf16)0.0f);
+        }
+        x = buffer<bf16>(desc.D);
+        lm_head_weights = buffer<u8>(desc.get_lm_head_w_size());
+        final_rms_weight = buffer<bf16>(desc.D);
+        logits = buffer<bf16>(desc.vocab_size_padded);
+        logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
+
+        const size_t band = static_cast<size_t>(this->MAX_L) * (desc.DK / 2);
+        this->K03_offset = 0;
+        this->K47_offset = band;
+        this->V03_offset = band * 2;
+        this->V47_offset = band * 3;
+        this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+        this->aie2_runner->init(npu_instance, this->config.exec_path, "qwen3");
+        this->set_context_length(0);
+        return;
+    }
+
     this->sequence = std::make_unique<qwen3_npu_sequence>(this->desc, config, MAX_L);
 
     layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
@@ -69,6 +104,156 @@ qwen3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     this->lm_head_run = this->lm_head.create_run(this->logits, this->lm_head_weights, this->x, this->final_rms_weight);
 }
 
+void qwen3_npu::Impl::_aie2_build_views()
+{
+    using namespace flm::q4nx;
+    aie2_layers.resize(desc.num_hidden_layers);
+    const int D = static_cast<int>(desc.D);
+    const int DQ = static_cast<int>(desc.DQ);
+    const int DK = static_cast<int>(desc.DK);
+    const int I = static_cast<int>(desc.intermediate_size);
+
+    for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
+        auto& wd = *desc.weight_desc[i];
+        const uint8_t* base = proj_weights[i].data();
+        auto& lv = aie2_layers[i];
+
+        lv.k_proj = qmat{base + wd.attn_k.offset, DK, D, false, 2, 0, 0};
+        lv.k_proj.is_signed = detect_q4_signed(lv.k_proj, false);
+        const bool is_s = lv.k_proj.is_signed;
+        lv.v_proj = qmat{base + wd.attn_v.offset, DK, D, is_s, 2, 0, 0};
+        lv.q_proj = qmat{base + wd.attn_q.offset, DQ, D, is_s, 2, 0, 0};
+        lv.o_proj = qmat{base + wd.attn_output.offset, D, DQ, is_s, 2, 0, 0};
+
+        const int slices = I / qwen3_desc::UP_GATE_OUTDIM_REORDER;
+        const size_t slice_bytes = wd.ffn_up.get_size() / static_cast<size_t>(slices);
+        const int slice_rb = qwen3_desc::UP_GATE_OUTDIM_REORDER / QB_ROWS;
+        lv.ffn_up = qmat{base + wd.ffn_up.offset, I, D, is_s, 2, slice_rb, slice_bytes * 2};
+        lv.ffn_gate = qmat{base + wd.ffn_up.offset + slice_bytes, I, D, is_s, 2, slice_rb, slice_bytes * 2};
+        lv.ffn_down = qmat{base + wd.ffn_down.offset, D, I, is_s, 2, 0, 0};
+    }
+
+    aie2_lm_head = qmat{lm_head_weights.data(), static_cast<int>(desc.vocab_size), D, false, 2, 0, 0};
+    aie2_lm_head.is_signed = detect_q4_signed(aie2_lm_head, false);
+}
+
+buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
+{
+    using namespace flm::q4nx;
+    const int D = static_cast<int>(desc.D);
+    const int DQ = static_cast<int>(desc.DQ);
+    const int DK = static_cast<int>(desc.DK);
+    const int DH = static_cast<int>(desc.DH);
+    const int I = static_cast<int>(desc.intermediate_size);
+    const int nh = static_cast<int>(desc.num_heads);
+    const int nkv = static_cast<int>(desc.num_kv_heads);
+    const float eps = this->aie2_rms_eps;
+    const int pos0 = this->current_context_length;
+
+    std::vector<uint16_t> x_buf(static_cast<size_t>(n) * D);
+    for (int t = 0; t < n; t++) {
+        buffer<bf16> row(reinterpret_cast<bf16*>(&x_buf[static_cast<size_t>(t) * D]), static_cast<size_t>(D));
+        this->embedding->forward(ids[t], row);
+    }
+
+    std::vector<uint16_t> h_buf(static_cast<size_t>(n) * D);
+    std::vector<uint16_t> mix_buf(static_cast<size_t>(n) * D);
+    std::vector<uint16_t> q(static_cast<size_t>(n) * DQ);
+    std::vector<uint16_t> k(static_cast<size_t>(n) * DK);
+    std::vector<uint16_t> v(static_cast<size_t>(n) * DK);
+    std::vector<uint16_t> attn_o(static_cast<size_t>(n) * DQ);
+    std::vector<uint16_t> up_buf(static_cast<size_t>(n) * I);
+    std::vector<uint16_t> gate_buf(static_cast<size_t>(n) * I);
+
+    for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
+        const auto& wd = *desc.weight_desc[li];
+        const auto& lv = aie2_layers[li];
+        const uint8_t* rms_base = reinterpret_cast<const uint8_t*>(rms_weights[li].data());
+        const uint16_t* pre_norm = reinterpret_cast<const uint16_t*>(rms_base + wd.input_layer_norm.offset);
+        const uint16_t* post_norm = reinterpret_cast<const uint16_t*>(rms_base + wd.post_attntion_norm.offset);
+        const uint8_t* rr_base = reinterpret_cast<const uint8_t*>(rope_rms_weights[li].data());
+        const uint16_t* q_norm_w = reinterpret_cast<const uint16_t*>(rr_base + wd.attn_q_norm.offset);
+        const uint16_t* k_norm_w = reinterpret_cast<const uint16_t*>(rr_base + wd.attn_k_norm.offset);
+
+        for (int t = 0; t < n; t++) {
+            rms_norm_vec(&h_buf[static_cast<size_t>(t) * D], &x_buf[static_cast<size_t>(t) * D], pre_norm, D, eps);
+        }
+
+        aie2_runner->linear(q.data(), DQ, lv.q_proj, h_buf.data(), D, n, "q_proj");
+        aie2_runner->linear(k.data(), DK, lv.k_proj, h_buf.data(), D, n, "k_proj");
+        aie2_runner->linear(v.data(), DK, lv.v_proj, h_buf.data(), D, n, "v_proj");
+
+        uint16_t* kv = u16p(kv_caches[li].data());
+        #pragma omp parallel num_threads(host_threads())
+        {
+            std::vector<float> cosv(static_cast<size_t>(DH / 2));
+            std::vector<float> sinv(static_cast<size_t>(DH / 2));
+            #pragma omp for schedule(static)
+            for (int t = 0; t < n; t++) {
+                const int pos = pos0 + t;
+                for (int j = 0; j < DH / 2; j++) {
+                    cosv[j] = std::cos(desc.inv_freq[j] * pos);
+                    sinv[j] = std::sin(desc.inv_freq[j] * pos);
+                }
+                for (int hd = 0; hd < nh; hd++) {
+                    uint16_t* qh = &q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
+                    rms_norm_vec(qh, qh, q_norm_w, DH, eps);
+                    rope_head(qh, cosv.data(), sinv.data(), DH);
+                }
+                for (int kh = 0; kh < nkv; kh++) {
+                    uint16_t* kk = &k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH];
+                    rms_norm_vec(kk, kk, k_norm_w, DH, eps);
+                    rope_head(kk, cosv.data(), sinv.data(), DH);
+                    const size_t k_off = striped_kv_index(false, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
+                                                          desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
+                    const size_t v_off = striped_kv_index(true, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
+                                                          desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
+                    std::memcpy(kv + k_off, kk, static_cast<size_t>(DH) * sizeof(uint16_t));
+                    std::memcpy(kv + v_off, &v[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], static_cast<size_t>(DH) * sizeof(uint16_t));
+                }
+            }
+        }
+
+        gqa_attention_host(attn_o.data(), q.data(), kv, n, pos0, desc.num_heads, desc.num_kv_heads, desc.DH,
+                           K03_offset, K47_offset, V03_offset, V47_offset);
+        aie2_runner->linear(mix_buf.data(), D, lv.o_proj, attn_o.data(), DQ, n, "o_proj");
+        residual_add(x_buf.data(), mix_buf.data(), static_cast<size_t>(n) * D);
+
+        for (int t = 0; t < n; t++) {
+            rms_norm_vec(&h_buf[static_cast<size_t>(t) * D], &x_buf[static_cast<size_t>(t) * D], post_norm, D, eps);
+        }
+        aie2_runner->linear(up_buf.data(), I, lv.ffn_up, h_buf.data(), D, n, "ffn_up");
+        aie2_runner->linear(gate_buf.data(), I, lv.ffn_gate, h_buf.data(), D, n, "ffn_gate");
+        swiglu_bf16(gate_buf.data(), gate_buf.data(), up_buf.data(), static_cast<size_t>(n) * I);
+        aie2_runner->linear(mix_buf.data(), D, lv.ffn_down, gate_buf.data(), I, n, "ffn_down");
+        residual_add(x_buf.data(), mix_buf.data(), static_cast<size_t>(n) * D);
+    }
+
+    current_context_length += n;
+    dirty_rows = std::max(dirty_rows, static_cast<size_t>(current_context_length));
+    if (!want_logits) return buffer<bf16>();
+
+    std::vector<uint16_t> last(static_cast<size_t>(D));
+    rms_norm_vec(last.data(), &x_buf[static_cast<size_t>(n - 1) * D], u16p(final_rms_weight.data()), D, eps);
+    matmul(u16p(logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, last.data(), D, 1);
+    return logits_valid;
+}
+
+buffer<bf16> qwen3_npu::Impl::_aie2_prefill(std::vector<int>& ids)
+{
+    if (ids.empty()) return logits_valid;
+    aie2_runner->begin_prefill();
+    constexpr int CHUNK = 256;
+    const int total = static_cast<int>(ids.size());
+    for (int begin = 0; begin < total; begin += CHUNK) {
+        const int n = std::min(CHUNK, total - begin);
+        const bool last = (begin + n == total);
+        (void)_aie2_run(ids.data() + begin, n, last);
+    }
+    aie2_runner->end_prefill(total, "qwen3");
+    return logits_valid;
+}
+
 void qwen3_npu::Impl::load_weights(Q4NX &q4nx)
 {
     this->embedding->init_weights(&q4nx, "model.embed_tokens");
@@ -79,6 +264,9 @@ void qwen3_npu::Impl::load_weights(Q4NX &q4nx)
             this->proj_weights[layer_idx],
             this->rms_weights[layer_idx],
             this->rope_rms_weights[layer_idx]);
+    }
+    if (this->is_aie2) {
+        this->_aie2_build_views();
     }
     this->clear_context();
 }
@@ -110,6 +298,9 @@ void qwen3_npu::Impl::set_context_length(int L)
 {
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->is_aie2) {
+        return;
+    }
 
     this->sequence->gen_layer_rtp_seq(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
@@ -129,6 +320,9 @@ void qwen3_npu::Impl::set_context_length(int L)
 
 buffer<bf16> qwen3_npu::Impl::forward(int ids)
 {
+    if (this->is_aie2) {
+        return this->_aie2_run(&ids, 1, true);
+    }
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -155,6 +349,9 @@ buffer<bf16> qwen3_npu::Impl::forward(int ids)
 
 buffer<bf16> qwen3_npu::Impl::prefill(std::vector<int> &ids, void *payload)
 {
+    if (this->is_aie2) {
+        return this->_aie2_prefill(ids);
+    }
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -209,7 +406,7 @@ buffer<bf16> qwen3_npu::Impl::_prefill_with_mm(std::vector<int> &ids)
 
 buffer<bf16> qwen3_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
-    this->kv_caches[layer_idx].sync_from_device();
+    if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16 *k_cache_ptr = this->kv_caches[layer_idx].data();
     uint32_t offset = idx * desc.DH * 4;
@@ -221,7 +418,7 @@ buffer<bf16> qwen3_npu::Impl::get_k_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3_npu::Impl::get_v_cache(int layer_idx, int idx)
 {
-    this->kv_caches[layer_idx].sync_from_device();
+    if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16 *v_cache_ptr = this->kv_caches[layer_idx].data();
     uint32_t offset = idx * desc.DH * 4;
@@ -232,6 +429,12 @@ buffer<bf16> qwen3_npu::Impl::get_v_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3_npu::Impl::get_logits(buffer<bf16> &predict)
 {
+    if (this->is_aie2) {
+        std::vector<uint16_t> last(desc.D);
+        flm::q4nx::rms_norm_vec(last.data(), flm::q4nx::u16p(predict.data()), flm::q4nx::u16p(final_rms_weight.data()), static_cast<int>(desc.D), this->aie2_rms_eps);
+        flm::q4nx::matmul(flm::q4nx::u16p(this->logits.data()), static_cast<int>(desc.vocab_size), aie2_lm_head, last.data(), static_cast<int>(desc.D), 1);
+        return this->logits_valid;
+    }
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -242,7 +445,11 @@ buffer<bf16> qwen3_npu::Impl::get_logits(buffer<bf16> &predict)
 void qwen3_npu::Impl::clear_context()
 {
     // saved states hold their own copies of the rows; the live ones must not leak into the next conversation
-    kv_rows_zero(this->kv_caches, kv_layout(), 0, this->dirty_rows);
+    if (this->is_aie2) {
+        flm::q4nx::host_kv_zero(this->kv_caches, kv_layout(), 0, this->dirty_rows);
+    } else {
+        kv_rows_zero(this->kv_caches, kv_layout(), 0, this->dirty_rows);
+    }
     this->dirty_rows = 0;
     this->set_context_length(0);
 }
@@ -289,17 +496,23 @@ std::unique_ptr<hybrid_engine_state> qwen3_npu::Impl::new_state()
 int qwen3_npu::Impl::read_state(hybrid_engine_state& state, int kv_from)
 {
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
-    return kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from);
+    return this->is_aie2
+        ? flm::q4nx::host_kv_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from)
+        : kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from);
 }
 
 int qwen3_npu::Impl::write_state_kv(const hybrid_engine_state& state)
 {
-    return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
+    return this->is_aie2
+        ? flm::q4nx::host_kv_write(state, this->kv_caches, kv_layout(), this->MAX_L)
+        : kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
 }
 
 int qwen3_npu::Impl::write_state(const hybrid_engine_state& state)
 {
-    const int length = kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
+    const int length = this->is_aie2
+        ? flm::q4nx::host_kv_write(state, this->kv_caches, kv_layout(), this->MAX_L)
+        : kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
     if (length < 0)
     {
         header_print_r("FLM", "No valid state to write");
@@ -307,7 +520,11 @@ int qwen3_npu::Impl::write_state(const hybrid_engine_state& state)
     }
     header_print_r("FLM", "Writing state at context length " + std::to_string(length));
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine
-    kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows);
+    if (this->is_aie2) {
+        flm::q4nx::host_kv_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows);
+    } else {
+        kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows);
+    }
     this->dirty_rows = static_cast<size_t>(length);
     this->set_context_length(length);
     return length;
@@ -327,24 +544,35 @@ void qwen3_npu::Impl::update_max_length(uint32_t MAX_L)
     size_t original_k47_offset = this->K47_offset;
     size_t original_v03_offset = this->V03_offset;
     size_t original_v47_offset = this->V47_offset;
-    this->sequence->set_max_length(MAX_L);
-    this->K03_offset = this->sequence->get_k03_offset();
-    this->K47_offset = this->sequence->get_k47_offset();
-    this->V03_offset = this->sequence->get_v03_offset();
-    this->V47_offset = this->sequence->get_v47_offset();
-    // both the cache layout and MAX_L are baked into the cached mha sequence
-    this->pctx->set_max_length(MAX_L);
-    this->pctx->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
+    if (this->is_aie2) {
+        const size_t band = static_cast<size_t>(MAX_L) * (desc.DK / 2);
+        this->K03_offset = 0;
+        this->K47_offset = band;
+        this->V03_offset = band * 2;
+        this->V47_offset = band * 3;
+    } else {
+        this->sequence->set_max_length(MAX_L);
+        this->K03_offset = this->sequence->get_k03_offset();
+        this->K47_offset = this->sequence->get_k47_offset();
+        this->V03_offset = this->sequence->get_v03_offset();
+        this->V47_offset = this->sequence->get_v47_offset();
+        // both the cache layout and MAX_L are baked into the cached mha sequence
+        this->pctx->set_max_length(MAX_L);
+        this->pctx->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
+    }
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++)
     {
-        this->kv_caches[i].sync_from_device();
+        if (!this->is_aie2) this->kv_caches[i].sync_from_device();
         memcpy(static_cast<void *>(kv_cache_temp.data()), static_cast<void *>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
-        this->kv_caches[i] = layer.create_bo_buffer<bf16>(kv_cache_size);
-        this->kv_caches[i].sync_to_device();
+        this->kv_caches[i] = this->is_aie2
+            ? buffer<bf16>(kv_cache_size)
+            : layer.create_bo_buffer<bf16>(kv_cache_size);
+        this->kv_caches[i].memset((bf16)0.0f);
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K03_offset), static_cast<void *>(kv_cache_temp.data() + original_k03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->V03_offset), static_cast<void *>(kv_cache_temp.data() + original_v03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K47_offset), static_cast<void *>(kv_cache_temp.data() + original_k47_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->V47_offset), static_cast<void *>(kv_cache_temp.data() + original_v47_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
+        if (!this->is_aie2) this->kv_caches[i].sync_to_device();
     }
     this->set_context_length(this->current_context_length); // regenerate sequence
 }

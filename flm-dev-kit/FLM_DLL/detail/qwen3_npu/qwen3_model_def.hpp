@@ -361,9 +361,9 @@ struct qwen3_desc {
             desc_k_norm.load();
         }
 
-        proj_weights.sync_to_device();
-        rms_weights.sync_to_device();
-        rope_rms_weights.sync_to_device();
+        if (proj_weights.has_bo()) proj_weights.sync_to_device();
+        if (rms_weights.has_bo()) rms_weights.sync_to_device();
+        if (rope_rms_weights.has_bo()) rope_rms_weights.sync_to_device();
     }
 
     /// @brief Loads the output projection and the final norm.
@@ -371,7 +371,7 @@ struct qwen3_desc {
         {
             LOG_VERBOSE(1, "Loading final rms weights");
             q4nx.load_weights(final_rms_weight, final_norm.name);
-            final_rms_weight.sync_to_device();
+            if (final_rms_weight.has_bo()) final_rms_weight.sync_to_device();
             final_norm.load();
         }
         {
@@ -379,7 +379,7 @@ struct qwen3_desc {
             buffer<u8> w_lm_head;
             q4nx.load_weights(w_lm_head, lm_head.name);
             reorder_cpy(lm_head_weights.data(), w_lm_head, lm_head.shape[0], lm_head.dtype);
-            lm_head_weights.sync_to_device();
+            if (lm_head_weights.has_bo()) lm_head_weights.sync_to_device();
             lm_head.load();
         }
     }
