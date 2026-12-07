@@ -275,17 +275,18 @@ public:
         return shapes_.size();
     }
 
-    const std::vector<OverlayShape>& loaded_shapes() const {
+    std::vector<OverlayShape> loaded_shapes() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return shapes_;
     }
 
-    const GemmStats& stats() const {
+    GemmStats stats() const {
+        std::lock_guard<std::mutex> lock(mtx_);
         return stats_;
     }
 
     GemmStats stats_snapshot() const {
-        std::lock_guard<std::mutex> lock(mtx_);
-        return stats_;
+        return stats();
     }
 
     void reset_stats() {

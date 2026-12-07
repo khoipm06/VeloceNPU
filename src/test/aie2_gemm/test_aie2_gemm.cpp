@@ -319,9 +319,23 @@ void test_live_silicon() {
         };
         std::thread t1(worker, std::cref(x1), std::cref(b1), 128.0f);
         std::thread t2(worker, std::cref(x2), std::cref(b2), -512.0f);
+        std::atomic<bool> done{false};
+        std::thread observer([&]() {
+            while (!done.load(std::memory_order_relaxed)) {
+                const auto shapes = eng.loaded_shapes();
+                const auto st_a = eng.stats();
+                const auto st_b = eng.stats_snapshot();
+                if (shapes.size() != 5 || st_b.calls < st_a.calls) {
+                    conc_errors.fetch_add(1);
+                    return;
+                }
+            }
+        });
         t1.join();
         t2.join();
-        check_true(conc_errors.load() == 0, "concurrent GemmEngine::gemm_bf16 produces zero errors");
+        done.store(true, std::memory_order_relaxed);
+        observer.join();
+        check_true(conc_errors.load() == 0, "concurrent GemmEngine::gemm_bf16 and stats/loaded_shapes produces zero errors");
     }
 
     // Verify exception safety when TileBFiller throws mid-batch (while slot 0 is in flight on NPU).

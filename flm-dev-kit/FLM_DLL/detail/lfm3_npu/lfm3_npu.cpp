@@ -596,7 +596,7 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
         if (last) logits = std::move(r);   // move: copy-assigning a buffer makes a non-owning view (XRT build)
     }
     if (aie2_gemm && aie2_gemm->ready()) {
-        const auto& st = aie2_gemm->stats();
+        const auto st = aie2_gemm->stats_snapshot();
         if (aie2_verify && aie2_verified_count > 0) {
             std::fprintf(stderr, "[aie2-verify] summary: projections=%llu worst_cosine=%.8f\n",
                          static_cast<unsigned long long>(aie2_verified_count), aie2_worst_cosine);
