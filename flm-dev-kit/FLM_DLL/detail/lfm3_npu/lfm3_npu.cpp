@@ -99,23 +99,7 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
 
         if (mode != "host") {
             if (is_aie2 || mode == "aie2") {
-                std::string aie2_dir = utils::path_join(config.exec_path, "xclbins_aie2");
-                if (!std::filesystem::is_directory(aie2_dir)) {
-                    const std::filesystem::path xcl_p(utils::path_join(config.exec_path, "xclbins"));
-                    std::error_code ec;
-                    const std::filesystem::path canon_xcl = std::filesystem::weakly_canonical(xcl_p, ec);
-                    const std::vector<std::filesystem::path> candidates = {
-                        ec ? std::filesystem::path() : (canon_xcl.parent_path() / "xclbins_aie2"),
-                        std::filesystem::path(config.exec_path) / ".." / "share" / "flm" / "xclbins_aie2",
-                        std::filesystem::path(config.exec_path) / ".." / "xclbins_aie2",
-                    };
-                    for (const auto& c : candidates) {
-                        if (!c.empty() && std::filesystem::is_directory(c, ec)) {
-                            aie2_dir = c.string();
-                            break;
-                        }
-                    }
-                }
+                const std::string aie2_dir = flm::aie2::resolve_overlay_dir(config.exec_path);
                 auto eng = std::make_unique<flm::aie2::GemmEngine>();
                 if (eng->init(npu_instance->get_device(), aie2_dir, aie2_profile)) {
                     aie2_gemm = std::move(eng);
@@ -242,9 +226,9 @@ void lfm3_npu::Impl::linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, 
         aie2_gemm->supports_dims(n, W.cols, W.rows)) {
         const bool ok = aie2_gemm->gemm_bf16_tiled(
             n, W.cols, W.rows, x, ldx, y, ldy,
-            [&W](uint16_t* dst, int n0, int k0, int n_tile, int k_tile) {
-                dequant_submatrix_bf16(dst, W, n0, k0, n_tile, k_tile);
-            });
+            flm::aie2::TileBFillerStrided([&W](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
+                dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride);
+            }));
         if (ok) {
             if (aie2_verify) {
                 std::vector<uint16_t> ref((size_t)n * (size_t)W.rows);

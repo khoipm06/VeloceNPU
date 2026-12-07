@@ -1,7 +1,7 @@
 # Feature Specification: Universal Arbitrary-Dimension AIE2 GEMM & Concurrency/Parser Fixes
 
 **Spec ID**: `007-universal-aie2-gemm-and-correctness-fixes`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 

@@ -195,11 +195,13 @@ inline void transpose_16x16_u16_store(uint16_t* dst, size_t stride, const __m256
     }
 }
 
-/// \brief Dequantize submatrix W[n0..n0+n_tile, k0..k0+k_tile] directly to row-major bf16 dst[n_tile][k_tile].
-/// \pre n0, n_tile are multiples of QB_ROWS (32); k0, k_tile are multiples of QB_COLS (256).
-inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile) {
+/// \brief Dequantize submatrix W[n0..n0+n_tile, k0..k0+k_tile] directly to row-major bf16 dst[n_tile][dst_stride].
+/// \pre n0, n_tile are multiples of QB_ROWS (32); k0, k_tile are multiples of QB_COLS (256); dst_stride >= k_tile.
+inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile, int dst_stride = -1) {
     assert(n0 % QB_ROWS == 0 && n_tile % QB_ROWS == 0);
     assert(k0 % QB_COLS == 0 && k_tile % QB_COLS == 0);
+    const size_t row_stride = static_cast<size_t>(dst_stride > 0 ? dst_stride : k_tile);
+    assert(row_stride >= static_cast<size_t>(k_tile));
     const int rb0 = n0 / QB_ROWS;
     const int rb_cnt = n_tile / QB_ROWS;
     const int cb0 = k0 / QB_COLS;
@@ -254,9 +256,9 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
                         }
                     }
                     const size_t col_off = (size_t)cbi * QB_COLS + (size_t)c_base;
-                    uint16_t* block_dst = dst + (size_t)rbi * QB_ROWS * (size_t)k_tile + col_off;
-                    transpose_16x16_u16_store(block_dst, (size_t)k_tile, cols_p0);
-                    transpose_16x16_u16_store(block_dst + (size_t)16 * (size_t)k_tile, (size_t)k_tile, cols_p1);
+                    uint16_t* block_dst = dst + (size_t)rbi * QB_ROWS * row_stride + col_off;
+                    transpose_16x16_u16_store(block_dst, row_stride, cols_p0);
+                    transpose_16x16_u16_store(block_dst + (size_t)16 * row_stride, row_stride, cols_p1);
                 }
             }
         }

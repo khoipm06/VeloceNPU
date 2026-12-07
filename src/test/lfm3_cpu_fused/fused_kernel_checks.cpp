@@ -199,6 +199,29 @@ void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice
             }
         }
         check_true(slice_exact, tag + ": dequant_submatrix_bf16 non-zero (n0, k0) slice bit-exact");
+
+        // 2c. Verify explicit dst_stride > k_tile preserves trailing canary padding.
+        const int padded_stride = k_tile + 128;
+        const uint16_t kCanary = 0xCAFE;
+        std::vector<uint16_t> strided_got(static_cast<size_t>(n_tile) * padded_stride, kCanary);
+        dequant_submatrix_bf16(strided_got.data(), W, n0, k0, n_tile, k_tile, padded_stride);
+        bool strided_ok = true;
+        for (int r = 0; r < n_tile && strided_ok; ++r) {
+            for (int c = 0; c < k_tile; ++c) {
+                if (strided_got[static_cast<size_t>(r) * padded_stride + c] !=
+                    sub[static_cast<size_t>(n0 + r) * cols + (k0 + c)]) {
+                    strided_ok = false;
+                    break;
+                }
+            }
+            for (int c = k_tile; c < padded_stride && strided_ok; ++c) {
+                if (strided_got[static_cast<size_t>(r) * padded_stride + c] != kCanary) {
+                    strided_ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(strided_ok, tag + ": dequant_submatrix_bf16 strided slice and canary intact");
     }
 
     // 3. Verify L = 5 path (covers both 4-row unroll + 1-row tail with thread_local buffers).
