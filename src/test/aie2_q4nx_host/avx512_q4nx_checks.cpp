@@ -139,6 +139,62 @@ void verify_case(int rows, int cols, bool is_signed, int vblocks, int slice_rb, 
     check_true(exact_ok, tag + ": strided dequant_submatrix_bf16 bit-exact and canary intact");
 }
 
+void verify_swiglu_fused_case(int rows, int cols, bool is_signed, int vblocks, int slice_rb, const std::string& tag) {
+    // Allocate a single interleaved buffer holding W_up and W_gate slices just like lfm2/llama/qwen3/lfm3.
+    const int rbs = rows / QB_ROWS;
+    const int cbs = cols / QB_COLS;
+    const int per_slice = slice_rb > 0 ? slice_rb : rbs;
+    const int num_slices = rbs / per_slice;
+    const size_t slice_bytes = static_cast<size_t>(per_slice) * cbs * QB_BYTES;
+    std::vector<uint8_t> buf(static_cast<size_t>(num_slices) * 2 * slice_bytes, 0);
+
+    qmat W_up{buf.data(), rows, cols, is_signed, vblocks, slice_rb, slice_rb > 0 ? 2 * slice_bytes : 0};
+    qmat W_gate{buf.data() + slice_bytes, rows, cols, is_signed, vblocks, slice_rb, slice_rb > 0 ? 2 * slice_bytes : 0};
+
+    std::mt19937 rng(4242 + rows + cols + (is_signed ? 1 : 2));
+    std::uniform_real_distribution<float> scale_dist(0.005f, 0.08f);
+    std::uniform_real_distribution<float> min_dist(-0.3f, 0.3f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    for (qmat* m : {&W_up, &W_gate}) {
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                uint8_t* blk = const_cast<uint8_t*>(m->block(rb, cb));
+                uint16_t* sc = reinterpret_cast<uint16_t*>(blk);
+                uint16_t* mn = sc + 8 * 32;
+                uint8_t* qs = blk + 1024;
+                for (int i = 0; i < 8 * 32; ++i) {
+                    float sv = scale_dist(rng);
+                    if (is_signed && (i & 1)) sv = -sv;
+                    sc[i] = f2bf(sv);
+                    mn[i] = is_signed ? f2bf(0.0f) : f2bf(min_dist(rng));
+                }
+                for (int i = 0; i < 4096; ++i) qs[i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+    }
+
+    std::normal_distribution<float> xdist(0.0f, 0.7f);
+    std::vector<uint16_t> x(cols);
+    for (auto& e : x) e = f2bf(xdist(rng));
+
+    std::vector<uint16_t> up_ref(rows), gate_ref(rows), out_ref(rows), out_fused(rows);
+    matmul_vec_fused(up_ref.data(), W_up, x.data());
+    matmul_vec_fused(gate_ref.data(), W_gate, x.data());
+    swiglu_bf16(out_ref.data(), gate_ref.data(), up_ref.data(), static_cast<size_t>(rows));
+    matmul_vec_swiglu_fused(out_fused.data(), W_up, W_gate, x.data());
+
+    size_t exact = 0;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < rows; ++i) {
+        if (out_fused[i] == out_ref[i]) ++exact;
+        const double a = bf2f(out_fused[i]), b = bf2f(out_ref[i]);
+        dot += a * b; na += a * a; nb += b * b;
+    }
+    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+    check_true(exact == static_cast<size_t>(rows), tag + ": matmul_vec_swiglu_fused bit-exact vs unfused");
+    check_true(cos >= 0.999999, tag + ": matmul_vec_swiglu_fused cosine >= 0.999999");
+}
+
 } // namespace
 
 int run_aie2_q4nx_avx512_tests() {
@@ -146,6 +202,77 @@ int run_aie2_q4nx_avx512_tests() {
     verify_case(512, 1024, true, 2, 16, "lfm2_q4_0_upgate_sliced");
     verify_case(256, 768, false, 2, 0, "llama_q4_1_v2");
     verify_case(512, 1024, false, 2, 16, "qwen3_q4_1_upgate_sliced");
+
+    verify_swiglu_fused_case(512, 512, true, 2, 16, "lfm2_q4_0_swiglu_fused");
+    verify_swiglu_fused_case(1024, 512, false, 2, 16, "qwen3_q4_1_swiglu_fused");
+    verify_swiglu_fused_case(256, 768, false, 2, 0, "contiguous_q4_1_swiglu_fused");
+
+    // Verify AVX-512 bf16_dot_f32, bf16_axpy_f32, rms_norm_vec, residual_add, rope_head across tail lengths.
+    {
+        std::mt19937 rng(777);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        for (int n : {1, 7, 15, 16, 17, 31, 32, 33, 64, 128, 256}) {
+            std::vector<float> a(n), acc_got(n, 0.25f), acc_ref(n, 0.25f);
+            std::vector<uint16_t> b(n), c(n), w(n), y_got(n);
+            for (int i = 0; i < n; ++i) {
+                a[i] = dist(rng);
+                b[i] = f2bf(dist(rng));
+                c[i] = f2bf(dist(rng));
+                w[i] = f2bf(0.5f + 0.5f * dist(rng));
+            }
+            const float dot_got = bf16_dot_f32(a.data(), b.data(), n);
+            double dot_ref = 0.0;
+            for (int i = 0; i < n; ++i) dot_ref += static_cast<double>(a[i]) * static_cast<double>(bf2f(b[i]));
+            check_true(std::fabs(dot_got - dot_ref) <= 1e-4 * (std::fabs(dot_ref) + 1.0),
+                       "avx512 bf16_dot_f32 n=" + std::to_string(n));
+
+            bf16_axpy_f32(acc_got.data(), 0.37f, b.data(), n);
+            bool axpy_ok = true;
+            for (int i = 0; i < n; ++i) {
+                acc_ref[i] += 0.37f * bf2f(b[i]);
+                if (std::fabs(acc_got[i] - acc_ref[i]) > 1e-5f) axpy_ok = false;
+            }
+            check_true(axpy_ok, "avx512 bf16_axpy_f32 n=" + std::to_string(n));
+
+            auto c_add = c;
+            residual_add(c_add.data(), b.data(), static_cast<size_t>(n));
+            bool add_ok = true;
+            for (int i = 0; i < n; ++i) {
+                if (c_add[i] != f2bf(bf2f(c[i]) + bf2f(b[i]))) add_ok = false;
+            }
+            check_true(add_ok, "avx512 residual_add exact n=" + std::to_string(n));
+
+            rms_norm_vec(y_got.data(), b.data(), w.data(), n, 1e-6f);
+            double ss = 0.0;
+            for (int i = 0; i < n; ++i) { double v = bf2f(b[i]); ss += v * v; }
+            const double inv = 1.0 / std::sqrt(ss / n + 1e-6);
+            double max_e = 0.0;
+            for (int i = 0; i < n; ++i) {
+                max_e = std::max(max_e, std::fabs(bf2f(y_got[i]) - bf2f(w[i]) * (bf2f(b[i]) * inv)));
+            }
+            check_true(max_e < 0.03, "avx512 rms_norm_vec n=" + std::to_string(n));
+        }
+
+        // Verify AVX-512 rope_head across DH = 64, 128, 256, and non-32-multiple DH = 36.
+        for (int dh : {36, 64, 128, 256}) {
+            std::vector<uint16_t> h_got(dh), h_ref(dh);
+            for (int i = 0; i < dh; ++i) h_got[i] = h_ref[i] = f2bf(dist(rng));
+            std::vector<float> cosv(dh / 2), sinv(dh / 2);
+            for (int i = 0; i < dh / 2; ++i) {
+                cosv[i] = std::cos(0.21f * (i + 1));
+                sinv[i] = std::sin(0.21f * (i + 1));
+            }
+            rope_head(h_got.data(), cosv.data(), sinv.data(), dh);
+            for (int i = 0; i < dh / 2; ++i) {
+                const float a = bf2f(h_ref[i]), b = bf2f(h_ref[i + dh / 2]);
+                h_ref[i] = f2bf(a * cosv[i] - b * sinv[i]);
+                h_ref[i + dh / 2] = f2bf(b * cosv[i] + a * sinv[i]);
+            }
+            double max_e = 0.0;
+            for (int i = 0; i < dh; ++i) max_e = std::max(max_e, static_cast<double>(std::fabs(bf2f(h_got[i]) - bf2f(h_ref[i]))));
+            check_true(max_e < 0.02, "avx512 rope_head dh=" + std::to_string(dh));
+        }
+    }
 
     // Regression: under -O3 -ffast-math -mavx512f, large negative gates (v < -88.7)
     // must not overflow exp(-v) into +inf / NaN via reciprocal approximation.

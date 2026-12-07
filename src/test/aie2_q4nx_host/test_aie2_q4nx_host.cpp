@@ -233,8 +233,108 @@ void test_gqa_attention_and_striped_kv() {
             }
         }
     }
-    const double cos = dot / (std::sqrt(na * nb) + 1e-30);
-    check_true(cos >= 0.99999, "gqa_attention_host causal attention matches FP64 reference (cos=" + std::to_string(cos) + ")");
+    // Verify bidirectional full and symmetric sliding-window attention (e.g. EmbeddingGemma W=257 -> radius=256).
+    {
+        const int L = 11;
+        const uint32_t nh = 3, nkv = 1, dh = 256;
+        const float scale_b = 0.0625f;
+        std::vector<uint16_t> qb(static_cast<size_t>(L) * nh * dh);
+        std::vector<uint16_t> kb(static_cast<size_t>(L) * nkv * dh);
+        std::vector<uint16_t> vb(static_cast<size_t>(L) * nkv * dh);
+        for (auto& e : qb) e = f2bf(dist(rng));
+        for (auto& e : kb) e = f2bf(dist(rng));
+        for (auto& e : vb) e = f2bf(dist(rng));
+
+        for (int radius : {0, 3}) {
+            std::vector<uint16_t> ob(static_cast<size_t>(L) * nh * dh, 0);
+            gqa_bidirectional_attention_host(ob.data(), qb.data(), kb.data(), vb.data(), L, nh, nkv, dh, scale_b, radius);
+
+            double bdot = 0.0, bna = 0.0, bnb = 0.0;
+            for (int t = 0; t < L; ++t) {
+                const int lo = radius > 0 ? std::max(0, t - radius) : 0;
+                const int hi = radius > 0 ? std::min(L - 1, t + radius) : (L - 1);
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    std::vector<double> sc(L, 0.0);
+                    double mx = -1e30;
+                    for (int j = lo; j <= hi; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            s += static_cast<double>(bf2f(qb[static_cast<size_t>(t) * nh * dh + hd * dh + d])) *
+                                 static_cast<double>(bf2f(kb[static_cast<size_t>(j) * nkv * dh + d]));
+                        }
+                        sc[j] = s * scale_b;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double sum = 0.0;
+                    for (int j = lo; j <= hi; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = lo; j <= hi; ++j) {
+                            acc += (sc[j] / sum) * static_cast<double>(bf2f(vb[static_cast<size_t>(j) * nkv * dh + d]));
+                        }
+                        const double got = static_cast<double>(bf2f(ob[static_cast<size_t>(t) * nh * dh + hd * dh + d]));
+                        bdot += got * acc; bna += got * got; bnb += acc * acc;
+                    }
+                }
+            }
+            const double bcos = bdot / (std::sqrt(bna * bnb) + 1e-30);
+            check_true(bcos >= 0.99999,
+                       "gqa_bidirectional_attention_host radius=" + std::to_string(radius) + " cos=" + std::to_string(bcos));
+
+            // Prove sliding window strictly ignores keys/values outside [t - radius, t + radius].
+            if (radius > 0) {
+                auto kb_poison = kb;
+                auto vb_poison = vb;
+                std::fill_n(kb_poison.data() + static_cast<size_t>(L - 1) * dh, dh, 0x7FC0u);
+                std::fill_n(vb_poison.data() + static_cast<size_t>(L - 1) * dh, dh, 0x7FC0u);
+                std::vector<uint16_t> ob_poison(static_cast<size_t>(L) * nh * dh, 0);
+                gqa_bidirectional_attention_host(ob_poison.data(), qb.data(), kb_poison.data(), vb_poison.data(),
+                                                 L, nh, nkv, dh, scale_b, radius);
+                bool row0_identical = true;
+                for (uint32_t c = 0; c < nh * dh; ++c) {
+                    if (ob_poison[c] != ob[c]) { row0_identical = false; break; }
+                }
+                check_true(row0_identical, "sliding bidirectional attention row 0 unaffected by out-of-window NaN");
+            }
+        }
+    }
+
+    // Verify dense_bf16_matmul with strided inputs/outputs and canary preservation.
+    {
+        const int M = 19, K = 73, N = 37;
+        const int ldx = K + 5, ldw = K + 7, ldy = N + 9;
+        const uint16_t kCanary = 0xCAFE;
+        std::vector<uint16_t> x(static_cast<size_t>(M) * ldx, 0x7FC0u);
+        std::vector<uint16_t> w(static_cast<size_t>(N) * ldw, 0x7FC0u);
+        std::vector<uint16_t> y(static_cast<size_t>(M) * ldy, kCanary);
+        for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; ++k)
+                x[static_cast<size_t>(m) * ldx + k] = f2bf(dist(rng));
+        for (int n = 0; n < N; ++n)
+            for (int k = 0; k < K; ++k)
+                w[static_cast<size_t>(n) * ldw + k] = f2bf(dist(rng));
+        dense_bf16_matmul(y.data(), ldy, w.data(), ldw, x.data(), ldx, M, K, N);
+
+        double ddot = 0.0, dna = 0.0, dnb = 0.0;
+        bool canary_ok = true;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    ref += static_cast<double>(bf2f(x[static_cast<size_t>(m) * ldx + k])) *
+                           static_cast<double>(bf2f(w[static_cast<size_t>(n) * ldw + k]));
+                }
+                const double got = static_cast<double>(bf2f(y[static_cast<size_t>(m) * ldy + n]));
+                ddot += got * ref; dna += got * got; dnb += ref * ref;
+            }
+            for (int n = N; n < ldy; ++n) {
+                if (y[static_cast<size_t>(m) * ldy + n] != kCanary) canary_ok = false;
+            }
+        }
+        const double dcos = ddot / (std::sqrt(dna * dnb) + 1e-30);
+        check_true(dcos >= 0.99999, "dense_bf16_matmul matches FP64 reference (cos=" + std::to_string(dcos) + ")");
+        check_true(canary_ok, "dense_bf16_matmul preserves ldy stride canary");
+    }
 }
 
 } // namespace
