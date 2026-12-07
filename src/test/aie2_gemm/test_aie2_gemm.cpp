@@ -36,21 +36,39 @@ void verify_exact_coverage(int M, int K, int N, const std::vector<OverlayShape>&
         return;
     }
 
-    const int kb = K / kTileUnitK;
-    const int nb = N / kTileUnitN;
-    std::vector<int> cover(static_cast<size_t>(M) * kb * nb, 0);
-
+    // Check every (m, k_seg, n_seg) sub-region is covered exactly once using coordinate intervals.
+    std::vector<int> k_cuts = {0, K};
+    std::vector<int> n_cuts = {0, N};
     for (const auto& j : jobs) {
         check_true(j.overlay_idx >= 0 && j.overlay_idx < static_cast<int>(overlays.size()), tag + ": valid overlay_idx");
         const auto& ov = overlays[j.overlay_idx];
         check_true(j.m_valid > 0 && j.m_valid <= ov.M, tag + ": valid m_valid");
         check_true(j.m0 >= 0 && j.m0 + j.m_valid <= M, tag + ": valid m range");
-        check_true(j.k_len == ov.K && j.k0 >= 0 && j.k0 + j.k_len <= K && (j.k0 % kTileUnitK) == 0, tag + ": valid k range");
-        check_true(j.n_len == ov.N && j.n0 >= 0 && j.n0 + j.n_len <= N && (j.n0 % kTileUnitN) == 0, tag + ": valid n range");
+        check_true(j.k_len == ov.K && j.k_valid > 0 && j.k_valid <= j.k_len && j.k0 >= 0 && j.k0 + j.k_valid <= K,
+                   tag + ": valid k range");
+        check_true(j.n_len == ov.N && j.n_valid > 0 && j.n_valid <= j.n_len && j.n0 >= 0 && j.n0 + j.n_valid <= N,
+                   tag + ": valid n range");
+        k_cuts.push_back(j.k0);
+        k_cuts.push_back(j.k0 + j.k_valid);
+        n_cuts.push_back(j.n0);
+        n_cuts.push_back(j.n0 + j.n_valid);
+    }
+    std::sort(k_cuts.begin(), k_cuts.end());
+    k_cuts.erase(std::unique(k_cuts.begin(), k_cuts.end()), k_cuts.end());
+    std::sort(n_cuts.begin(), n_cuts.end());
+    n_cuts.erase(std::unique(n_cuts.begin(), n_cuts.end()), n_cuts.end());
 
+    const int kb = static_cast<int>(k_cuts.size()) - 1;
+    const int nb = static_cast<int>(n_cuts.size()) - 1;
+    std::vector<int> cover(static_cast<size_t>(M) * kb * nb, 0);
+    for (const auto& j : jobs) {
+        const int ki0 = static_cast<int>(std::lower_bound(k_cuts.begin(), k_cuts.end(), j.k0) - k_cuts.begin());
+        const int ki1 = static_cast<int>(std::lower_bound(k_cuts.begin(), k_cuts.end(), j.k0 + j.k_valid) - k_cuts.begin());
+        const int ni0 = static_cast<int>(std::lower_bound(n_cuts.begin(), n_cuts.end(), j.n0) - n_cuts.begin());
+        const int ni1 = static_cast<int>(std::lower_bound(n_cuts.begin(), n_cuts.end(), j.n0 + j.n_valid) - n_cuts.begin());
         for (int m = j.m0; m < j.m0 + j.m_valid; ++m) {
-            for (int k = j.k0 / kTileUnitK; k < (j.k0 + j.k_len) / kTileUnitK; ++k) {
-                for (int n = j.n0 / kTileUnitN; n < (j.n0 + j.n_len) / kTileUnitN; ++n) {
+            for (int k = ki0; k < ki1; ++k) {
+                for (int n = ni0; n < ni1; ++n) {
                     cover[(static_cast<size_t>(m) * kb + k) * nb + n] += 1;
                 }
             }
@@ -64,18 +82,27 @@ void verify_exact_coverage(int M, int K, int N, const std::vector<OverlayShape>&
             break;
         }
     }
-    check_true(all_once, tag + ": every (m, k_blk, n_blk) covered exactly once");
+    check_true(all_once, tag + ": every (m, k_seg, n_seg) covered exactly once");
 }
 
 void test_tile_planner() {
     const auto full_catalog = default_overlay_catalog();
     const std::vector<int> ms = {1, 63, 64, 128, 129, 200, 256, 300, 384, 512};
     const std::vector<std::pair<int, int>> kns = {
+        {1, 1},
+        {17, 33},
+        {256, 2048},
+        {500, 700},
         {512, 512},
+        {768, 1152},
+        {1152, 6912},
+        {2048, 256},
         {2048, 512},
         {2048, 2048},
         {2048, 6144},
         {2048, 7680},
+        {2048, 11008},
+        {3072, 8192},
         {7680, 2048},
         {7680, 7680},
         {4096, 14336},
@@ -88,10 +115,12 @@ void test_tile_planner() {
         }
     }
 
-    // Graceful degradation: only base 128x512x512 overlay available.
+    // Graceful degradation: only base 128x512x512 overlay available (including arbitrary non-512 dims).
     const std::vector<OverlayShape> base_only = {full_catalog[0]};
     verify_exact_coverage(73, 2048, 7680, base_only, "base_only_73x2048x7680");
     verify_exact_coverage(256, 7680, 2048, base_only, "base_only_256x7680x2048");
+    verify_exact_coverage(73, 500, 700, base_only, "base_only_73x500x700");
+    verify_exact_coverage(128, 1152, 6912, base_only, "base_only_128x1152x6912");
 
     // Verify fast-path selection on full catalog: 256x2048x2048 must dispatch 1 job!
     const auto single_large = plan_gemm_tiles(256, 2048, 2048, full_catalog);
@@ -109,11 +138,23 @@ void test_tile_planner() {
     const auto lfm3_down = plan_gemm_tiles(256, 7680, 2048, full_catalog);
     check_true(lfm3_down.size() == 6, "256x7680x2048 dispatches 6 jobs");
 
-    // Invalid inputs must return empty plans.
+    // Non-512-multiple fast paths: 256x2048x256 (Qwen2.5 k/v) uses 1x 256x2048x512 with n_valid=256.
+    const auto qwen_kv = plan_gemm_tiles(256, 2048, 256, full_catalog);
+    check_true(qwen_kv.size() == 1 && qwen_kv[0].k_valid == 2048 && qwen_kv[0].n_valid == 256 &&
+                   qwen_kv[0].n_len == 512,
+               "256x2048x256 dispatches 1x 256x2048x512 with n_valid=256");
+
+    // Non-positive or empty inputs must return empty plans.
     check_true(plan_gemm_tiles(0, 2048, 2048, full_catalog).empty(), "reject M=0");
-    check_true(plan_gemm_tiles(128, 500, 512, full_catalog).empty(), "reject K%512!=0");
-    check_true(plan_gemm_tiles(128, 512, 700, full_catalog).empty(), "reject N%512!=0");
+    check_true(plan_gemm_tiles(128, 0, 512, full_catalog).empty(), "reject K=0");
+    check_true(plan_gemm_tiles(128, 512, 0, full_catalog).empty(), "reject N=0");
+    check_true(plan_gemm_tiles(-4, 512, 512, full_catalog).empty(), "reject M<0");
     check_true(plan_gemm_tiles(128, 512, 512, {}).empty(), "reject empty overlays");
+
+    // Overlay directory resolver finds shipped src/xclbins_aie2 from its parent directory.
+    const std::filesystem::path xcl_dir(FLM_TEST_XCLBINS_AIE2_DIR);
+    check_true(std::filesystem::equivalent(resolve_overlay_dir(xcl_dir.parent_path().string()), xcl_dir),
+               "resolve_overlay_dir locates xclbins_aie2 from parent exec_path");
 }
 
 void test_bf16_conversion_and_accum() {
@@ -267,13 +308,33 @@ void test_live_silicon() {
     check_true(eng.overlay_count() == 5, "all 5 overlays loaded");
 
     const int64_t active_before = read_npu_active_ms();
+    verify_silicon_shape(eng, 1, 1, 1, 7, 13);
+    verify_silicon_shape(eng, 17, 300, 129, 11, 19);
+    verify_silicon_shape(eng, 73, 500, 700, 16, 16);
     verify_silicon_shape(eng, 73, 2048, 512, 16, 16);
+    verify_silicon_shape(eng, 128, 768, 1152, 8, 8);
     verify_silicon_shape(eng, 128, 2048, 6144);
+    verify_silicon_shape(eng, 140, 1152, 6912);
     verify_silicon_shape(eng, 200, 7680, 2048);
+    verify_silicon_shape(eng, 256, 2048, 256, 0, 16);
     verify_silicon_shape(eng, 256, 2048, 7680);
     verify_silicon_shape(eng, 256, 7680, 2048);
+    verify_silicon_shape(eng, 256, 2048, 11008);
     verify_silicon_shape(eng, 384, 2048, 2048);
     const int64_t active_after = read_npu_active_ms();
+
+    // Verify 5-arg legacy TileBFiller safely rejects non-512-aligned K or N without overrunning.
+    {
+        std::vector<uint16_t> x(64 * 500, 0);
+        std::vector<uint16_t> y(64 * 700, 0);
+        bool called = false;
+        const TileBFiller legacy = [&called](uint16_t*, int, int, int, int) { called = true; };
+        check_true(!eng.gemm_bf16_tiled(64, 500, 512, x.data(), 500, y.data(), 512, legacy),
+                   "legacy 5-arg TileBFiller rejects K%512!=0");
+        check_true(!eng.gemm_bf16_tiled(64, 512, 700, x.data(), 512, y.data(), 700, legacy),
+                   "legacy 5-arg TileBFiller rejects N%512!=0");
+        check_true(!called, "legacy 5-arg TileBFiller never invoked on unaligned dims");
+    }
 
     // Verify invalid leading dimensions are rejected before touching memory or launching NPU.
     {

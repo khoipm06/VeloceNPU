@@ -7,15 +7,17 @@
 /// \file aie2_gemm.hpp
 /// \brief Model-agnostic 16-core AIE2 (NPU1) BF16->FP32 tiled GEMM engine.
 ///
-/// Computes Y[M, N] = bf16(X[M, K] @ B[N, K]^T) for arbitrary M > 0 and K, N multiples of 512,
+/// Computes Y[M, N] = bf16(X[M, K] @ B[N, K]^T) for arbitrary positive (M, K, N),
 /// decomposing matrices across up to five compiled NPU1 overlays in `xclbins_aie2/` with
-/// double-buffered asynchronous XRT execution and FP32 K-tile accumulation.
+/// automatic tail zero-padding, valid-column output masking, double-buffered asynchronous
+/// XRT execution, and FP32 K-tile accumulation.
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -59,7 +61,9 @@ struct TileJob {
     int m0 = 0;
     int m_valid = 0;
     int k0 = 0;
+    int k_valid = 0;
     int n0 = 0;
+    int n_valid = 0;
     int k_len = 0;
     int n_len = 0;
 };
@@ -97,6 +101,35 @@ inline std::vector<OverlayShape> default_overlay_catalog() {
 
 inline std::string overlay_stem(const OverlayShape& s) {
     return "gemm_bf16_" + std::to_string(s.M) + "x" + std::to_string(s.K) + "x" + std::to_string(s.N);
+}
+
+/// \brief Locate the `xclbins_aie2` overlay directory relative to `exec_path`.
+inline std::string resolve_overlay_dir(const std::string& exec_path) {
+    std::error_code ec;
+    const std::filesystem::path base(exec_path);
+    const std::filesystem::path direct = base / "xclbins_aie2";
+    if (!exec_path.empty() && std::filesystem::is_directory(direct, ec)) {
+        return direct.string();
+    }
+    if (const char* env_xcl = std::getenv("FLM_XCLBIN_PATH"); env_xcl && env_xcl[0] != '\0') {
+        const std::filesystem::path env_dir = std::filesystem::path(env_xcl) / "xclbins_aie2";
+        if (std::filesystem::is_directory(env_dir, ec)) {
+            return env_dir.string();
+        }
+    }
+    const std::filesystem::path xcl_p = base / "xclbins";
+    const std::filesystem::path canon_xcl = std::filesystem::weakly_canonical(xcl_p, ec);
+    const std::vector<std::filesystem::path> candidates = {
+        ec ? std::filesystem::path() : (canon_xcl.parent_path() / "xclbins_aie2"),
+        base / ".." / "share" / "flm" / "xclbins_aie2",
+        base / ".." / "xclbins_aie2",
+    };
+    for (const auto& c : candidates) {
+        if (!c.empty() && std::filesystem::is_directory(c, ec)) {
+            return c.string();
+        }
+    }
+    return direct.string();
 }
 
 inline uint16_t float_to_bf16_rne_scalar(float f) {
@@ -153,17 +186,16 @@ inline void accum_fp32_row(float* dst, const float* src, int count) {
     }
 }
 
-/// \brief Pure deterministic tile planner: decomposes (M, K, N) into overlay dispatches.
+/// \brief Pure deterministic tile planner: decomposes arbitrary positive (M, K, N) into overlay dispatches.
 ///
-/// Guarantees every output element (m, n) and every K coordinate is covered exactly once.
-/// Returns an empty vector if dimensions are unsupported or no valid tiling exists.
+/// Guarantees every (m, k, n) coordinate in [0, M) x [0, K) x [0, N) is covered exactly once.
+/// Multiples of 512 keep exact zero-padding tiles; partial tails (< 512) are padded onto the
+/// minimum-cost overlay covering them. Returns an empty vector if dimensions are non-positive
+/// or no valid tiling exists.
 inline std::vector<TileJob> plan_gemm_tiles(
     int M, int K, int N, const std::vector<OverlayShape>& overlays) {
     std::vector<TileJob> jobs;
     if (M <= 0 || K <= 0 || N <= 0 || overlays.empty()) {
-        return jobs;
-    }
-    if ((K % kTileUnitK) != 0 || (N % kTileUnitN) != 0) {
         return jobs;
     }
 
@@ -175,19 +207,34 @@ inline std::vector<TileJob> plan_gemm_tiles(
         }
     }
 
-    // Partition K and N into coarse 2048 blocks + 512 remainder blocks.
-    std::vector<std::pair<int, int>> k_blocks;
-    for (int k0 = 0; k0 < K;) {
-        const int kl = (K - k0 >= kLargeTileK) ? kLargeTileK : kTileUnitK;
-        k_blocks.emplace_back(k0, kl);
-        k0 += kl;
-    }
-    std::vector<std::pair<int, int>> n_blocks;
-    for (int n0 = 0; n0 < N;) {
-        const int nl = (N - n0 >= kLargeTileN) ? kLargeTileN : kTileUnitN;
-        n_blocks.emplace_back(n0, nl);
-        n0 += nl;
-    }
+    // Partition K and N into coarse 2048 blocks, 512 blocks, and at most one partial tail (< 512).
+    auto partition_dim = [](int dim, int large_unit, int base_unit) {
+        std::vector<std::pair<int, int>> blocks;
+        for (int pos = 0; pos < dim;) {
+            const int rem = dim - pos;
+            int blk = rem;
+            if (rem >= large_unit) {
+                blk = large_unit;
+            } else if (rem >= base_unit) {
+                blk = base_unit;
+            }
+            blocks.emplace_back(pos, blk);
+            pos += blk;
+        }
+        return blocks;
+    };
+    auto fit_iters = [](int blk, int ov_dim, int base_unit) -> int {
+        if (ov_dim <= 0) {
+            return 0;
+        }
+        if (blk >= base_unit) {
+            return ((blk % ov_dim) == 0) ? (blk / ov_dim) : 0;
+        }
+        return (blk + ov_dim - 1) / ov_dim;
+    };
+
+    const auto k_blocks = partition_dim(K, kLargeTileK, kTileUnitK);
+    const auto n_blocks = partition_dim(N, kLargeTileN, kTileUnitN);
 
     // Partition M into 256-row strips (when M > 128 and an M=256 overlay exists) and <=128-row tail.
     for (int m0 = 0; m0 < M;) {
@@ -204,12 +251,12 @@ inline std::vector<TileJob> plan_gemm_tiles(
                     if (ov.M <= 0 || ov.K <= 0 || ov.N <= 0) {
                         continue;
                     }
-                    if ((k_blk % ov.K) != 0 || (n_blk % ov.N) != 0) {
+                    const int k_iters = fit_iters(k_blk, ov.K, kTileUnitK);
+                    const int n_iters = fit_iters(n_blk, ov.N, kTileUnitN);
+                    if (k_iters <= 0 || n_iters <= 0) {
                         continue;
                     }
                     const int m_iters = (strip_m + ov.M - 1) / ov.M;
-                    const int k_iters = k_blk / ov.K;
-                    const int n_iters = n_blk / ov.N;
                     const double cost = static_cast<double>(m_iters * k_iters * n_iters) * ov.est_ms;
                     if (cost < best_cost) {
                         best_cost = cost;
@@ -223,13 +270,17 @@ inline std::vector<TileJob> plan_gemm_tiles(
                 for (int dm = 0; dm < strip_m; dm += ov.M) {
                     const int mv = std::min(ov.M, strip_m - dm);
                     for (int dk = 0; dk < k_blk; dk += ov.K) {
+                        const int kv = std::min(ov.K, k_blk - dk);
                         for (int dn = 0; dn < n_blk; dn += ov.N) {
+                            const int nv = std::min(ov.N, n_blk - dn);
                             strip_jobs.push_back(TileJob{
                                 best_idx,
                                 m0 + dm,
                                 mv,
                                 k0 + dk,
+                                kv,
                                 n0 + dn,
+                                nv,
                                 ov.K,
                                 ov.N,
                             });
@@ -253,8 +304,13 @@ inline std::vector<TileJob> plan_gemm_tiles(
 }
 
 /// \brief Callback filling a contiguous row-major BF16 weight tile B[n_tile, k_tile]
-/// corresponding to rows [n0, n0 + n_tile) and columns [k0, k0 + k_tile).
+/// corresponding to rows [n0, n0 + n_tile) and columns [k0, k0 + k_tile) (512-aligned fast path).
 using TileBFiller = std::function<void(uint16_t* dst, int n0, int k0, int n_tile, int k_tile)>;
+
+/// \brief Callback filling the valid [n_valid, k_valid] submatrix into `dst` (row stride `dst_stride`),
+/// corresponding to rows [n0, n0 + n_valid) and columns [k0, k0 + k_valid).
+/// GemmEngine automatically zero-pads columns [k_valid, dst_stride) and rows [n_valid, n_len).
+using TileBFillerStrided = std::function<void(uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid)>;
 
 /// \brief Multi-overlay asynchronous 16-core AIE2 BF16->FP32 GEMM executor.
 class GemmEngine {
@@ -352,7 +408,8 @@ public:
         return !shapes_.empty();
     }
 
-    /// \brief Compute Y[M, N] = bf16(X[M, K] @ B[N, K]^T) using caller-supplied tile filler.
+    /// \brief Compute Y[M, N] = bf16(X[M, K] @ B[N, K]^T) for arbitrary positive (M, K, N)
+    /// using a stride-aware tile filler.
     bool gemm_bf16_tiled(int M,
                          int K,
                          int N,
@@ -360,7 +417,7 @@ public:
                          int ldx,
                          uint16_t* Y,
                          int ldy,
-                         const TileBFiller& fill_b) {
+                         const TileBFillerStrided& fill_b) {
         std::lock_guard<std::mutex> lock(mtx_);
         if (!supports_dims_unlocked(M, K, N) || ldx < K || ldy < N || !X || !Y || !fill_b) {
             return false;
@@ -374,7 +431,7 @@ public:
         // Check whether any output coordinate receives contributions from >1 K-tile.
         bool needs_k_accum = false;
         for (const auto& j : jobs) {
-            if (j.k_len < K) {
+            if (j.k_valid < K) {
                 needs_k_accum = true;
                 break;
             }
@@ -417,7 +474,27 @@ public:
         return true;
     }
 
-    /// \brief Dense BF16 convenience wrapper: Y[M, N] = bf16(X[M, K] @ B[N, K]^T).
+    /// \brief Backward-compatible 5-arg tiled GEMM wrapper for 512-aligned (K, N).
+    bool gemm_bf16_tiled(int M,
+                         int K,
+                         int N,
+                         const uint16_t* X,
+                         int ldx,
+                         uint16_t* Y,
+                         int ldy,
+                         const TileBFiller& fill_b) {
+        if (!fill_b || (K % kTileUnitK) != 0 || (N % kTileUnitN) != 0) {
+            return false;
+        }
+        return gemm_bf16_tiled(
+            M, K, N, X, ldx, Y, ldy,
+            TileBFillerStrided([&fill_b](uint16_t* dst, int, int n0, int k0, int n_valid, int k_valid) {
+                fill_b(dst, n0, k0, n_valid, k_valid);
+            }));
+    }
+
+    /// \brief Dense BF16 convenience wrapper for arbitrary positive (M, K, N):
+    /// Y[M, N] = bf16(X[M, K] @ B[N, K]^T).
     bool gemm_bf16(int M,
                    int K,
                    int N,
@@ -432,13 +509,13 @@ public:
         }
         return gemm_bf16_tiled(
             M, K, N, X, ldx, Y, ldy,
-            [B, ldb](uint16_t* dst, int n0, int k0, int n_tile, int k_tile) {
-                for (int r = 0; r < n_tile; ++r) {
-                    std::memcpy(dst + static_cast<size_t>(r) * k_tile,
+            TileBFillerStrided([B, ldb](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
+                for (int r = 0; r < n_valid; ++r) {
+                    std::memcpy(dst + static_cast<size_t>(r) * dst_stride,
                                 B + static_cast<size_t>(n0 + r) * ldb + k0,
-                                static_cast<size_t>(k_tile) * sizeof(uint16_t));
+                                static_cast<size_t>(k_valid) * sizeof(uint16_t));
                 }
-            });
+            }));
     }
 
 private:
@@ -514,16 +591,23 @@ private:
                       int loaded_m0[2],
                       int loaded_mv[2],
                       int loaded_k0[2],
+                      int loaded_kv[2],
                       const uint16_t* X,
                       int ldx,
-                      const TileBFiller& fill_b) {
+                      const TileBFillerStrided& fill_b) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (loaded_m0[slot] != job.m0 || loaded_mv[slot] != job.m_valid || loaded_k0[slot] != job.k0) {
+        if (loaded_m0[slot] != job.m0 || loaded_mv[slot] != job.m_valid ||
+            loaded_k0[slot] != job.k0 || loaded_kv[slot] != job.k_valid) {
             uint16_t* a_dst = rt.a_map[slot];
             for (int r = 0; r < job.m_valid; ++r) {
-                std::memcpy(a_dst + static_cast<size_t>(r) * job.k_len,
+                uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
+                std::memcpy(row_dst,
                             X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
-                            static_cast<size_t>(job.k_len) * sizeof(uint16_t));
+                            static_cast<size_t>(job.k_valid) * sizeof(uint16_t));
+                if (job.k_valid < job.k_len) {
+                    std::memset(row_dst + job.k_valid, 0,
+                                static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t));
+                }
             }
             if (job.m_valid < rt.shape.M) {
                 std::memset(a_dst + static_cast<size_t>(job.m_valid) * job.k_len,
@@ -534,9 +618,22 @@ private:
             loaded_m0[slot] = job.m0;
             loaded_mv[slot] = job.m_valid;
             loaded_k0[slot] = job.k0;
+            loaded_kv[slot] = job.k_valid;
         }
 
-        fill_b(rt.b_map[slot], job.n0, job.k0, job.n_len, job.k_len);
+        uint16_t* b_dst = rt.b_map[slot];
+        fill_b(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
+        if (job.k_valid < job.k_len) {
+            const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
+            for (int r = 0; r < job.n_valid; ++r) {
+                std::memset(b_dst + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
+            }
+        }
+        if (job.n_valid < job.n_len) {
+            std::memset(b_dst + static_cast<size_t>(job.n_valid) * job.k_len,
+                        0,
+                        static_cast<size_t>(job.n_len - job.n_valid) * job.k_len * sizeof(uint16_t));
+        }
         rt.b_bo[slot].sync(XCL_BO_SYNC_BO_TO_DEVICE);
         const auto t1 = std::chrono::steady_clock::now();
         stats_.prep_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -552,10 +649,11 @@ private:
                            int ldy,
                            int N_total,
                            bool needs_k_accum,
-                           const TileBFiller& fill_b) {
+                           const TileBFillerStrided& fill_b) {
         int loaded_m0[2] = {-1, -1};
         int loaded_mv[2] = {-1, -1};
         int loaded_k0[2] = {-1, -1};
+        int loaded_kv[2] = {-1, -1};
 
         struct InFlightRunGuard {
             xrt::run* run = nullptr;
@@ -571,7 +669,7 @@ private:
             }
         } in_flight;
 
-        prepare_slot(rt, 0, jobs[begin], loaded_m0, loaded_mv, loaded_k0, X, ldx, fill_b);
+        prepare_slot(rt, 0, jobs[begin], loaded_m0, loaded_mv, loaded_k0, loaded_kv, X, ldx, fill_b);
         rt.run[0].start();
         in_flight.arm(&rt.run[0]);
 
@@ -581,7 +679,7 @@ private:
             const bool has_next = (idx + 1 < end);
 
             if (has_next) {
-                prepare_slot(rt, nxt, jobs[idx + 1], loaded_m0, loaded_mv, loaded_k0, X, ldx, fill_b);
+                prepare_slot(rt, nxt, jobs[idx + 1], loaded_m0, loaded_mv, loaded_k0, loaded_kv, X, ldx, fill_b);
             }
 
             const auto tw0 = std::chrono::steady_clock::now();
@@ -609,13 +707,13 @@ private:
                 for (int r = 0; r < job.m_valid; ++r) {
                     accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                    c_src + static_cast<size_t>(r) * job.n_len,
-                                   job.n_len);
+                                   job.n_valid);
                 }
             } else {
                 for (int r = 0; r < job.m_valid; ++r) {
                     convert_fp32_to_bf16_row(Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
                                              c_src + static_cast<size_t>(r) * job.n_len,
-                                             job.n_len);
+                                             job.n_valid);
                 }
             }
         }
@@ -631,6 +729,10 @@ private:
         return false;
     }
 
+    bool gemm_bf16_tiled(int, int, int, const uint16_t*, int, uint16_t*, int, const TileBFillerStrided&) {
+        return false;
+    }
+
     bool gemm_bf16_tiled(int, int, int, const uint16_t*, int, uint16_t*, int, const TileBFiller&) {
         return false;
     }
@@ -642,8 +744,7 @@ private:
 
 private:
     bool supports_dims_unlocked(int M, int K, int N) const {
-        return !shapes_.empty() && M > 0 && K > 0 && N > 0 &&
-               (K % kTileUnitK) == 0 && (N % kTileUnitN) == 0;
+        return !shapes_.empty() && M > 0 && K > 0 && N > 0;
     }
 
     mutable std::mutex mtx_;
