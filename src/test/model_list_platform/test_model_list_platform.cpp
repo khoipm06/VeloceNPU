@@ -931,9 +931,31 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
 
 void test_aie2_catalog_only_admits_explicit_aie2_models() {
     auto models = open_catalog("aie2", {"flm"});
-    TEST_REQUIRE(models.is_model_supported("lfm3:1.7b"));
+    const std::set<std::string> expected_aie2_tags = {
+        "lfm3:1.7b",
+        "lfm2:1.2b", "lfm2:2.6b", "lfm2-trans:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b",
+        "llama3.2:1b", "llama3.2:3b", "llama3.1:8b", "deepseek-r1:8b",
+        "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3:8b",
+        "qwen3-it:4b", "qwen3-tk:4b", "deepseek-r1-0528:8b",
+    };
+    const std::set<std::string> allowed_aie2_families = {
+        "lfm3", "lfm2", "lfm2.5-tk",
+        "llama3", "deepseek-r1",
+        "qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528",
+    };
+    for (const auto& tag : expected_aie2_tags) {
+        TEST_REQUIRE(models.is_model_supported(tag));
+    }
+    for (const auto& tag : models.all_tags) {
+        const auto [resolved, info] = models.get_model_info(tag);
+        const std::string fam = info.at("details").at("family").get<std::string>();
+        TEST_REQUIRE(allowed_aie2_families.count(fam) == 1);
+    }
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported(kPhiTag));
+    TEST_REQUIRE(!models.is_model_supported("qwen3.5:2b"));
+    TEST_REQUIRE(!models.is_model_supported("qwen3vl-it:4b"));
+    TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));
 }
 
 void test_platform_helpers() {

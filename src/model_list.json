@@ -867,7 +867,7 @@
         },
         "lfm2": {
             "1.2b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "LFM2-1.2B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/LFM2-1.2B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-1.2B-NPU2/tree/main",
@@ -894,7 +894,7 @@
                 "footprint": 0.94
             },
             "2.6b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "LFM2-2.6B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/LFM2-2.6B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-2.6B-NPU2/tree/main",
@@ -923,7 +923,7 @@
         },
         "lfm2-trans": {
             "2.6b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "LFM2-2.6B-Transcript-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/LFM2-2.6B-Transcript-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2-2.6B-Transcript-NPU2/tree/main",
@@ -952,7 +952,7 @@
         },
         "lfm2.5-it": {
             "1.2b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "LFM2.5-1.2B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/LFM2.5-1.2B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2.5-1.2B-NPU2/tree/main",
@@ -1016,7 +1016,7 @@
         },
         "lfm2.5-tk": {
             "1.2b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "LFM2.5-1.2B-Thinking-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/LFM2.5-1.2B-Thinking-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/LFM2.5-1.2B-Thinking-NPU2/tree/main",
@@ -1567,7 +1567,7 @@
         },
         "llama3.2": {
             "1b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Llama-3.2-1B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Llama-3.2-1B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.2-1B-NPU2/tree/main",
@@ -1592,7 +1592,7 @@
                 "footprint": 1.2
             },
             "3b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Llama-3.2-3B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Llama-3.2-3B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.2-3B-NPU2/tree/main",
@@ -1619,7 +1619,7 @@
         },
         "llama3.1": {
             "8b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Llama-3.1-8B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Llama-3.1-8B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Llama-3.1-8B-NPU2/tree/main",
@@ -1646,7 +1646,7 @@
         },
         "deepseek-r1": {
             "8b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Deepseek-R1-Distill-Llama-8B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Deepseek-R1-Distill-Llama-8B-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Deepseek-R1-Distill-Llama-8B-NPU2/tree/main",
@@ -1676,7 +1676,7 @@
         },
         "deepseek-r1-0528": {
             "8b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "DeepSeek-R1-0528-Qwen3-8B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/DeepSeek-R1-0528-Qwen3-8B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/DeepSeek-R1-0528-Qwen3-8B-NPU2/tree/main",
@@ -1707,7 +1707,7 @@
         },
         "qwen3": {
             "0.6b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-0.6B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-0.6B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-0.6B-NPU2/tree/main",
@@ -1736,7 +1736,7 @@
                 "footprint": 0.65
             },
             "1.7b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-1.7B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-1.7B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-1.7B-NPU2/tree/main",
@@ -1765,7 +1765,7 @@
                 "footprint": 1.6
             },
             "4b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-4B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-NPU2/tree/main",
@@ -1795,7 +1795,7 @@
                 "footprint": 3.1
             },
             "8b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-8B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-8B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-8B-NPU2/tree/main",
@@ -1827,7 +1827,7 @@
         },
         "qwen3-tk": {
             "4b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-4B-Thinking-2507-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-Thinking-2507-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-Thinking-2507-NPU2/tree/main",
@@ -1859,7 +1859,7 @@
         },
         "qwen3-it": {
             "4b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2p", "aie2"],
                 "name": "Qwen3-4B-Instruct-2507-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-4B-Instruct-2507-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-4B-Instruct-2507-NPU2/tree/main",

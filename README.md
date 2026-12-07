@@ -1,12 +1,12 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a 16-core BF16->FP32 GEMM prefill engine for `LFM3-1.7B`.
+VeloceNPU is a C++20 local LLM inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + fused AVX-512 Q4NX decode runtime covering **17 models** across four engine families (`LFM3`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, and `Qwen 3 / DeepSeek-R1-Qwen3`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for `lfm3:1.7b` (16-core AIE2 NPU prefill via XRT + AVX-512 host decode) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 17 models across `lfm3`, `lfm2`, `llama3`, and `qwen3` engines (16-core AIE2 NPU prefill via XRT + fused AVX-512 host decode + multi-slot prefix caching) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
@@ -21,7 +21,7 @@ See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architec
 
 ### Build
 
-Linux XRT builds automatically compile the in-tree AIE2-capable `lfm3_npu` engine (`-DFLM_BUILD_LFM3=ON` by default) and install the verified AIE2 overlays from `src/xclbins_aie2/`:
+Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and install the verified AIE2 overlays from `src/xclbins_aie2/`:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git
@@ -63,11 +63,12 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 # List models supported on the detected NPU platform
 ./dist-xrt/bin/flm list
 
-# Interactive CLI chat (pulls lfm3:1.7b automatically if absent)
+# Interactive CLI chat (pulls automatically if absent; also supports lfm2:1.2b, llama3.2:1b, qwen3:0.6b, ...)
 ./dist-xrt/bin/flm run lfm3:1.7b
+./dist-xrt/bin/flm run qwen3:0.6b
 
 # OpenAI-compatible HTTP server (with multi-slot prefix caching on AIE2)
-./dist-xrt/bin/flm serve lfm3:1.7b --port 52625
+./dist-xrt/bin/flm serve llama3.2:1b --port 52625
 ```
 
 ## Environment Variables
@@ -77,6 +78,10 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 | `VELOCE_PLATFORM` / `FLM_FORCE_PLATFORM` | `aie2`, `aie2p`, `dev04` | Override detected NPU platform |
 | `FLM_MODEL_PATH` | default `~/.config/flm/models` | Directory for downloaded model weights |
 | `FLM_XCLBIN_PATH` | asset root path | Override directory containing `xclbins/` and `xclbins_aie2/` |
+| `FLM_AIE2_PREFILL` | `aie2` (default) / `host` | Select prefill backend for AIE2 engines (`lfm2`, `llama3`, `qwen3`) |
+| `FLM_AIE2_PREFILL_MIN` | default `96` | Minimum prompt chunk length dispatched to 16-core AIE2 NPU prefill (`lfm2`, `llama3`, `qwen3`) |
+| `FLM_AIE2_VERIFY` | `0` / `1` | Compare every AIE2 NPU prefill projection against FP32 CPU reference (`lfm2`, `llama3`, `qwen3`) |
+| `FLM_AIE2_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s (`lfm2`, `llama3`, `qwen3`) |
 | `LFM3_PREFILL` | `aie2` (on `aie2`), `mm+attn+swa` (on `aie2p`), `host` | Select LFM3 prefill backend |
 | `LFM3_PREFILL_MIN` | default `96` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
 | `LFM3_DECODE` | `host` (on `aie2`), `conv`, `full` (on `aie2p`) | Select LFM3 decode backend |

@@ -27,14 +27,26 @@ The execution engine is implemented in [flm-dev-kit/FLM_DLL/include/modules/aie2
 
 ### Tiling & Pipelining
 
-- **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary positive `(M, K, N)` into minimum-cost tile dispatches across the loaded overlays, preserving zero-waste tiling for multiples of 512 and cleanly zero-padding partial `M`, `K`, and `N` tails with valid-column output masking (`cosine = 1.0`, `bf16_exact >= 99.9%` verified on live `/dev/accel/accel0` across shapes from `1×1×1` and `73×500×700` to `256×2048×11008`).
-- **Weight-Format Agnosticism**: `GemmEngine::gemm_bf16_tiled()` accepts a caller-supplied stride-aware `TileBFillerStrided` callback filling valid row-major BF16 submatrices `[n_valid, k_valid]` (row stride `dst_stride`). In `lfm3_npu`, an OpenMP AVX-512 submatrix dequantizer (`lfm3_cpu::dequant_submatrix_bf16`) uses an in-register 16×16 SIMD transpose (~56.2 GB/s output bandwidth on DDR5-5600) to unpack Q4NX weight slices directly into DMA-mapped BO memory.
+- **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary positive `(M, K, N)` into minimum-cost tile dispatches across the loaded overlays, preferring exact non-padded tiles when latency is comparable while allowing padded large tiles to replace fragmented `128x512x512` dispatches (e.g. `1024`-wide projections in Qwen3-0.6B), with valid-column output masking (`cosine = 1.0`, `bf16_exact >= 99.9%` verified on live `/dev/accel/accel0` across shapes from `1×1×1` and `73×500×700` to `256×2048×11008`).
+- **Shared Q4NX Host & Linear Runner (`flm::q4nx`)**: [flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp](../flm-dev-kit/FLM_DLL/include/modules/aie2_q4nx_host.hpp) provides model-agnostic AVX-512 Q4NX kernels (`qmat` views with Q4_0/Q4_1 signedness auto-detection, 16×16 SIMD-transposed strided `dequant_submatrix_bf16`, fused single-token `matmul_vec_fused`, OpenMP causal GQA attention, host-backed `flm_state_api` KV helpers, and `Aie2LinearRunner`) shared across `lfm2_npu`, `llama_npu`, and `qwen3_npu` (compiled from source on Linux XRT via `src/cmake/devkit_engine.cmake` and `FLM_BUILD_AIE2_ENGINES=ON`).
+- **Weight-Format Agnosticism**: `GemmEngine::gemm_bf16_tiled()` accepts a caller-supplied stride-aware `TileBFillerStrided` callback filling valid row-major BF16 submatrices `[n_valid, k_valid]` (row stride `dst_stride`), unpacking Q4NX weight slices directly into DMA-mapped BO memory (~56.2 GB/s output bandwidth on DDR5-5600).
 - **Double-Buffered Async Execution & Concurrency Safety**: Each overlay holds ping-pong `A`, `B`, and `C` host-only DMA BOs bound to two `xrt::run` handles. While tile `t` executes on the 16 AIE2 cores, the host dequantizes tile `t + 1` into the opposite BO and accumulates/converts tile `t - 1`'s FP32 output. `GemmEngine` serializes concurrent callers via an internal mutex, returns synchronized value snapshots from `loaded_shapes()` and `stats()`, validates leading-dimension bounds (`ldx >= K`, `ldy >= N`, `ldb >= K`), and waits any in-flight `xrt::run` via an RAII guard if a `TileBFiller` throws mid-batch.
 - **Single Shared XRT Device**: `GemmEngine::init()` reuses `npu_xclbin_manager::get_device()` rather than opening a second `xrt::device`.
 
-## LFM3-1.7B End-to-End Verification
+## Multi-Family End-to-End Verification
 
-All measurements below were collected on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) running `FastFlowLM/LFM3-1.7B-NPU2` via `lfm3_engine_run`:
+All four AIE2-enabled engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, covering 17 catalog models) were verified on an AMD Ryzen 7 8845H (8 physical AVX-512 cores + 4-column AIE2 NPU, FW `1.5.5.391`, `amdxdna 0.10`) with live `/dev/accel/accel0` execution, per-projection FP32 reference checking (`FLM_AIE2_VERIFY=1` / `LFM3_VERIFY=1`), hardware active-time deltas, and `flm serve` multi-turn prefix cache eviction/resume cycles:
+
+| Model (`Engine`) | Prefill Speed (~200 tok) | Decode Speed (`L=1`) | Verified Projections | Worst Cosine vs FP32 | Effective NPU GFLOP/s | Prefix Cache (`flm_state_api`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `lfm2:1.2b` (`lfm2_npu`) | `411.1 tok/s` | `48.1 tok/s` | `92 / 92` | `0.99999663` | `910.4 GFLOP/s` | Verified (147/189 tok resumed) |
+| `llama3.2:1b` (`llama_npu`) | `447.1 tok/s` | `52.1 tok/s` | `112 / 112` | `0.99999590` | `938.1 GFLOP/s` | Verified (160/200 tok resumed) |
+| `qwen3:0.6b` (`qwen3_npu`) | `331.9 tok/s` | `93.3 tok/s` | `196 / 196` | `0.99999576` | `314.3 GFLOP/s` | Verified (150/196 tok resumed) |
+| `lfm3:1.7b` (`lfm3_npu`) | `207.8–287 tok/s` | `33.0 tok/s` | `142 / 142` | `0.99999684` | `796–875 GFLOP/s` | Verified (151/171 tok resumed) |
+
+### LFM3-1.7B Scaling & Fused Decode Detail
+
+Measurements collected via `lfm3_engine_run` on `FastFlowLM/LFM3-1.7B-NPU2`:
 
 - **Coverage**: All 142 Q4 linear projections across all 24 layers (`conv_in`, `conv_out`, `q_proj`, `k_proj`, `v_proj`, `o_proj`, `w1`, `w3`, `w2`) execute on the 16 AIE2 cores for chunks `n >= LFM3_PREFILL_MIN` (default `96`, tuned to the empirical CPU-vs-AIE2 breakeven point; shorter chunks stay on the AVX-512 host path).
 - **Per-Projection Numerical Accuracy (`LFM3_VERIFY=1`, 256 tokens)**: 142/142 projections verified against CPU FP32 reference; worst-case cosine similarity = `0.99999684`.
@@ -61,4 +73,4 @@ For single-token decode (`L = 1`), `lfm3_cpu::matmul_vec_fused()` avoids materia
 1. **Single-Token Decode (`L = 1`)**: Runs on the host CPU (AVX-512). AIE2 NPU decode requires dedicated INT4/Q4 matvec bitstreams to stay memory-bandwidth-efficient at batch size 1.
 2. **HRX Runtime on AIE2**: The AIE2 GEMM path currently uses Linux XRT (`libxrt_coreutil`). HRX runtime support on 4-column AIE2 remains gated off until HRX supports 5-column `NPU1` devices.
 3. **Multimodal LFM3-2B (`VL`, `Audio`, `Omni`)**: Genuine LiquidAI multimodal checkpoints (`LFM3-VL-2B`, `LFM3-Audio-2B`, `LFM3-Omni-2B`) pair the LFM3 language backbone with dedicated CLIP-architecture vision/audio projector checkpoints (`mmproj`, 319–458 tensors). Supporting them requires Q4NX multimodal weight conversion, vision/audio encoder graphs, and image/audio token embedding injection into `lfm3_npu::prefill()`.
-4. **Broader Model Support**: Because `flm::aie2::GemmEngine` supports arbitrary positive `(M, K, N)` with no model-specific coupling, any other model family or multimodal encoder can adopt the same 16-core AIE2 prefill backend by supplying its weight-tile dequantizer callback.
+4. **Broader Model Support**: Remaining `aie2p`-only families (such as `qwen2`, `gemma`, `phi4`, and `qwen3.5`) can adopt `flm::q4nx::Aie2LinearRunner` and `flm::aie2::GemmEngine` with the same devkit source-build pattern.
