@@ -454,3 +454,17 @@ jobs:
           cmake -S src/test/aie2_q4nx_host -B build-aie2-q4nx-host -DCMAKE_BUILD_TYPE=Release
           cmake --build build-aie2-q4nx-host -j"$(nproc)"
           ctest --test-dir build-aie2-q4nx-host --output-on-failure
+
+  # LFM3 multimodal Q4NX converter, vision/audio encoder math, and media preprocessing. CPU-only.
+  lfm3-multimodal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the lfm3_multimodal test
+        run: |
+          cmake -S src/test/lfm3_multimodal -B build-lfm3-multimodal -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-lfm3-multimodal -j"$(nproc)"
+          ctest --test-dir build-lfm3-multimodal --output-on-failure
