@@ -596,6 +596,12 @@ private:
             rt.a_map[s] = rt.a_bo[s].map<uint16_t*>();
             rt.b_map[s] = rt.b_bo[s].map<uint16_t*>();
             rt.c_map[s] = rt.c_bo[s].map<float*>();
+            std::memset(rt.a_map[s], 0, a_bytes);
+            std::memset(rt.b_map[s], 0, b_bytes);
+            std::memset(rt.c_map[s], 0, c_bytes);
+            rt.a_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            rt.b_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            rt.c_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
             rt.run[s] = xrt::run(rt.kernel);
             rt.run[s].set_arg(0, uint32_t{3});

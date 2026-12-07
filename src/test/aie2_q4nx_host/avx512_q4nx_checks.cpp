@@ -207,6 +207,107 @@ int run_aie2_q4nx_avx512_tests() {
     verify_swiglu_fused_case(1024, 512, false, 2, 16, "qwen3_q4_1_swiglu_fused");
     verify_swiglu_fused_case(256, 768, false, 2, 0, "contiguous_q4_1_swiglu_fused");
 
+    // Verify vblocks=1, odd row-block counts, power-of-two 2048 dst_stride L1-staged dequant,
+    // partial row-range helpers with canary preservation, and cb-tiled multi-token matmul (L = 2..31).
+    verify_case(160, 512, true, 1, 0, "odd_rb_q4_0_v1");
+    verify_case(160, 768, false, 1, 0, "odd_rb_q4_1_v1");
+    for (bool is_signed : {true, false}) {
+        const std::string tag = is_signed ? "q4_0_ext" : "q4_1_ext";
+        qmat W{};
+        auto storage = make_synthetic_q4nx(W, 256, 1024, is_signed, 2, 0, is_signed ? 1101 : 1202);
+
+        // Power-of-two dst_stride = 2048 (4096 B/row) specifically exercises L1D 4K set aliasing fix.
+        {
+            const int dst_stride = 2048;
+            const uint16_t kCanary = 0xCAFE;
+            std::vector<uint16_t> sub(static_cast<size_t>(256) * dst_stride, kCanary);
+            dequant_submatrix_bf16(sub.data(), W, 0, 0, 256, 1024, dst_stride);
+            std::vector<float> row_f(static_cast<size_t>(1024) * QB_ROWS + 16);
+            bool ok = true;
+            for (int rb = 0; rb < 256 / QB_ROWS && ok; ++rb) {
+                dequant_block_row(row_f.data(), W, rb);
+                for (int r = 0; r < QB_ROWS && ok; ++r) {
+                    const size_t ro = static_cast<size_t>(rb * QB_ROWS + r) * dst_stride;
+                    for (int c = 0; c < 1024; ++c) {
+                        if (sub[ro + c] != f2bf(row_f[static_cast<size_t>(c) * QB_ROWS + r])) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    for (int c = 1024; c < dst_stride && ok; ++c) {
+                        if (sub[ro + c] != kCanary) ok = false;
+                    }
+                }
+            }
+            check_true(ok, tag + ": L1-staged dequant_submatrix_bf16 dst_stride=2048 bit-exact");
+        }
+
+        // Multi-token cb-tiled matmul (L = 2, 3, 4, 7, 16, 31) with strided ldx/ldy.
+        std::mt19937 rng(is_signed ? 5501 : 5502);
+        std::normal_distribution<float> xdist(0.0f, 0.5f);
+        for (int L : {2, 3, 4, 7, 16, 31}) {
+            const int ldx = 1024 + 16;
+            const int ldy = 256 + 16;
+            const uint16_t kCanary = 0x5A5A;
+            std::vector<uint16_t> x(static_cast<size_t>(L) * ldx, 0);
+            for (int l = 0; l < L; ++l) {
+                for (int k = 0; k < 1024; ++k) x[static_cast<size_t>(l) * ldx + k] = f2bf(xdist(rng));
+            }
+            std::vector<uint16_t> y_got(static_cast<size_t>(L) * ldy, kCanary);
+            std::vector<uint16_t> y_ref(static_cast<size_t>(L) * ldy, kCanary);
+            matmul(y_got.data(), ldy, W, x.data(), ldx, L);
+            matmul_ref(y_ref.data(), ldy, W, x.data(), ldx, L);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool canary_ok = true;
+            for (int l = 0; l < L; ++l) {
+                for (int r = 0; r < 256; ++r) {
+                    const double a = bf2f(y_got[static_cast<size_t>(l) * ldy + r]);
+                    const double b = bf2f(y_ref[static_cast<size_t>(l) * ldy + r]);
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+                for (int r = 256; r < ldy; ++r) {
+                    if (y_got[static_cast<size_t>(l) * ldy + r] != kCanary) canary_ok = false;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.999999, tag + ": cb-tiled matmul L=" + std::to_string(L) + " cos>=0.999999");
+            check_true(canary_ok, tag + ": cb-tiled matmul L=" + std::to_string(L) + " canary intact");
+        }
+
+        // Partial row-range helpers (even and odd split boundaries + canary preservation).
+        {
+            qmat Wg{};
+            auto storage_g = make_synthetic_q4nx(Wg, 256, 1024, is_signed, 2, 0, is_signed ? 2101 : 2202);
+            std::vector<uint16_t> x1(1024);
+            for (auto& v : x1) v = f2bf(xdist(rng));
+            std::vector<uint16_t> y_full(256), sg_full(256);
+            matmul_vec_fused(y_full.data(), W, x1.data());
+            matmul_vec_swiglu_fused(sg_full.data(), W, Wg, x1.data());
+
+            for (const auto& [rb0, rb1] : std::vector<std::pair<int, int>>{{2, 6}, {1, 6}, {3, 8}}) {
+                const uint16_t kCanary = 0xDEAD;
+                std::vector<uint16_t> y_part(256, kCanary), sg_part(256, kCanary);
+                std::vector<float> yf_part(256, -777.0f);
+                matmul_vec_fused_range(y_part.data(), W, x1.data(), rb0, rb1);
+                matmul_vec_fused_f32_range(yf_part.data(), W, x1.data(), rb0, rb1);
+                matmul_vec_swiglu_fused_range(sg_part.data(), W, Wg, x1.data(), rb0, rb1);
+                bool ok = true;
+                for (int i = 0; i < 256; ++i) {
+                    if (i >= rb0 * 32 && i < rb1 * 32) {
+                        if (y_part[i] != y_full[i] || f2bf(yf_part[i]) != y_full[i] || sg_part[i] != sg_full[i]) {
+                            ok = false;
+                        }
+                    } else {
+                        if (y_part[i] != kCanary || yf_part[i] != -777.0f || sg_part[i] != kCanary) {
+                            ok = false;
+                        }
+                    }
+                }
+                check_true(ok, tag + ": range [" + std::to_string(rb0) + "," + std::to_string(rb1) + ") exact + canary");
+            }
+        }
+    }
+
     // Verify AVX-512 bf16_dot_f32, bf16_axpy_f32, rms_norm_vec, residual_add, rope_head across tail lengths.
     {
         std::mt19937 rng(777);

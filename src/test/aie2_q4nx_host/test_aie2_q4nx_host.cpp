@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
@@ -497,6 +499,143 @@ void test_scalar_q4nx_fallbacks() {
         swiglu_bf16(out_ref.data(), g_ref.data(), u_ref.data(), static_cast<size_t>(rows));
         matmul_vec_swiglu_fused(out_fused.data(), W, Wg, x1.data());
         check_true(out_fused == out_ref, kind + ": matmul_vec_swiglu_fused bit-exact vs unfused");
+
+        // 4. Scalar range helpers (partial split with canary preservation)
+        std::vector<uint16_t> y_rng(rows, kCanary), sg_rng(rows, kCanary);
+        std::vector<float> yf_rng(rows, -999.0f);
+        matmul_vec_fused_range(y_rng.data(), W, x1.data(), 1, 3);
+        matmul_vec_fused_f32_range(yf_rng.data(), W, x1.data(), 1, 3);
+        matmul_vec_swiglu_fused_range(sg_rng.data(), W, Wg, x1.data(), 1, 3);
+        bool rng_ok = true;
+        for (int i = 0; i < rows; ++i) {
+            if (i >= 32 && i < 96) {
+                if (y_rng[i] != u_ref[i] || f2bf(yf_rng[i]) != u_ref[i] || sg_rng[i] != out_ref[i]) {
+                    rng_ok = false;
+                }
+            } else {
+                if (y_rng[i] != kCanary || yf_rng[i] != -999.0f || sg_rng[i] != kCanary) {
+                    rng_ok = false;
+                }
+            }
+        }
+        check_true(rng_ok, kind + ": scalar range helpers match full + preserve canaries");
+    }
+}
+
+void test_mapped_q4nx_and_embedding() {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / "flm_test_mapped_q4nx_012";
+    const fs::path valid_p = base.string() + "_valid.q4nx";
+    const fs::path trunc_p = base.string() + "_trunc.q4nx";
+    const fs::path badjson_p = base.string() + "_badjson.q4nx";
+
+    struct Cleanup {
+        std::vector<fs::path> paths;
+        ~Cleanup() {
+            std::error_code ec;
+            for (const auto& p : paths) fs::remove(p, ec);
+        }
+    } cleanup{{valid_p, trunc_p, badjson_p}};
+
+    const int vocab = 17;
+    const int d_model = 64;
+    const size_t emb_bytes = static_cast<size_t>(vocab) * d_model * sizeof(uint16_t);
+    const size_t w_bytes = 256;
+
+    std::vector<uint16_t> emb_data(static_cast<size_t>(vocab) * d_model);
+    for (size_t i = 0; i < emb_data.size(); ++i) {
+        emb_data[i] = static_cast<uint16_t>(0x3C00u + (i & 0x0FFFu));
+    }
+    std::vector<uint8_t> w_data(w_bytes);
+    for (size_t i = 0; i < w_bytes; ++i) {
+        w_data[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+
+    nlohmann::json hdr;
+    hdr["__metadata__"] = {{"format", "q4nx"}};
+    hdr["token_embd.weight"] = {
+        {"dtype", "BF16"},
+        {"shape", {vocab, d_model}},
+        {"data_offsets", {0, emb_bytes}}
+    };
+    hdr["blk.0.attn_q.weight"] = {
+        {"dtype", "Q4NX"},
+        {"shape", {32, 256}},
+        {"data_offsets", {emb_bytes, emb_bytes + w_bytes}}
+    };
+    const std::string hdr_str = hdr.dump();
+    const uint64_t hdr_len = hdr_str.size();
+
+    {
+        std::ofstream ofs(valid_p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+        ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+        ofs.write(reinterpret_cast<const char*>(emb_data.data()), static_cast<std::streamsize>(emb_bytes));
+        ofs.write(reinterpret_cast<const char*>(w_data.data()), static_cast<std::streamsize>(w_bytes));
+    }
+
+    MappedEmbedding emb;
+    {
+        MappedQ4nxReader reader;
+        check_true(reader.open(valid_p.string()), "MappedQ4nxReader::open valid file");
+        check_true(reader.valid() && reader.tensor_count() == 2, "MappedQ4nxReader tensor count == 2");
+        check_true(reader.has_tensor("token_embd.weight"), "has token_embd.weight");
+        check_true(reader.has_tensor("blk.0.attn_q.weight"), "has blk.0.attn_q.weight");
+        check_true(!reader.has_tensor("missing.weight"), "does not have missing.weight");
+
+        reader.prefetch_tensor("blk.0.attn_q.weight");
+        const auto* ws = reader.view("blk.0.attn_q.weight");
+        check_true(ws != nullptr && ws->byte_size == w_bytes && ws->dtype == "Q4NX", "view blk.0.attn_q metadata");
+        check_true(ws != nullptr && std::memcmp(ws->data, w_data.data(), w_bytes) == 0, "view blk.0.attn_q bytes");
+
+        // Mismatched dims must fail cleanly.
+        MappedEmbedding bad_emb;
+        check_true(!reader.open_embedding("token_embd.weight", vocab + 1, d_model, bad_emb),
+                   "open_embedding rejects size mismatch");
+        check_true(reader.open_embedding("token_embd.weight", vocab, d_model, emb),
+                   "open_embedding succeeds on exact match");
+    }
+    // Reader is now closed/unmapped; MappedEmbedding must remain valid independently.
+    check_true(emb.valid() && emb.vocab_size() == vocab && emb.d_model() == d_model,
+               "MappedEmbedding remains valid after reader close");
+    const int toks[] = {-1, 0, 5, 16, 99};
+    emb.prefetch_tokens(toks, 5);
+    check_true(emb.row_ptr(-1) == nullptr && emb.row_ptr(vocab) == nullptr, "MappedEmbedding rejects out-of-range");
+    std::vector<uint16_t> row(d_model, 0);
+    for (int t : {0, 5, 16}) {
+        check_true(emb.lookup(t, row.data()), "MappedEmbedding::lookup succeeds");
+        check_true(std::memcmp(row.data(), emb_data.data() + static_cast<size_t>(t) * d_model,
+                               static_cast<size_t>(d_model) * sizeof(uint16_t)) == 0,
+                   "MappedEmbedding::lookup exact row bytes");
+    }
+
+    // Truncated file (claims full data_offsets in header but file is cut short) must fail cleanly.
+    {
+        std::ofstream ofs(trunc_p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+        ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+        ofs.write(reinterpret_cast<const char*>(emb_data.data()), 16);
+    }
+    {
+        MappedQ4nxReader r;
+        check_true(!r.open(trunc_p.string()) && !r.valid(), "MappedQ4nxReader rejects truncated payload");
+        MappedEmbedding e;
+        check_true(!e.open(trunc_p.string(), 8 + hdr_len, vocab, d_model) && !e.valid(),
+                   "MappedEmbedding rejects truncated file");
+    }
+
+    // Malformed JSON header must fail cleanly.
+    {
+        const std::string bad = "{not-valid-json";
+        const uint64_t blen = bad.size();
+        std::ofstream ofs(badjson_p, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&blen), sizeof(blen));
+        ofs.write(bad.data(), static_cast<std::streamsize>(blen));
+    }
+    {
+        MappedQ4nxReader r;
+        check_true(!r.open(badjson_p.string()), "MappedQ4nxReader rejects invalid JSON");
+        check_true(!r.open((base.string() + "_nonexistent.q4nx")), "MappedQ4nxReader rejects missing file");
     }
 }
 
@@ -507,6 +646,7 @@ int main() {
     test_rms_rope_swiglu_residual();
     test_gqa_attention_and_striped_kv();
     test_scalar_q4nx_fallbacks();
+    test_mapped_q4nx_and_embedding();
 
     if (host_has_avx512()) {
         if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {
