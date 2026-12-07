@@ -369,7 +369,14 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                     raw->push_back(std::move(batch));
                 }
                 else if (contentItem.contains("type") && contentItem["type"] == "input_audio") {
-                    std::string audio_base64 = contentItem["input_audio"]["data"].get<std::string>();
+                    if (!contentItem.contains("input_audio") || !contentItem["input_audio"].is_object()) {
+                        return fail(message_index, content_index, "'input_audio' must be an object");
+                    }
+                    const auto& audio_obj = contentItem["input_audio"];
+                    if (!audio_obj.contains("data") || !audio_obj["data"].is_string()) {
+                        return fail(message_index, content_index, "'input_audio.data' is missing or not a string");
+                    }
+                    std::string audio_base64 = audio_obj["data"].get<std::string>();
                     if (audio_base64.empty()) {
                         header_print("Warning", "Empty audio, skipping this audio.");
                         continue;

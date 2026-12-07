@@ -8,6 +8,7 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -165,7 +166,40 @@ flm::lfm3::AudioClipInput LFM3::preprocess_audio_file(const std::string& filenam
 }
 
 flm::lfm3::AudioClipInput LFM3::preprocess_audio_base64(const std::string& base64_str) {
-    const std::string raw = base64::from_base64(base64_str);
+    std::string payload = base64_str;
+    if (payload.size() >= 5 &&
+        (payload[0] == 'd' || payload[0] == 'D') &&
+        (payload[1] == 'a' || payload[1] == 'A') &&
+        (payload[2] == 't' || payload[2] == 'T') &&
+        (payload[3] == 'a' || payload[3] == 'A') &&
+        payload[4] == ':') {
+        const size_t comma = payload.find(',');
+        if (comma == std::string::npos) {
+            throw ModelRequestError(400, false, "Malformed audio data URL: missing ',' separator", "invalid_request_error");
+        }
+        std::string hdr = payload.substr(5, comma - 5);
+        std::transform(hdr.begin(), hdr.end(), hdr.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const std::string media_type = hdr.substr(0, hdr.find(';'));
+        if (media_type.rfind("audio/", 0) != 0) {
+            throw ModelRequestError(400, false, "Audio data URL media type '" + media_type + "' is not audio/*", "invalid_request_error");
+        }
+        if (hdr.size() < 7 || hdr.compare(hdr.size() - 7, 7, ";base64") != 0) {
+            throw ModelRequestError(400, false, "Audio data URL must be base64-encoded (data:audio/...;base64,...)", "invalid_request_error");
+        }
+        payload = payload.substr(comma + 1);
+    }
+
+    if (payload.empty()) {
+        throw ModelRequestError(400, false, "Empty base64 audio payload", "invalid_request_error");
+    }
+
+    std::string raw;
+    try {
+        raw = base64::from_base64(payload);
+    } catch (const std::exception&) {
+        throw ModelRequestError(400, false, "Audio payload is not valid base64", "invalid_request_error");
+    }
     if (raw.empty()) {
         throw ModelRequestError(400, false, "Empty base64 audio payload", "invalid_request_error");
     }

@@ -527,6 +527,9 @@ public:
 
         // 4. Spatial-merge Multimodal Projector: LayerNorm(D) -> reshape(N/m^2, D*m^2) -> Linear1 -> GELU -> Linear2
         const int ds = cfg.downsample_factor;
+        if (ds <= 0 || (N % (ds * ds)) != 0) {
+            throw std::runtime_error("lfm3_vision: invalid downsample_factor for patch count");
+        }
         const int num_tokens = N / (ds * ds);
         const int merge_in = D * ds * ds;
         const int proj_h = cfg.projector_hidden_size;

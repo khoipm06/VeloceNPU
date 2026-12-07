@@ -14,10 +14,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -512,6 +514,23 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
     }
     const uint64_t data_base = 8ull + hdr_len;
     const nlohmann::json src_hdr = nlohmann::json::parse(hdr_str);
+    if (!src_hdr.is_object()) {
+        throw std::runtime_error("lfm3_q4nx_convert: safetensors header must be a JSON object");
+    }
+
+    auto tensor_num_elems = [](const std::vector<size_t>& sh, const std::string& name) -> size_t {
+        size_t nelems = 1;
+        for (size_t d : sh) {
+            if (d == 0) {
+                throw std::runtime_error("lfm3_q4nx_convert: zero-sized dimension on tensor " + name);
+            }
+            if (nelems > (std::numeric_limits<size_t>::max() / d)) {
+                throw std::runtime_error("lfm3_q4nx_convert: tensor element count overflow on " + name);
+            }
+            nelems *= d;
+        }
+        return nelems;
+    };
 
     struct PlanItem {
         std::string src_name;
@@ -526,6 +545,7 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
     };
 
     std::vector<PlanItem> plan;
+    std::unordered_set<std::string> seen_dst_names;
     ConvertStats stats;
     bool saw_explicit_lm_head = false;
     PlanItem embed_item{};
@@ -549,6 +569,11 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
             stats.skipped_tensors++;
             continue;
         }
+        if (!seen_dst_names.insert(mapped.canonical_name).second) {
+            throw std::runtime_error("lfm3_q4nx_convert: duplicate canonical tensor name " + mapped.canonical_name +
+                                     " from " + key);
+        }
+        (void)tensor_num_elems(shape, key);
         PlanItem item;
         item.src_name = key;
         item.dst_name = mapped.canonical_name;
@@ -603,8 +628,7 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
 
     uint64_t cur_off = 0;
     for (auto& item : plan) {
-        size_t nelems = 1;
-        for (size_t d : item.shape) nelems *= (d == 0 ? 1 : d);
+        const size_t nelems = tensor_num_elems(item.shape, item.src_name);
         uint64_t out_bytes = 0;
         std::string out_dtype = "BF16";
         if (item.kind == TensorEncodeKind::Q4_0 || item.kind == TensorEncodeKind::Q4_1) {
@@ -661,8 +685,7 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         for (size_t idx = 0; idx < plan.size(); ++idx) {
             const auto& item = plan[idx];
             const uint64_t raw_bytes = item.src_end - item.src_begin;
-            size_t nelems = 1;
-            for (size_t d : item.shape) nelems *= (d == 0 ? 1 : d);
+            const size_t nelems = tensor_num_elems(item.shape, item.src_name);
 
             raw_buf.resize(static_cast<size_t>(raw_bytes));
             in.seekg(static_cast<std::streamoff>(data_base + item.src_begin), std::ios::beg);
@@ -755,22 +778,39 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
     }
 }
 
-/// \brief Ensure `model_dir/model.q4nx` exists, converting from `model_dir/model.safetensors`
-///        atomically on first load when absent. Returns true if conversion was performed.
+/// \brief Ensure `model_dir/model.q4nx` exists and is up to date with `model_dir/model.safetensors`,
+///        converting atomically when missing, truncated, or older than `model.safetensors`.
+///        Returns true if conversion was performed.
 inline bool ensure_lfm3_q4nx_ready(const std::string& model_dir,
                                    const ConvertOptions& opts = {},
                                    ConvertStats* out_stats = nullptr) {
     namespace fs = std::filesystem;
     const fs::path q4nx_path = fs::path(model_dir) / "model.q4nx";
+    const fs::path st_path = fs::path(model_dir) / "model.safetensors";
     std::error_code ec;
-    if (fs::is_regular_file(q4nx_path, ec) && fs::file_size(q4nx_path, ec) > 8) {
+    const bool has_st = fs::is_regular_file(st_path, ec);
+    const bool has_q4 = fs::is_regular_file(q4nx_path, ec) && fs::file_size(q4nx_path, ec) > 8;
+    if (!has_st) {
         return false;
     }
-    const fs::path st_path = fs::path(model_dir) / "model.safetensors";
-    if (!fs::is_regular_file(st_path, ec)) {
-        return false;
+    if (has_q4) {
+        std::error_code ec_st, ec_q4;
+        const auto st_time = fs::last_write_time(st_path, ec_st);
+        const auto q4_time = fs::last_write_time(q4nx_path, ec_q4);
+        if (ec_st || ec_q4 || q4_time >= st_time) {
+            return false;
+        }
     }
     const ConvertStats st = convert_safetensors_to_q4nx(st_path.string(), q4nx_path.string(), opts);
+    {
+        // Guard against clock skew / future mtime on model.safetensors so the next load does not reconvert.
+        std::error_code ec_st, ec_q4, ec_set;
+        const auto st_time = fs::last_write_time(st_path, ec_st);
+        const auto q4_time = fs::last_write_time(q4nx_path, ec_q4);
+        if (!ec_st && !ec_q4 && q4_time < st_time) {
+            fs::last_write_time(q4nx_path, st_time, ec_set);
+        }
+    }
     if (out_stats) *out_stats = st;
     return true;
 }

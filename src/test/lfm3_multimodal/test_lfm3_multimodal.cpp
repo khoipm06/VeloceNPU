@@ -8,6 +8,7 @@
 #include "lfm3_vision.hpp"
 #include "lfm3_audio.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -276,8 +277,26 @@ void test_omni_and_audio_schema_conversion() {
     REQUIRE(!aud_st.has_vision);
     REQUIRE(aud_st.has_audio);
     REQUIRE(aud_st.skipped_tensors == 2);
-    // Second call must be a no-op since model.q4nx now exists.
+    // Second call must be a no-op since model.q4nx now exists and is up to date.
     REQUIRE(flm::lfm3::ensure_lfm3_q4nx_ready(aud_dir.string()) == false);
+
+    // Updating model.safetensors newer than model.q4nx (both stale-q4nx and future-mtime clock skew)
+    // must trigger reconversion once and then remain a no-op.
+    {
+        const auto st_time = std::filesystem::last_write_time(aud_dir / "model.safetensors");
+        std::filesystem::last_write_time(aud_dir / "model.q4nx", st_time - std::chrono::seconds(5));
+        flm::lfm3::ConvertStats reconv_st{};
+        REQUIRE(flm::lfm3::ensure_lfm3_q4nx_ready(aud_dir.string(), {}, &reconv_st) == true);
+        REQUIRE(reconv_st.has_audio);
+        REQUIRE(flm::lfm3::ensure_lfm3_q4nx_ready(aud_dir.string()) == false);
+
+        const auto q4_time = std::filesystem::last_write_time(aud_dir / "model.q4nx");
+        std::filesystem::last_write_time(aud_dir / "model.safetensors", q4_time + std::chrono::seconds(5));
+        flm::lfm3::ConvertStats future_st{};
+        REQUIRE(flm::lfm3::ensure_lfm3_q4nx_ready(aud_dir.string(), {}, &future_st) == true);
+        REQUIRE(future_st.has_audio);
+        REQUIRE(flm::lfm3::ensure_lfm3_q4nx_ready(aud_dir.string()) == false);
+    }
 
     const auto aud_hdr = read_q4nx_header(aud_dir / "model.q4nx", data_base);
     REQUIRE(aud_hdr.contains("model.token_embd.weight"));
@@ -287,6 +306,118 @@ void test_omni_and_audio_schema_conversion() {
     REQUIRE(aud_hdr.contains("audio_projector.layer_norm.weight"));
     REQUIRE(aud_hdr.contains("audio_projector.linear_1.weight"));
     REQUIRE(aud_hdr.contains("audio_projector.linear_2.weight"));
+
+    // 3. --mm-bf16 keeps vision/audio projections in BF16 while quantizing text backbone to Q4_0 and lm_head to Q4_1.
+    {
+        flm::lfm3::ConvertOptions mm_bf16_opts{};
+        mm_bf16_opts.multimodal_bf16 = true;
+        const auto bf16_out = tmp_dir / "omni_mm_bf16.q4nx";
+        const auto bf_st = flm::lfm3::convert_safetensors_to_q4nx(omni_in.string(), bf16_out.string(), mm_bf16_opts);
+        REQUIRE(bf_st.q4_0_tensors == 1); // only language_model conv.in_proj
+        REQUIRE(bf_st.q4_1_tensors == 1); // synthesized tied lm_head.weight
+        const auto bf_hdr = read_q4nx_header(bf16_out, data_base);
+        REQUIRE(bf_hdr.at("model.layers.0.conv.in_proj.weight").at("dtype") == "Q4NX");
+        REQUIRE(bf_hdr.at("vision_tower.layers.0.conv.in_proj.weight").at("dtype") == "BF16");
+        REQUIRE(bf_hdr.at("multi_modal_projector.linear_1.weight").at("dtype") == "BF16");
+        REQUIRE(bf_hdr.at("audio_encoder.lfm.layers.0.self_attn.q_proj.weight").at("dtype") == "BF16");
+        REQUIRE(bf_hdr.at("audio_projector.linear_1.weight").at("dtype") == "BF16");
+    }
+
+    // 4. F32 and F16 source tensor conversion round-trip.
+    {
+        auto make_f32 = [](const std::string& name, std::vector<size_t> shape, const std::vector<float>& vals) {
+            SynthTensor t;
+            t.name = name;
+            t.dtype = "F32";
+            t.shape = std::move(shape);
+            t.bytes.resize(vals.size() * 4);
+            std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+            return t;
+        };
+        auto f32_to_f16_bits = [](float v) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+            const int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+            const uint32_t mant = (u >> 13) & 0x3FFu;
+            if (exp <= 0) return sign;
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) | static_cast<uint16_t>(mant));
+        };
+        auto make_f16 = [&](const std::string& name, std::vector<size_t> shape, const std::vector<float>& vals) {
+            SynthTensor t;
+            t.name = name;
+            t.dtype = "F16";
+            t.shape = std::move(shape);
+            t.bytes.resize(vals.size() * 2);
+            uint16_t* p = reinterpret_cast<uint16_t*>(t.bytes.data());
+            for (size_t i = 0; i < vals.size(); ++i) p[i] = f32_to_f16_bits(vals[i]);
+            return t;
+        };
+        std::vector<float> emb_vals(32 * 256);
+        std::vector<float> norm_vals(256);
+        std::vector<float> proj_vals(64 * 256);
+        std::normal_distribution<float> d_norm(0.0f, 0.25f);
+        for (float& v : emb_vals) v = d_norm(rng);
+        for (float& v : norm_vals) v = 1.0f + 0.1f * d_norm(rng);
+        for (float& v : proj_vals) v = d_norm(rng);
+
+        const auto fp_in = tmp_dir / "fp_dtypes.safetensors";
+        const auto fp_out = tmp_dir / "fp_dtypes.q4nx";
+        write_safetensors(fp_in, {
+            make_f32("model.language_model.embed_tokens.weight", {32, 256}, emb_vals),
+            make_f16("model.language_model.embedding_norm.weight", {256}, norm_vals),
+            make_f16("model.language_model.layers.0.conv.in_proj.weight", {64, 256}, proj_vals),
+        });
+        const auto fp_st = flm::lfm3::convert_safetensors_to_q4nx(fp_in.string(), fp_out.string());
+        REQUIRE(fp_st.q4_0_tensors == 1);
+        REQUIRE(fp_st.q4_1_tensors == 1);
+        const auto fp_hdr = read_q4nx_header(fp_out, data_base);
+        const auto norm_bytes = read_q4nx_tensor(fp_out, fp_hdr, data_base, "model.embedding_norm.weight");
+        REQUIRE(norm_bytes.size() == 256 * 2);
+        const uint16_t* norm_bf = reinterpret_cast<const uint16_t*>(norm_bytes.data());
+        std::vector<float> norm_got(256);
+        for (size_t i = 0; i < 256; ++i) norm_got[i] = flm::q4nx::bf2f(norm_bf[i]);
+        REQUIRE(cosine_sim(norm_vals.data(), norm_got.data(), 256) >= 0.9999);
+    }
+
+    // 5. Converter rejects malformed headers, zero-sized shapes, and duplicate canonical names.
+    {
+        const auto bad_hdr_path = tmp_dir / "bad_hdr.safetensors";
+        {
+            const std::string arr = "[]";
+            const uint64_t len = static_cast<uint64_t>(arr.size());
+            std::ofstream out(bad_hdr_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+            out.write(arr.data(), static_cast<std::streamsize>(arr.size()));
+        }
+        bool threw = false;
+        try {
+            (void)flm::lfm3::convert_safetensors_to_q4nx(bad_hdr_path.string(), (tmp_dir / "bad_hdr.q4nx").string());
+        } catch (const std::runtime_error&) { threw = true; }
+        REQUIRE(threw);
+
+        const auto zero_dim_path = tmp_dir / "zero_dim.safetensors";
+        write_safetensors(zero_dim_path, {
+            SynthTensor{"model.language_model.embedding_norm.weight", "BF16", {0, 256}, {}},
+        });
+        threw = false;
+        try {
+            (void)flm::lfm3::convert_safetensors_to_q4nx(zero_dim_path.string(), (tmp_dir / "zero_dim.q4nx").string());
+        } catch (const std::runtime_error&) { threw = true; }
+        REQUIRE(threw);
+
+        const auto dup_path = tmp_dir / "dup_canonical.safetensors";
+        write_safetensors(dup_path, {
+            make_bf16_tensor("model.language_model.embedding_norm.weight", {256}, rng),
+            make_bf16_tensor("model.embedding_norm.weight", {256}, rng),
+        });
+        threw = false;
+        try {
+            (void)flm::lfm3::convert_safetensors_to_q4nx(dup_path.string(), (tmp_dir / "dup_canonical.q4nx").string());
+        } catch (const std::runtime_error&) { threw = true; }
+        REQUIRE(threw);
+    }
 
     std::filesystem::remove_all(tmp_dir);
     std::cout << "  omni + legacy audio schema conversion ok\n";
@@ -748,6 +879,12 @@ void test_vision_encoder_vs_fp32_oracle() {
             REQUIRE(threw);
 
             enc.loaded = false;
+            threw = false;
+            try { (void)enc.encode_image(img, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
+            REQUIRE(threw);
+
+            enc.loaded = true;
+            enc.cfg.downsample_factor = 0;
             threw = false;
             try { (void)enc.encode_image(img, q4_fn, bf16_fn); } catch (const std::runtime_error&) { threw = true; }
             REQUIRE(threw);
@@ -1283,9 +1420,37 @@ void test_media_preprocessing() {
         try { (void)flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {3, 2, 1}, 125031, {4}); }
         catch (const std::runtime_error&) { threw = true; }
         REQUIRE(threw);
+
+        threw = false;
+        try { (void)flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {-1, 2}, 125031, {4}); }
+        catch (const std::invalid_argument&) { threw = true; }
+        REQUIRE(threw);
+
+        threw = false;
+        try { (void)flm::lfm3::lfm3_expand_media_tokens(raw, 125030, {3, 2}, 125031, {-2}); }
+        catch (const std::invalid_argument&) { threw = true; }
+        REQUIRE(threw);
     }
 
-    std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand) ok\n";
+    // 5. Dimension-aware media content hashing (transposed solid images must not collide)
+    {
+        const std::vector<uint16_t> solid_patches(16 * 32 * 8, 0x3f80u);
+        const uint64_t h_land = flm::lfm3::lfm3_media_content_hash(
+            0xcbf29ce484222325ull, 16, 32, solid_patches.data(), solid_patches.size() * sizeof(uint16_t));
+        const uint64_t h_land2 = flm::lfm3::lfm3_media_content_hash(
+            0xcbf29ce484222325ull, 16, 32, solid_patches.data(), solid_patches.size() * sizeof(uint16_t));
+        const uint64_t h_port = flm::lfm3::lfm3_media_content_hash(
+            0xcbf29ce484222325ull, 32, 16, solid_patches.data(), solid_patches.size() * sizeof(uint16_t));
+        const uint64_t h_aud_domain = flm::lfm3::lfm3_media_content_hash(
+            0x84222325cbf29ce4ull, 16, 32, solid_patches.data(), solid_patches.size() * sizeof(uint16_t));
+        const uint64_t h_empty = flm::lfm3::lfm3_media_content_hash(0xcbf29ce484222325ull, 0, 0, nullptr, 0);
+        REQUIRE(h_land != 0 && h_port != 0 && h_aud_domain != 0 && h_empty != 0);
+        REQUIRE(h_land == h_land2);
+        REQUIRE(h_land != h_port);
+        REQUIRE(h_land != h_aud_domain);
+    }
+
+    std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand, content hash) ok\n";
 }
 
 }  // namespace

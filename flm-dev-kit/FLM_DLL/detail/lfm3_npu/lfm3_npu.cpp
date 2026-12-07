@@ -653,6 +653,9 @@ buffer<bf16> lfm3_npu::Impl::forward(int id) {
 buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     if (ids.empty()) throw std::runtime_error("lfm3_npu: empty prefill");
     if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
+    if (static_cast<uint64_t>(ctx) + static_cast<uint64_t>(ids.size()) > MAX_L) {
+        throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
+    }
     ensure_conv_host();
     kv_to_host();
 
@@ -684,6 +687,9 @@ buffer<bf16> lfm3_npu::Impl::prefill(std::vector<int>& ids, void* payload) {
     int audio_tokens = 0;
 
     if (mm) {
+        if (!mm->images.empty() && !mm->audios.empty() && mm->image_token_id == mm->audio_token_id) {
+            throw std::runtime_error("lfm3_npu: image_token_id and audio_token_id must be distinct");
+        }
         if (!mm->images.empty() && !vision_encoder.loaded) {
             throw std::runtime_error("lfm3_npu: image input provided but vision encoder weights are not loaded");
         }

@@ -35,9 +35,26 @@ int read_nested_int(const nlohmann::json& root, const char* key, int dflt) {
     return dflt;
 }
 
-uint64_t nonzero_hash(const void* data, size_t bytes) {
-    const uint64_t h = prefix_hash_bytes(data, bytes, 0);
-    return h != 0 ? h : 1;
+std::string read_token_string(const nlohmann::json& val) {
+    if (val.is_string()) {
+        return val.get<std::string>();
+    }
+    if (val.is_object() && val.contains("content") && val["content"].is_string()) {
+        return val["content"].get<std::string>();
+    }
+    return std::string();
+}
+
+uint64_t hash_vision_image(const flm::lfm3::VisionImageInput& img) {
+    return flm::lfm3::lfm3_media_content_hash(
+        0xcbf29ce484222325ull, img.grid_h, img.grid_w,
+        img.patches.data(), img.patches.size() * sizeof(uint16_t));
+}
+
+uint64_t hash_audio_clip(const flm::lfm3::AudioClipInput& clip) {
+    return flm::lfm3::lfm3_media_content_hash(
+        0x84222325cbf29ce4ull, clip.num_mel_bins, clip.num_frames,
+        clip.mel_features.data(), clip.mel_features.size() * sizeof(float));
 }
 
 }  // namespace
@@ -207,12 +224,18 @@ void LFM3::setup_tokenizer(std::string model_path) {
     // Upstream HuggingFace LFM3-VL / LFM3-Audio / LFM3-Omni tokenizer_config.json names bos_token / eos_token
     // without integer bos_token_id / eos_token_id; resolve them from config.json or the tokenizer vocabulary.
     this->has_bos_token = tokenizer_config.contains("bos_token") && !tokenizer_config["bos_token"].is_null();
-    const std::string bos_str = this->has_bos_token ? tokenizer_config["bos_token"].get<std::string>() : std::string();
+    const std::string bos_str = this->has_bos_token ? read_token_string(tokenizer_config["bos_token"]) : std::string();
+    if (this->has_bos_token && bos_str.empty()) {
+        throw std::runtime_error("bos_token has unsupported format in " + tokenizer_config_path);
+    }
 
     if (!tokenizer_config.contains("eos_token") || tokenizer_config["eos_token"].is_null()) {
         throw std::runtime_error("eos_token is missing or null in " + tokenizer_config_path);
     }
-    this->eos_token = tokenizer_config["eos_token"].get<std::string>();
+    this->eos_token = read_token_string(tokenizer_config["eos_token"]);
+    if (this->eos_token.empty()) {
+        throw std::runtime_error("eos_token has unsupported format in " + tokenizer_config_path);
+    }
 
     const std::filesystem::path tmpl_path = std::filesystem::path(model_path) / "chat_template.jinja";
     std::string chat_template;
@@ -343,6 +366,11 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
 
     std::string templated_text;
     if (!input.messages.empty()) {
+        if (!input.images.empty() || !input.audios.empty()) {
+            throw ModelRequestError(400, false,
+                "Cannot mix top-level images/audios with structured messages; attach media inside messages",
+                "invalid_request_error");
+        }
         nlohmann::ordered_json formatted = nlohmann::ordered_json::array();
         for (const auto& message : input.messages) {
             const bool msg_imgs = message.contains("images") && message["images"].is_array() && !message["images"].empty();
@@ -359,8 +387,7 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
                     }
                     auto processed = this->preprocess_image_base64(img_val.get<std::string>());
                     img_counts.push_back(processed.num_soft_tokens);
-                    img_hashes.push_back(nonzero_hash(processed.patches.data(),
-                                                      processed.patches.size() * sizeof(uint16_t)));
+                    img_hashes.push_back(hash_vision_image(processed));
                     payload.images.push_back(std::move(processed));
                     parts.push_back({{"type", "image"}});
                 }
@@ -372,8 +399,7 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
                     }
                     auto processed = this->preprocess_audio_base64(aud_val.get<std::string>());
                     aud_counts.push_back(processed.num_soft_tokens);
-                    aud_hashes.push_back(nonzero_hash(processed.mel_features.data(),
-                                                      processed.mel_features.size() * sizeof(float)));
+                    aud_hashes.push_back(hash_audio_clip(processed));
                     payload.audios.push_back(std::move(processed));
                     parts.push_back({{"type", "audio"}});
                 }
@@ -396,16 +422,14 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
         for (const auto& img_path : input.images) {
             auto processed = this->preprocess_image_file(img_path);
             img_counts.push_back(processed.num_soft_tokens);
-            img_hashes.push_back(nonzero_hash(processed.patches.data(),
-                                              processed.patches.size() * sizeof(uint16_t)));
+            img_hashes.push_back(hash_vision_image(processed));
             payload.images.push_back(std::move(processed));
             parts.push_back({{"type", "image"}});
         }
         for (const auto& aud_path : input.audios) {
             auto processed = this->preprocess_audio_file(aud_path);
             aud_counts.push_back(processed.num_soft_tokens);
-            aud_hashes.push_back(nonzero_hash(processed.mel_features.data(),
-                                              processed.mel_features.size() * sizeof(float)));
+            aud_hashes.push_back(hash_audio_clip(processed));
             payload.audios.push_back(std::move(processed));
             parts.push_back({{"type", "audio"}});
         }
@@ -418,8 +442,13 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
     }
 
     const std::vector<int> raw_tokens = this->tokenizer->encode(templated_text);
-    std::vector<int> tokens = flm::lfm3::lfm3_expand_media_tokens(
-        raw_tokens, this->image_token_id, img_counts, this->audio_token_id, aud_counts);
+    std::vector<int> tokens;
+    try {
+        tokens = flm::lfm3::lfm3_expand_media_tokens(
+            raw_tokens, this->image_token_id, img_counts, this->audio_token_id, aud_counts);
+    } catch (const std::exception& e) {
+        throw ModelRequestError(400, false, e.what(), "invalid_request_error");
+    }
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // Content-hashed media spans for prefix reuse across multi-turn multimodal conversations.

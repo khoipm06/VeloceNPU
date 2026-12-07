@@ -189,12 +189,18 @@ inline std::vector<int> lfm3_expand_media_tokens(const std::vector<int>& raw_tok
                 throw std::runtime_error("lfm3_expand_media_tokens: more <|image|> placeholders in prompt than images");
             }
             const int cnt = img_counts[img_i++];
+            if (cnt < 0) {
+                throw std::invalid_argument("lfm3_expand_media_tokens: negative image token count");
+            }
             out.insert(out.end(), static_cast<size_t>(cnt), image_token_id);
         } else if (!aud_counts.empty() && tok == audio_token_id) {
             if (aud_i >= aud_counts.size()) {
                 throw std::runtime_error("lfm3_expand_media_tokens: more <|audio|> placeholders in prompt than audio clips");
             }
             const int cnt = aud_counts[aud_i++];
+            if (cnt < 0) {
+                throw std::invalid_argument("lfm3_expand_media_tokens: negative audio token count");
+            }
             out.insert(out.end(), static_cast<size_t>(cnt), audio_token_id);
         } else {
             out.push_back(tok);
@@ -209,6 +215,30 @@ inline std::vector<int> lfm3_expand_media_tokens(const std::vector<int>& raw_tok
                                  std::to_string(aud_i) + ") than audio clips (" + std::to_string(aud_counts.size()) + ")");
     }
     return out;
+}
+
+/// \brief Dimension-aware non-zero 64-bit FNV-1a content hash for multimodal prefix caching.
+/// \note Mixes `(dim0, dim1)` (e.g. `(grid_h, grid_w)` for images or `(num_mel_bins, num_frames)` for audio)
+///       before the payload bytes so transposed images with identical solid pixel values never collide.
+inline uint64_t lfm3_media_content_hash(uint64_t domain_seed,
+                                        int dim0,
+                                        int dim1,
+                                        const void* data,
+                                        size_t bytes) {
+    constexpr uint64_t kFnvPrime = 1099511628211ull;
+    uint64_t h = domain_seed;
+    const uint64_t dims = (static_cast<uint64_t>(static_cast<uint32_t>(dim0)) << 32) |
+                          static_cast<uint64_t>(static_cast<uint32_t>(dim1));
+    for (int i = 0; i < 8; ++i) {
+        h ^= (dims >> (i * 8)) & 0xFFu;
+        h *= kFnvPrime;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= kFnvPrime;
+    }
+    return h != 0 ? h : 1ull;
 }
 
 }  // namespace lfm3
