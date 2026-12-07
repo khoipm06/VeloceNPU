@@ -866,6 +866,29 @@ if(WIN32)
     )
 endif()
 
+# Stage catalog manifests and AIE2 overlays alongside the built binary so
+# out-of-tree builds run `flm list`, `flm pull`, and AIE2 inference without
+# manual symlinks.
+if(NOT CMAKE_BINARY_DIR STREQUAL CMAKE_SOURCE_DIR)
+    add_custom_command(TARGET flm POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/model_list.json"
+            "$<TARGET_FILE_DIR:flm>/model_list.json"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/model_info.json"
+            "$<TARGET_FILE_DIR:flm>/model_info.json"
+        COMMENT "Staging model_list.json and model_info.json beside flm"
+    )
+    if(EXISTS "${CMAKE_SOURCE_DIR}/xclbins_aie2")
+        add_custom_command(TARGET flm POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_SOURCE_DIR}/xclbins_aie2"
+                "$<TARGET_FILE_DIR:flm>/xclbins_aie2"
+            COMMENT "Staging xclbins_aie2 beside flm"
+        )
+    endif()
+endif()
+
 # Default install location for model_list.json / xclbins (matches the app's
 # relocatable "<exe_dir>/../share/flm" lookup). Overridden to the prefix root for
 # the flat portable layout below.

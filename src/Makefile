@@ -37,6 +37,7 @@ run-hrx:
 serve:
 	@$(PWSH) "Copy-Item 'lib\\*.dll' '$(OUT_DIR)' -Force"
 	@$(PWSH) "Copy-Item 'model_list.json' '$(OUT_DIR)' -Force"
+	@$(PWSH) "Copy-Item 'model_info.json' '$(OUT_DIR)' -Force"
 	@$(PWSH) "Copy-Item 'xclbins' '$(OUT_DIR)' -Recurse -Force"
 	@$(PWSH) "cd '$(OUT_DIR)'; .\\flm.exe serve qwen2.5vl-it -c 32768"
 
@@ -84,6 +85,7 @@ run-hrx:
 serve:
 	@cp lib/*.so $(OUT_DIR)
 	@cp model_list.json $(OUT_DIR)
+	@cp model_info.json $(OUT_DIR)
 	@cd $(OUT_DIR) && ./flm serve -a 1 -e 1
 
 clean:

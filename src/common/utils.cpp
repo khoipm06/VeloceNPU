@@ -120,22 +120,28 @@ std::string find_model_info() {
 std::string find_xclbin_path() {
     std::string xclbin_prefix = CMAKE_XCLBIN_PREFIX;
 
-    // Check FLM_CONFIG_PATH environment variable
+    // Check FLM_XCLBIN_PATH environment variable
     const char* env_path = std::getenv("FLM_XCLBIN_PATH");
     if (env_path && *env_path) {
-        // Remove possible "/xclbins" or "/xclbins/" from the end of the path
+        // Remove possible trailing "/xclbins" or "/xclbins_aie2"
         std::string path(env_path);
-        if (path.size() > 9 && path.substr(path.size() - 9) == "/xclbins/") {
-            path = path.substr(0, path.size() - 9);
-        } else if (path.size() > 9 && path.substr(path.size() - 9) == "\\xclbins\\") {
-            path = path.substr(0, path.size() - 9);
-        } else if (path.size() > 8 && path.substr(path.size() - 8) == "/xclbins") {
-            path = path.substr(0, path.size() - 8);
-        } else if (path.size() > 8 && path.substr(path.size() - 8) == "\\xclbins") {
-            path = path.substr(0, path.size() - 8);
+        auto strip_suffix = [&](std::string_view suffix) {
+            if (path.size() > suffix.size() &&
+                path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                path.resize(path.size() - suffix.size());
+                return true;
+            }
+            return false;
+        };
+        if (!strip_suffix("/xclbins_aie2/") && !strip_suffix("\\xclbins_aie2\\") &&
+            !strip_suffix("/xclbins_aie2")  && !strip_suffix("\\xclbins_aie2")  &&
+            !strip_suffix("/xclbins/")      && !strip_suffix("\\xclbins\\")      &&
+            !strip_suffix("/xclbins")) {
+            strip_suffix("\\xclbins");
         }
 
-        if (std::filesystem::exists(path + "/xclbins")) {
+        if (std::filesystem::exists(path + "/xclbins") ||
+            std::filesystem::exists(path + "/xclbins_aie2")) {
             return path;
         }
     }
@@ -158,6 +164,20 @@ std::string find_xclbin_path() {
     // Legacy configured prefix.
     std::string installed_path = xclbin_prefix;
     if (std::filesystem::exists(installed_path + "/xclbins")) {
+        return installed_path;
+    }
+
+    // Out-of-tree AIE2 builds stage xclbins_aie2 without copying the larger AIE2P xclbins tree.
+    if (std::filesystem::exists(exe_dir + "/xclbins_aie2")) {
+        return exe_dir;
+    }
+    if (std::filesystem::exists("xclbins_aie2")) {
+        return ".";
+    }
+    if (std::filesystem::exists(bundle_path + "/xclbins_aie2")) {
+        return bundle_path;
+    }
+    if (std::filesystem::exists(installed_path + "/xclbins_aie2")) {
         return installed_path;
     }
 
