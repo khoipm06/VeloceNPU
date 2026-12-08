@@ -7,7 +7,6 @@
 #include "lfm2_model_def.hpp"
 #include "lfm2_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
-#include "modules/aie2_q4nx_host.hpp"
 
 struct lfm2_npu::Impl{
 
@@ -96,40 +95,24 @@ struct lfm2_npu::Impl{
     flm_rt::run lm_head_run;
     int current_context_length;
 
-    // AIE2 (NPU1) 16-core GEMM prefill + fused AVX-512 host decode state
-    struct aie2_layer_qmats {
-        flm::q4nx::qmat q_proj, k_proj, v_proj, o_proj;
-        flm::q4nx::qmat conv_in, conv_out;
-        flm::q4nx::qmat ffn_up, ffn_gate, ffn_down;
-    };
-    struct aie2_scratch_buffers {
-        std::vector<uint16_t> x_buf;
-        std::vector<uint16_t> h_buf;
-        std::vector<uint16_t> mix_buf;
-        std::vector<uint16_t> up_buf;
-        std::vector<uint16_t> gate_buf;
-        std::vector<uint16_t> q;
-        std::vector<uint16_t> k;
-        std::vector<uint16_t> v;
-        std::vector<uint16_t> attn_o;
-        std::vector<uint16_t> bcx;
-        std::vector<uint16_t> conv_y;
-        std::vector<uint16_t> conv_all;
-        std::vector<uint16_t> last;
-    };
-    bool is_aie2 = false;
-    float aie2_rms_eps = 1e-5f;
-    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
-    std::vector<flm::aie2::Q4MvWeightBo> aie2_proj_bos;
-    flm::aie2::Q4MvWeightBo aie2_lm_head_bo;
-    flm::q4nx::MappedEmbedding aie2_mapped_embedding;
-    std::vector<aie2_layer_qmats> aie2_layers;
-    flm::q4nx::qmat aie2_lm_head;
-    aie2_scratch_buffers aie2_scratch;
-
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_load_weights(Q4NX& q4nx);
     void _aie2_build_views();
     buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
     buffer<bf16> _aie2_prefill(std::vector<int>& ids);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    void _aie2_clear_context();
+    void _aie2_allocate_checkpoint_buffers();
+    int _aie2_checkpoint();
+    int _aie2_restore();
+    void _aie2_update_max_length(uint32_t MAX_L);
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_register(const void* engine);
+    static void _aie2_unregister(const void* engine);
 };
 
 #endif
