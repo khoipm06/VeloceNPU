@@ -32,12 +32,14 @@ struct whisper_npu::Impl{
     int current_context_length;
     int MAX_L;
 
+    // Declared before encoder/decoder/lm_head so aie2_runner outlives sub-objects
+    // holding raw pointers to it and Q4MvWeightBo handles allocated from it.
+    bool is_aie2 = false;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+
     std::unique_ptr<WhisperLMHead> lm_head;
     std::unique_ptr<WhisperDecoder> decoder;
     std::unique_ptr<WhisperEncoder> encoder;
-
-    bool is_aie2 = false;
-    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
 
     buffer<bf16> final_layer_norm_weights;
     buffer<bf16> final_layer_norm_biases;

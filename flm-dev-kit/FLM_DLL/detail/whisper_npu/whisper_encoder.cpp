@@ -830,46 +830,59 @@ void WhisperEncoder::conv_front_end(const buffer<bf16>& mel){
 }
 
 void WhisperEncoder::load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped){
-    auto load_bf16 = [&](buffer<bf16>& dst, const std::string& name) {
-        if (mapped) {
-            if (const auto* s = mapped->view(name)) {
-                if (dst.size() * sizeof(bf16) < s->byte_size) {
-                    dst = buffer<bf16>(s->byte_size / sizeof(bf16));
-                }
-                std::memcpy(dst.data(), s->data, s->byte_size);
-                return;
-            }
+    auto try_load_bf16_mapped = [&](buffer<bf16>& dst, const std::string& name, bool allow_shorter = false) -> bool {
+        if (!mapped) return false;
+        const auto* s = mapped->view(name);
+        const size_t dst_bytes = dst.size() * sizeof(bf16);
+        if (!s || s->dtype != "BF16") return false;
+        if (allow_shorter ? (s->byte_size == 0 || s->byte_size > dst_bytes || (s->byte_size % sizeof(bf16)) != 0)
+                          : (s->byte_size != dst_bytes)) {
+            return false;
         }
+        std::memcpy(dst.data(), s->data, s->byte_size);
+        if (s->byte_size < dst_bytes) {
+            std::memset(reinterpret_cast<uint8_t*>(dst.data()) + s->byte_size, 0, dst_bytes - s->byte_size);
+        }
+        return true;
+    };
+
+    auto load_bf16_serial = [&](buffer<bf16>& dst, const std::string& name, bool allow_shorter = false) {
+        if (try_load_bf16_mapped(dst, name, allow_shorter)) return;
         q4nx.load_weights(dst, name);
     };
 
-    auto load_q4_repack = [&](uint8_t* dst, const std::string& name, int rows, int cols, flm::q4nx::qmat& out_view) {
+    auto try_load_q4_mapped = [&](uint8_t* dst, const std::string& name, int rows, int cols, flm::q4nx::qmat& out_view) -> bool {
+        if (!mapped) return false;
         const size_t expected_raw = static_cast<size_t>(rows) * static_cast<size_t>(cols) * 5 / 8;
-        const uint8_t* raw_ptr = nullptr;
+        const auto* s = mapped->view(name);
+        if (!s || s->byte_size != expected_raw) return false;
+        if (!flm::q4nx::repack_q4nx_32x128_to_32x256_vblocks2(dst, s->data, rows, cols, rows, cols)) {
+            return false;
+        }
+        out_view = flm::q4nx::qmat{dst, rows, cols, false, 2, 0, 0};
+        out_view.is_signed = flm::q4nx::detect_q4_signed(out_view, false);
+        return true;
+    };
+
+    auto load_q4_serial = [&](uint8_t* dst, const std::string& name, int rows, int cols, flm::q4nx::qmat& out_view) {
         buffer<u8> tmp;
-        if (mapped) {
-            if (const auto* s = mapped->view(name); s && s->byte_size == expected_raw) {
-                raw_ptr = s->data;
-            }
-        }
-        if (!raw_ptr) {
-            q4nx.load_weights(tmp, name);
-            raw_ptr = tmp.data();
-        }
-        if (!flm::q4nx::repack_q4nx_32x128_to_32x256_vblocks2(dst, raw_ptr, rows, cols, rows, cols)) {
+        q4nx.load_weights(tmp, name);
+        const size_t expected_raw = static_cast<size_t>(rows) * static_cast<size_t>(cols) * 5 / 8;
+        if (tmp.size() != expected_raw ||
+            !flm::q4nx::repack_q4nx_32x128_to_32x256_vblocks2(dst, tmp.data(), rows, cols, rows, cols)) {
             throw std::runtime_error("whisper_npu: failed to repack encoder weight " + name);
         }
         out_view = flm::q4nx::qmat{dst, rows, cols, false, 2, 0, 0};
         out_view.is_signed = flm::q4nx::detect_q4_signed(out_view, false);
     };
 
-    load_bf16(this->conv1d_1_weight, "model.encoder.conv1.weight");
-    load_bf16(this->conv1d_1_bias,   "model.encoder.conv1.bias");
-    load_bf16(this->conv1d_2_weight, "model.encoder.conv2.weight");
-    load_bf16(this->conv1d_2_bias,   "model.encoder.conv2.bias");
-    load_bf16(this->positional_embedding, "model.encoder.embed_positions.weight");
-    load_bf16(this->encoder_layer_norm_weights, "model.encoder.layer_norm.weight");
-    load_bf16(this->encoder_layer_norm_biases, "model.encoder.layer_norm.bias");
+    load_bf16_serial(this->conv1d_1_weight, "model.encoder.conv1.weight");
+    load_bf16_serial(this->conv1d_1_bias,   "model.encoder.conv1.bias");
+    load_bf16_serial(this->conv1d_2_weight, "model.encoder.conv2.weight");
+    load_bf16_serial(this->conv1d_2_bias,   "model.encoder.conv2.bias");
+    load_bf16_serial(this->positional_embedding, "model.encoder.embed_positions.weight", /*allow_shorter=*/true);
+    load_bf16_serial(this->encoder_layer_norm_weights, "model.encoder.layer_norm.weight");
+    load_bf16_serial(this->encoder_layer_norm_biases, "model.encoder.layer_norm.bias");
 
     // Pack dense BF16 conv weights into [OC, K*IC] row-major matrices for GemmEngine.
     aie2_conv1_w.assign(static_cast<size_t>(1280) * (3 * 128), 0);
@@ -905,45 +918,97 @@ void WhisperEncoder::load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxRe
     const size_t fc2_bytes = static_cast<size_t>(D) * intermediate_size * 5 / 8;
     const size_t layer_total = q_bytes + k_bytes + v_bytes + o_bytes + fc1_bytes + fc2_bytes;
 
-    #pragma omp parallel for if(mapped != nullptr) num_threads(flm::q4nx::host_threads()) schedule(dynamic, 1)
     for (int layer_idx = 0; layer_idx < num_hidden_layers; ++layer_idx) {
-        const std::string pfx = "model.encoder.layers." + std::to_string(layer_idx);
-        load_bf16(this->attn_norm_weights[layer_idx], pfx + ".self_attn_layer_norm.weight");
-        load_bf16(this->attn_norm_biases[layer_idx],  pfx + ".self_attn_layer_norm.bias");
-        load_bf16(this->mlp_norm_weights[layer_idx],  pfx + ".final_layer_norm.weight");
-        load_bf16(this->mlp_norm_biases[layer_idx],   pfx + ".final_layer_norm.bias");
-        load_bf16(this->q_biases[layer_idx],   pfx + ".self_attn.q_proj.bias");
-        load_bf16(this->v_biases[layer_idx],   pfx + ".self_attn.v_proj.bias");
-        load_bf16(this->o_biases[layer_idx],   pfx + ".self_attn.out_proj.bias");
-        load_bf16(this->fc1_biases[layer_idx], pfx + ".fc1.bias");
-        load_bf16(this->fc2_biases[layer_idx], pfx + ".fc2.bias");
-
-        o_bias_f32[layer_idx].assign(o_biases[layer_idx].begin(), o_biases[layer_idx].end());
-        fc1_bias_f32[layer_idx].assign(fc1_biases[layer_idx].begin(), fc1_biases[layer_idx].end());
-        fc2_bias_f32[layer_idx].assign(fc2_biases[layer_idx].begin(), fc2_biases[layer_idx].end());
-
         auto& lw = aie2_layers[layer_idx];
         lw.storage.resize(layer_total);
         flm::q4nx::advise_hugepage(lw.storage.data(), lw.storage.size());
+    }
+
+    std::vector<uint8_t> layer_loaded(num_hidden_layers, 0);
+    if (mapped) {
+        #pragma omp parallel for num_threads(flm::q4nx::host_threads()) schedule(dynamic, 1)
+        for (int layer_idx = 0; layer_idx < num_hidden_layers; ++layer_idx) {
+            const std::string pfx = "model.encoder.layers." + std::to_string(layer_idx);
+            auto& lw = aie2_layers[layer_idx];
+            size_t off = 0;
+            const size_t off_q = off; off += q_bytes;
+            const size_t off_k = off; off += k_bytes;
+            const size_t off_v = off; off += v_bytes;
+            const size_t off_o = off; off += o_bytes;
+            const size_t off_fc1 = off; off += fc1_bytes;
+            const size_t off_fc2 = off;
+            if (try_load_bf16_mapped(this->attn_norm_weights[layer_idx], pfx + ".self_attn_layer_norm.weight") &&
+                try_load_bf16_mapped(this->attn_norm_biases[layer_idx],  pfx + ".self_attn_layer_norm.bias") &&
+                try_load_bf16_mapped(this->mlp_norm_weights[layer_idx],  pfx + ".final_layer_norm.weight") &&
+                try_load_bf16_mapped(this->mlp_norm_biases[layer_idx],   pfx + ".final_layer_norm.bias") &&
+                try_load_bf16_mapped(this->q_biases[layer_idx],   pfx + ".self_attn.q_proj.bias") &&
+                try_load_bf16_mapped(this->v_biases[layer_idx],   pfx + ".self_attn.v_proj.bias") &&
+                try_load_bf16_mapped(this->o_biases[layer_idx],   pfx + ".self_attn.out_proj.bias") &&
+                try_load_bf16_mapped(this->fc1_biases[layer_idx], pfx + ".fc1.bias") &&
+                try_load_bf16_mapped(this->fc2_biases[layer_idx], pfx + ".fc2.bias") &&
+                try_load_q4_mapped(lw.storage.data() + off_q,   pfx + ".self_attn.q_proj.weight",   DQ, D, lw.w_q) &&
+                try_load_q4_mapped(lw.storage.data() + off_k,   pfx + ".self_attn.k_proj.weight",   DK, D, lw.w_k) &&
+                try_load_q4_mapped(lw.storage.data() + off_v,   pfx + ".self_attn.v_proj.weight",   DV, D, lw.w_v) &&
+                try_load_q4_mapped(lw.storage.data() + off_o,   pfx + ".self_attn.out_proj.weight", D, DQ, lw.w_o) &&
+                try_load_q4_mapped(lw.storage.data() + off_fc1, pfx + ".fc1.weight", intermediate_size, D, lw.w_fc1) &&
+                try_load_q4_mapped(lw.storage.data() + off_fc2, pfx + ".fc2.weight", D, intermediate_size, lw.w_fc2)) {
+                o_bias_f32[layer_idx].assign(o_biases[layer_idx].begin(), o_biases[layer_idx].end());
+                fc1_bias_f32[layer_idx].assign(fc1_biases[layer_idx].begin(), fc1_biases[layer_idx].end());
+                fc2_bias_f32[layer_idx].assign(fc2_biases[layer_idx].begin(), fc2_biases[layer_idx].end());
+                layer_loaded[layer_idx] = 1;
+            }
+        }
+    }
+    for (int layer_idx = 0; layer_idx < num_hidden_layers; ++layer_idx) {
+        if (layer_loaded[layer_idx]) continue;
+        const std::string pfx = "model.encoder.layers." + std::to_string(layer_idx);
+        q4nx.load_weights(this->attn_norm_weights[layer_idx], pfx + ".self_attn_layer_norm.weight");
+        q4nx.load_weights(this->attn_norm_biases[layer_idx],  pfx + ".self_attn_layer_norm.bias");
+        q4nx.load_weights(this->mlp_norm_weights[layer_idx],  pfx + ".final_layer_norm.weight");
+        q4nx.load_weights(this->mlp_norm_biases[layer_idx],   pfx + ".final_layer_norm.bias");
+        q4nx.load_weights(this->q_biases[layer_idx],   pfx + ".self_attn.q_proj.bias");
+        q4nx.load_weights(this->v_biases[layer_idx],   pfx + ".self_attn.v_proj.bias");
+        q4nx.load_weights(this->o_biases[layer_idx],   pfx + ".self_attn.out_proj.bias");
+        q4nx.load_weights(this->fc1_biases[layer_idx], pfx + ".fc1.bias");
+        q4nx.load_weights(this->fc2_biases[layer_idx], pfx + ".fc2.bias");
+        o_bias_f32[layer_idx].assign(o_biases[layer_idx].begin(), o_biases[layer_idx].end());
+        fc1_bias_f32[layer_idx].assign(fc1_biases[layer_idx].begin(), fc1_biases[layer_idx].end());
+        fc2_bias_f32[layer_idx].assign(fc2_biases[layer_idx].begin(), fc2_biases[layer_idx].end());
+        auto& lw = aie2_layers[layer_idx];
         size_t off = 0;
-        load_q4_repack(lw.storage.data() + off, pfx + ".self_attn.q_proj.weight",   DQ, D, lw.w_q); off += q_bytes;
-        load_q4_repack(lw.storage.data() + off, pfx + ".self_attn.k_proj.weight",   DK, D, lw.w_k); off += k_bytes;
-        load_q4_repack(lw.storage.data() + off, pfx + ".self_attn.v_proj.weight",   DV, D, lw.w_v); off += v_bytes;
-        load_q4_repack(lw.storage.data() + off, pfx + ".self_attn.out_proj.weight", D, DQ, lw.w_o); off += o_bytes;
-        load_q4_repack(lw.storage.data() + off, pfx + ".fc1.weight", intermediate_size, D, lw.w_fc1); off += fc1_bytes;
-        load_q4_repack(lw.storage.data() + off, pfx + ".fc2.weight", D, intermediate_size, lw.w_fc2); off += fc2_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".self_attn.q_proj.weight",   DQ, D, lw.w_q); off += q_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".self_attn.k_proj.weight",   DK, D, lw.w_k); off += k_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".self_attn.v_proj.weight",   DV, D, lw.w_v); off += v_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".self_attn.out_proj.weight", D, DQ, lw.w_o); off += o_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".fc1.weight", intermediate_size, D, lw.w_fc1); off += fc1_bytes;
+        load_q4_serial(lw.storage.data() + off, pfx + ".fc2.weight", D, intermediate_size, lw.w_fc2);
     }
 
     const size_t xk_bytes = static_cast<size_t>(DK) * DK * 5 / 8;
     const size_t xv_bytes = static_cast<size_t>(DV) * DV * 5 / 8;
-    #pragma omp parallel for if(mapped != nullptr) num_threads(flm::q4nx::host_threads()) schedule(static)
     for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+        aie2_xattn[layer_idx].storage.resize(xk_bytes + xv_bytes);
+    }
+    std::vector<uint8_t> xattn_loaded(WHISPER_DECODER_LAYERS, 0);
+    if (mapped) {
+        #pragma omp parallel for num_threads(flm::q4nx::host_threads()) schedule(static)
+        for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+            const std::string pfx = "model.decoder.layers." + std::to_string(layer_idx) + ".encoder_attn";
+            auto& xw = aie2_xattn[layer_idx];
+            if (try_load_bf16_mapped(this->cross_attn_v_proj_biases[layer_idx], pfx + ".v_proj.bias") &&
+                try_load_q4_mapped(xw.storage.data(),            pfx + ".k_proj.weight", DK, DK, xw.w_k) &&
+                try_load_q4_mapped(xw.storage.data() + xk_bytes, pfx + ".v_proj.weight", DV, DV, xw.w_v)) {
+                xattn_loaded[layer_idx] = 1;
+            }
+        }
+    }
+    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+        if (xattn_loaded[layer_idx]) continue;
         const std::string pfx = "model.decoder.layers." + std::to_string(layer_idx) + ".encoder_attn";
-        load_bf16(this->cross_attn_v_proj_biases[layer_idx], pfx + ".v_proj.bias");
+        q4nx.load_weights(this->cross_attn_v_proj_biases[layer_idx], pfx + ".v_proj.bias");
         auto& xw = aie2_xattn[layer_idx];
-        xw.storage.resize(xk_bytes + xv_bytes);
-        load_q4_repack(xw.storage.data(),            pfx + ".k_proj.weight", DK, DK, xw.w_k);
-        load_q4_repack(xw.storage.data() + xk_bytes, pfx + ".v_proj.weight", DV, DV, xw.w_v);
+        load_q4_serial(xw.storage.data(),            pfx + ".k_proj.weight", DK, DK, xw.w_k);
+        load_q4_serial(xw.storage.data() + xk_bytes, pfx + ".v_proj.weight", DV, DV, xw.w_v);
     }
 }
 

@@ -37,7 +37,8 @@ void whisper_npu::Impl::load_weights(Q4NX& q4nx){
         this->lm_head->load_weights(q4nx, mapped);
         auto load_bf16 = [&](buffer<bf16>& dst, const std::string& name) {
             if (mapped) {
-                if (const auto* s = mapped->view(name); s && s->byte_size == dst.size() * sizeof(bf16)) {
+                if (const auto* s = mapped->view(name);
+                    s && s->dtype == "BF16" && s->byte_size == dst.size() * sizeof(bf16)) {
                     std::memcpy(dst.data(), s->data, s->byte_size);
                     return;
                 }
