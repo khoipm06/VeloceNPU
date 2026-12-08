@@ -28,7 +28,9 @@ Every architectural change or feature follows the Spec Kit lifecycle:
 1. Author `specs/<NNN>-<slug>/spec.md` defining problem statement, acceptance scenarios, edge cases, and measurable success criteria.
 2. Author `specs/<NNN>-<slug>/plan.md` defining deep module seams, data flow, compatibility invariants, and verification strategy.
 3. Author `specs/<NNN>-<slug>/tasks.md` decomposing the plan into small, independently verifiable atomic tasks (`T001`, `T002`, ...).
-4. Execute one task per atomic git commit, staging intended paths individually and verifying fresh build/test results before committing.
+4. Execute one task per atomic git commit on a dedicated feature branch, staging intended paths individually and verifying fresh build/test results before committing.
+5. **Branch & Pull Request Integration (No Fast-Forward to `main`)**: `dev` is the GitHub default branch (preserved at pre-upstream-merge Spec 013 commit `774627d0`), while `main` remains the primary working and integration branch. Never commit, push, or fast-forward directly onto `main`. Every spec, upstream sync, bug fix, or chore MUST be developed on a dedicated branch (`spec/<NNN>-<slug>`, `merge/upstream-<id>`, `fix/<slug>`, `chore/<slug>`), pushed to `origin`, opened as a GitHub Pull Request explicitly targeting `--base main`, verified on CI, and merged via a non-fast-forward merge commit (`gh pr merge --merge --delete-branch`).
+6. **Checkpoint Tags**: After every verified PR merge into `main` (each completed spec, upstream merge, or major refactor), create an annotated tag under `checkpoint/<milestone>` on the merged `main` commit and push it to `origin`.
 
 ### VI. External-Facing Repository Hygiene
 Every tracked file MUST pass the external consumer test: strictly necessary to build, run, test, specify, or understand the project. No host-specific absolute paths, credentials, debug artifacts, or private maintainer tooling may enter tracked files or `.gitignore`.
