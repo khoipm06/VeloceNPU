@@ -12,11 +12,14 @@
 #include "model_list.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
+#include "AutoModel/local_model_entry.hpp"
 #include "model_downloader.hpp"
 #include "update.hpp"
+#include "AutoModel/local_model_oga.hpp"
 #include "utils/utils.hpp"
 #include "utils/npu_platform.hpp"
 #include "program_args.hpp"
+#include "AutoModel/local_model_npu.hpp"
 #include "minja/chat-template.hpp"
 #include <cstring>
 #include <iostream>
@@ -43,6 +46,7 @@
 #if defined(FLM_USE_HRX)
 #error "FLM_ENABLE_CORE requires the XRT backend (FLM_USE_HRX=OFF): corelib opens the NPU through XRT"
 #endif
+#include "core/corelib_model_backend.hpp"
 #include "core/corelib_runtime.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
@@ -556,6 +560,48 @@ static BOOL WINAPI end_hipep_process_on_console_event(DWORD event) {
 }
 #endif
 
+///@brief make the folder named by --model-dir a catalog model for this process
+///@param args the parsed arguments; model_tag is set to the new model's tag
+///@param models the catalog the entry is added to
+///@param platform the NPU platform id of this machine, which a package built for one generation is bound to
+///@return false after printing why the folder cannot be run
+///@note The folder's files say which package format it holds and so which backend
+///      runs it (see AutoModel/local_model_*.hpp). The families listed in the
+///      error are those this build can run on that backend: a frontend exists
+///      and the backend is registered for it.
+static bool register_local_model(program_args_t& args, model_list& models, const std::string& platform) {
+    auto& frontends = flm::frontend::FrontendRegistry::instance();
+    auto& backends = flm::backend::BackendRegistry::instance();
+    try {
+        // --think / --tools: unset leaves the chat template in charge
+        auto local = flm::catalog::build_local_model_entry(args.model_dir, args.family, platform,
+                                                           args.think_override, args.tools_override);
+        const std::string backend = local.backend;
+        if (!frontends.has(args.family) || !backends.has(args.family, backend)) {
+            std::string runnable;
+            for (const auto& family : frontends.available()) {
+                if (!backends.has(family, backend)) continue;
+                if (!runnable.empty()) runnable += ", ";
+                runnable += family;
+            }
+            header_print("ERROR", "--family " << args.family << " cannot run this model folder in this build ("
+                                              << backend << ")"
+                                              << (runnable.empty() ? std::string()
+                                                                   : "; families that can: " + runnable));
+            return false;
+        }
+        const std::string folder = local.entry.at("name").get<std::string>();
+        models.add_local_model(local.model_type, local.size, std::move(local.entry));
+        args.model_tag = local.tag;
+        header_print("FLM", "Model folder " << folder << " runs as " << local.tag
+                                             << " (family " << args.family << ", " << backend << ")");
+        return true;
+    } catch (const std::exception& error) {
+        header_print("ERROR", "--model-dir: " << error.what());
+        return false;
+    }
+}
+
 ///@brief run the command line; main ends the process with its result
 ///@param argc the number of arguments
 ///@param argv the arguments
@@ -632,6 +678,10 @@ static int run_flm(int argc, char* argv[]) {
     // Declared before the extension guard so extension objects are destroyed
     // before their underlying runtime is shut down.
     CoreProcessGuard core_guard;
+    flm::core::SetRequestedKvCacheBits(parsed_args.kv_cache_bits);
+#else
+    if (parsed_args.kv_cache_bits != 0)
+        header_print("WARNING", "--kv-cache-bits is ignored: this flm build has no core backend");
 #endif
     auto& frontend_registry = flm::frontend::FrontendRegistry::instance();
     struct ExtensionUnloadGuard {
@@ -674,8 +724,28 @@ static int run_flm(int argc, char* argv[]) {
         backend_registry.backend_ids(), frontend_registry.catalog_overlays(),
         frontend_registry.available(), backend_registry.provider_inventory());
 
+    // --model-dir: the folder is the model, so it becomes a catalog entry here and
+    // everything below sees an ordinary tag.
+    if (!parsed_args.model_dir.empty() &&
+        !register_local_model(parsed_args, availble_models, std::string(utils::platform_id(platform)))) {
+        return 1;
+    }
+
     const bool starts_model = parsed_args.command == "run" || parsed_args.command == "serve" ||
                               parsed_args.command == "bench";
+
+    // An NPU folder runs on the kernels filed under xclbins/<model name>; pick that folder.
+    if (!parsed_args.model_dir.empty()) {
+        try {
+            const std::string note = flm::catalog::select_npu_kernels(
+                availble_models, parsed_args.model_tag, parsed_args.family, parsed_args.xclbin_folder,
+                std::filesystem::path(utils::find_xclbin_path()) / "xclbins");
+            if (!note.empty()) header_print("FLM", note);
+        } catch (const std::exception& error) {
+            header_print("ERROR", "--model-dir: " << error.what());
+            return 1;
+        }
+    }
 
     // Set process priority to high for better performance
 #ifdef _WIN32
@@ -715,6 +785,15 @@ static int run_flm(int argc, char* argv[]) {
             }
             if (!is_embedding_model(availble_models.get_model_info(parsed_args.embed_tag).second)) {
                 header_print("ERROR", parsed_args.embed_tag << " is not an embedding model; use e.g. -e embed-gemma:300m");
+                return 1;
+            }
+        }
+        if (parsed_args.command == "serve" && parsed_args.auto_model) {
+            try {
+                const int effective_ctx = parsed_args.ctx_length != -1 ? std::max(parsed_args.ctx_length, 512) : -1;
+                (void)validate_auto_model_config(availble_models, parsed_args, effective_ctx);
+            } catch (const std::exception& e) {
+                header_print("ERROR", e.what());
                 return 1;
             }
         }
@@ -798,6 +877,10 @@ static int run_flm(int argc, char* argv[]) {
 
         // Load the model list with the models directory as the base
         ModelDownloader downloader(availble_models);
+        if (parsed_args.dry_run) {
+            std::cout << downloader.preview_pull(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);
+            return 0;
+        }
 
         // Ensure models directory exists
         if (!std::filesystem::exists(models_dir)) {
@@ -865,7 +948,6 @@ static int run_flm(int argc, char* argv[]) {
             server->set_max_connections(parsed_args.max_socket_connections);           // Allow up to 10 concurrent connections
             server->set_io_threads(10);          // Allow up to 5 io threads
             server->set_npu_queue_length(parsed_args.max_npu_queue);           // Allow up to 10 concurrent queue
-            server->set_request_timeout(std::chrono::seconds(600)); // 10 minute timeout for long requests
             // Start the server
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();

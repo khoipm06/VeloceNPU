@@ -19,7 +19,88 @@ const format_name_entry FORMAT_NAMES[] = {
     {chat_format_kind::LFM2_PYTHONIC, "lfm2_pythonic"},
     {chat_format_kind::GEMMA4, "gemma4"},
     {chat_format_kind::HARMONY, "harmony"},
+    {chat_format_kind::GLM_XML, "glm_xml"},
+    {chat_format_kind::INKLING, "inkling"},
+    {chat_format_kind::MINICPM_XML, "minicpm_xml"},
 };
+
+bool is_call_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+bool is_name_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.' || c == ':';
+}
+
+/// \brief A GLM call opens with the function's name, then its first argument or the end of the call
+chat_call_head glm_call_head(const chat_format_spec& spec, const std::string& text, size_t pos) {
+    static const std::string KEY_OPEN = "<arg_key>";
+    size_t end = pos;
+    while (end < text.size() && is_name_char(text[end])) {
+        end++;
+    }
+    if (end == pos) {
+        return chat_call_head::PROSE;
+    }
+    while (end < text.size() && is_call_space(text[end])) {
+        end++;
+    }
+    const size_t avail = text.size() - end;
+    if (avail == 0) {
+        return chat_call_head::UNSURE;
+    }
+    for (const std::string* next : {&KEY_OPEN, &spec.tool_end}) {
+        if (text.compare(end, next->size(), *next) == 0) {
+            return chat_call_head::CALL;
+        }
+        if (avail < next->size() && next->compare(0, avail, text, end, avail) == 0) {
+            return chat_call_head::UNSURE;
+        }
+    }
+    return chat_call_head::PROSE;
+}
+
+/// \brief A MiniCPM call's opener goes on with the function's name and the attribute's close
+chat_call_head minicpm_call_head(const std::string& text, size_t pos) {
+    static const std::string NAME_CLOSE = "\">";
+    size_t end = pos;
+    while (end < text.size() && is_name_char(text[end])) {
+        end++;
+    }
+    if (end == text.size()) {
+        return chat_call_head::UNSURE;
+    }
+    if (end == pos) {
+        return chat_call_head::PROSE;
+    }
+    const size_t avail = text.size() - end;
+    if (text.compare(end, NAME_CLOSE.size(), NAME_CLOSE) == 0) {
+        return chat_call_head::CALL;
+    }
+    return avail < NAME_CLOSE.size() && NAME_CLOSE.compare(0, avail, text, end, avail) == 0 ? chat_call_head::UNSURE
+                                                                                          : chat_call_head::PROSE;
+}
+
+/// \brief The first "</function>" from from on that no CDATA section holds
+/// \note The template wraps a value that holds "<" in CDATA, so only there can the tag be text.
+size_t minicpm_tool_end(const chat_format_spec& spec, const std::string& text, size_t from, bool is_partial) {
+    static const std::string CDATA_OPEN = "<![CDATA[";
+    static const std::string CDATA_CLOSE = "]]>";
+    size_t p = from;
+    while (true) {
+        const size_t end = text.find(spec.tool_end, p);
+        const size_t cdata = text.find(CDATA_OPEN, p);
+        if (cdata == std::string::npos || (end != std::string::npos && end < cdata)) {
+            return end;
+        }
+        const size_t close = text.find(CDATA_CLOSE, cdata + CDATA_OPEN.size());
+        if (close == std::string::npos) {
+            // still inside the section; a finished output that never closed it ends at the first tag after it
+            return is_partial ? std::string::npos : text.find(spec.tool_end, cdata + CDATA_OPEN.size());
+        }
+        p = close + CDATA_CLOSE.size();
+    }
+}
 
 } // namespace
 
@@ -54,6 +135,7 @@ chat_format_spec chat_format_make(chat_format_kind kind, bool with_reasoning) {
             break;
         case chat_format_kind::HERMES_JSON:
         case chat_format_kind::QWEN_XML:
+        case chat_format_kind::GLM_XML:
             spec.tool_start = "<tool_call>";
             spec.tool_end = "</tool_call>";
             break;
@@ -78,6 +160,21 @@ chat_format_spec chat_format_make(chat_format_kind kind, bool with_reasoning) {
             // a call ends the turn, the tool answers next; gpt-oss only lists <|return|> as eos
             spec.extra_stops = {"<|call|>"};
             break;
+        case chat_format_kind::INKLING:
+            // typed messages, not tags; the inkling parser knows its own markers. Every
+            // turn opens with a thinking message, at any reasoning effort
+            spec.reasoning_start = "<|content_thinking|>";
+            spec.reasoning_end = "<|end_message|>";
+            spec.reasoning_forced = true;
+            // taking this token away is enough to keep the model from calling a tool
+            spec.tool_start = "<|content_invoke_tool_json|>";
+            spec.tool_end = "<|end_message|>";
+            break;
+        case chat_format_kind::MINICPM_XML:
+            // no block around the calls: each call is one, its name the rest of the opener
+            spec.tool_start = "<function name=\"";
+            spec.tool_end = "</function>";
+            break;
     }
     return spec;
 }
@@ -94,16 +191,28 @@ chat_format_spec chat_format_detect(const std::string& template_src,
     const bool with_reasoning = known("<think>") && known("</think>");
 
     // most specific first: these markers are unique to one family
+    if (known("<|content_invoke_tool_json|>") && known("<|message_model|>")) {
+        return chat_format_make(chat_format_kind::INKLING, false);
+    }
     if (known("<|channel|>") && known("<|message|>")) {
         return chat_format_make(chat_format_kind::HARMONY, false);
     }
     if (known("<|tool_call>") && known("<|channel>")) {
         return chat_format_make(chat_format_kind::GEMMA4, false);
     }
+    // MiniCPM5 names the function and its parameters in attributes, with no <tool_call> around the calls
+    if (in_template("<function name=") && in_template("<param name=")) {
+        return chat_format_make(chat_format_kind::MINICPM_XML, with_reasoning);
+    }
     // a template that renders <function=...><parameter=...> is Qwen-style XML even when its vocabulary also carries
     // LFM2's <|tool_call_start|> (LFM3 does: the token is inherited, the model calls tools with <tool_call>)
     if (in_template("<function=") && in_template("<parameter=")) {
         return chat_format_make(chat_format_kind::QWEN_XML, with_reasoning);
+    }
+    // GLM-style arguments inside <tool_call>, so ahead of the Hermes check below. Hy-Memory also
+    // writes <arg_key>, but with <tool_sep> after the name, which the GLM parser does not read.
+    if (in_template("<arg_key>") && in_template("<arg_value>") && !in_template("<tool_sep>")) {
+        return chat_format_make(chat_format_kind::GLM_XML, with_reasoning);
     }
     if (known("<|tool_call_start|>")) {
         return chat_format_make(chat_format_kind::LFM2_PYTHONIC, with_reasoning);
@@ -121,20 +230,26 @@ chat_format_spec chat_format_detect(const std::string& template_src,
 }
 
 chat_call_head chat_format_call_head(const chat_format_spec& spec, const std::string& text, size_t pos) {
+    if (spec.kind == chat_format_kind::MINICPM_XML) {
+        return minicpm_call_head(text, pos);
+    }
     static const std::vector<std::string> QWEN_XML_OPENERS = {"<function="};
     static const std::vector<std::string> HERMES_OPENERS = {"{", "["};
     const std::vector<std::string>* openers = spec.kind == chat_format_kind::QWEN_XML    ? &QWEN_XML_OPENERS
                                               : spec.kind == chat_format_kind::HERMES_JSON ? &HERMES_OPENERS
                                                                                            : nullptr;
-    if (openers == nullptr) {
+    if (openers == nullptr && spec.kind != chat_format_kind::GLM_XML) {
         return chat_call_head::CALL;
     }
-    while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
+    while (pos < text.size() && is_call_space(text[pos])) {
         pos++;
     }
     const size_t avail = text.size() - pos;
     if (avail == 0) {
         return chat_call_head::UNSURE;
+    }
+    if (spec.kind == chat_format_kind::GLM_XML) {
+        return glm_call_head(spec, text, pos);
     }
     if (spec.kind == chat_format_kind::HERMES_JSON && text[pos] == '[') {
         // a list of calls is a list of objects; "[docs]" is prose
@@ -154,6 +269,9 @@ size_t chat_format_tool_end(const chat_format_spec& spec, const std::string& tex
                             size_t& hold) {
     static const std::string FUNCTION_CLOSE = "</function>";
     hold = std::string::npos;
+    if (spec.kind == chat_format_kind::MINICPM_XML) {
+        return minicpm_tool_end(spec, text, from, is_partial);
+    }
     const size_t first = text.find(spec.tool_end, from);
     if (spec.kind != chat_format_kind::QWEN_XML || first == std::string::npos) {
         return first;
@@ -211,6 +329,15 @@ std::string chat_format_prefill(const chat_format_spec& spec, const std::string&
         // may have started a channel too; the header is parsed with the output
         size_t start = prompt_tail.rfind("<|start|>");
         return start == std::string::npos ? std::string() : prompt_tail.substr(start + 9);
+    }
+    if (spec.kind == chat_format_kind::INKLING) {
+        // a new turn opens with the model's own <|message_model|>; a continued message
+        // hands on its open header, which the output finishes
+        size_t open = continuing ? prompt_tail.rfind("<|message_model|>") : std::string::npos;
+        if (open == std::string::npos || prompt_tail.find("<|end_message|>", open) != std::string::npos) {
+            return "";
+        }
+        return prompt_tail.substr(open);
     }
     // a continued message may stop in the middle of a call, which the output finishes
     const std::string call = continuing && tool_calls ? open_tool_call(spec, prompt_tail) : "";

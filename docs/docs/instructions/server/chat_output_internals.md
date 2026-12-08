@@ -103,7 +103,7 @@ That's what lets the stream send plain suffixes as deltas. Three techniques keep
 
 ## 3️⃣ Streaming
 
-`streaming_buf_openai_chat` (in `src/server/streaming_ostream_openai.hpp`) owns a `chat_stream`. On every flush of complete UTF-8:
+`chat_turn_streambuf` (in `src/server/chat_core.hpp`) owns a `chat_stream`. On every flush of complete UTF-8:
 
 ```cpp
 std::vector<chat_msg_delta> chat_stream::update(const std::string& text, bool is_final);
@@ -115,9 +115,11 @@ std::vector<chat_msg_delta> chat_stream::update(const std::string& text, bool is
 
 If a field ever fails to extend its previous value, that's a parser bug. `chat_compute_deltas` logs `chat parser rewrote already streamed …` and skips the field rather than sending a contradiction.
 
-`finalize()` runs a last `update("", true)` so held-back text is released. It promotes `finish_reason` to `tool_calls` only on a clean EOT stop, then sends the usage chunk when `stream_options.include_usage` was set, then `[DONE]`.
+Each delta goes to the request's `chat_sink`; for `/v1/chat/completions` that is `openai_chat_sink` (in `src/server/protocol_openai_chat.hpp`), which writes it as a chunk.
 
-The non-streaming path (`RestHandler::build_nstream_response`) calls `chat_parse(…, is_partial=false, …)` once, so the two modes agree by construction.
+`finish()` runs a last `update("", true)` so held-back text is released. `RestHandler::run_chat_turn` then promotes the finish reason to `tool_calls` only on a clean EOT stop and reports the end of the turn; the sink sends the final chunk, the usage chunk when `stream_options.include_usage` was set, then `[DONE]`.
+
+The non-streaming path of `RestHandler::run_chat_turn` calls `chat_parse(…, is_partial=false, …)` once and hands the sink the whole message, so the two modes agree by construction.
 
 ---
 
@@ -127,7 +129,7 @@ The non-streaming path (`RestHandler::build_nstream_response`) calls `chat_parse
 
 `chat_constraint_request_from_openai()` validates and normalizes `tool_choice`, `parallel_tool_calls`, `response_format` and thinking (`think: false` or `reasoning_effort: "none"` → `allow_reasoning = false`). A field set to `null` reads as missing. Errors become HTTP 400.
 
-`AutoModel::make_constraint()` also clears `allow_reasoning` when the *model* has thinking off (`thinking_enabled()`). When the model leaves tools out of its prompt (`tools_enabled()` false, e.g. Qwen3 up to 1.7B), it rejects `required` and the function form with a 400 and drops the tools for `auto`. It then builds a `chat_vocab` and calls `chat_make_constraint()`, which returns one of:
+`AutoModel::make_constraint()` also clears `allow_reasoning` when the *model* has thinking off (`thinking_enabled()`). When the model leaves tools out of its prompt (`tools_enabled()` false, e.g. Qwen3 up to 1.7B and the Gemma4e flash models), it rejects `required` and the function form with a 400 and drops the tools for `auto`. It then builds a `chat_vocab` and calls `chat_make_constraint()`, which returns one of:
 
 - an **xgrammar constraint** when `chat_structural_tag()` returns a grammar;
 - a **`token_ban_constraint`** for `tool_choice: "none"` when the tool opener is a single token;

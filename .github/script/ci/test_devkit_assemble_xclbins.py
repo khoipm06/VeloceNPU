@@ -69,7 +69,7 @@ class Assemble(unittest.TestCase):
         # No xclbin built (m:9b), and ambiguous (m:amb): nothing for them.
         self.assertFalse((out / "M-9B").exists())
         self.assertFalse((out / "M-AMB").exists())
-        self.assertEqual(sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file()), [
+        self.assertEqual(sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()), [
             "M-1B/dequant.xclbin", "M-1B/layer.xclbin", "M-3B/dequant.xclbin",
             "M-3B/vision_mm_a.xclbin", "M-3B/vision_mm_b.xclbin"])
 
@@ -79,6 +79,41 @@ class Assemble(unittest.TestCase):
         self.assertIn("ambiguous", why)
         self.assertEqual(da.pick(self.art / "devkit-xclbins-shard-1/xclbins-Dec_C", "layer.xclbin"),
                          (None, "no .xclbin"))
+
+    def test_switches_slot(self):
+        # d3's packed switches: a .switches slot takes the artifact's .switches file, never its base .xclbin
+        self.put("devkit-xclbins-shard-1/xclbins-Sw/d3_switches_base.xclbin", "base")
+        self.put("devkit-xclbins-shard-1/xclbins-Sw/d3.switches", "SW")
+        assignment = {"models": {"d:e": {"folder": "D-E", "kernels": {"d3.switches": "xclbins-Sw"}}}}
+        out = self.root / "out"
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = da.assemble(assignment, da.find_artifacts(self.art), out)
+        self.assertEqual(r["complete"], ["d:e"])
+        self.assertEqual((out / "D-E/d3.switches").read_text(), "SW")
+        self.assertEqual(sorted(p.name for p in (out / "D-E").iterdir()), ["d3.switches"])
+        self.assertEqual(da.pick(self.art / "devkit-xclbins-shard-1/xclbins-Dec_C", "d3.switches"),
+                         (None, "no .switches"))
+        self.assertTrue(da.safe_slot("d3.switches"))
+        self.assertFalse(da.safe_slot("d3.bin"))
+
+    def test_switches_slot_by_name(self):
+        # A .switches slot takes the artifact's .switches file (not its xclbin), by name when several.
+        self.put("devkit-xclbins-shard-0/xclbins-Sw/base.xclbin", "B")
+        self.put("devkit-xclbins-shard-0/xclbins-Sw/a.switches", "SA")
+        self.put("devkit-xclbins-shard-0/xclbins-Sw/b.switches", "SB")
+        out = self.root / "out"
+        sw = {"models": {"m": {"folder": "F", "kernels": {"base.xclbin": "xclbins-Sw", "b.switches": "xclbins-Sw"}},
+                         "n": {"folder": "G", "kernels": {"base.xclbin": "xclbins-Sw", "c.switches": "xclbins-Sw"}},
+                         "o": {"folder": "H", "kernels": {"dequant.xclbin": "xclbins-Dequant", "x.switches": "xclbins-Dequant"}}}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = da.assemble(sw, da.find_artifacts(self.art), out)
+        self.assertEqual(r["complete"], ["m"])
+        self.assertEqual((out / "F/base.xclbin").read_text(), "B")
+        self.assertEqual((out / "F/b.switches").read_text(), "SB")
+        self.assertEqual(r["missing"]["n"], ["c.switches <- xclbins-Sw (ambiguous: 2 .switches files, none named c.switches)"])
+        self.assertEqual(r["missing"]["o"], ["x.switches <- xclbins-Dequant (no .switches)"])
+        self.assertTrue(da.safe_slot("a.switches"))
+        self.assertFalse(da.safe_slot("a.switch"))
 
     def test_duplicate_artifact_is_an_error(self):
         self.put("devkit-xclbins-shard-1/xclbins-Dequant/dequant.xclbin", "D2")

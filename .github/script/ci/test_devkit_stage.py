@@ -135,7 +135,7 @@ class StageCase(unittest.TestCase):
         text = buf.getvalue()
         outputs = dict(line.split("=", 1) for line in text.splitlines()
                        if "=" in line and line.split("=", 1)[0] in ("staged", "suites", "hrx-suites", "families",
-                                                                    "required", "count"))
+                                                                    "required", "hrx-required", "count"))
         return code, text, outputs
 
     def manifest(self, os_name: str, runtime: str) -> ds.Manifest:
@@ -218,6 +218,36 @@ class Engines(StageCase):
         code, text, _ = self.stage()
         self.assertEqual(code, 1)
         self.assertIn("linux hrx: engines to stage (mha, qwen3_npu) but no dev-kit libraries", text)
+
+    def test_hrx_runtime_only(self):
+        # Only the pinned HRX package changed (changes.py devkit_runtimes):
+        # devkit-engines built no XRT library, and none is staged.
+        shutil.rmtree(self.libs / "devkit-libs-lin-xrt")
+        shutil.rmtree(self.libs / "devkit-libs-win-xrt")
+        code, text, out = self.stage("--runtimes", "hrx")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(out["staged"], "true")
+        self.assertEqual(self.tree("lin", "xrt"), {})
+        self.assertEqual(self.tree("win", "xrt"), {})
+        self.assertEqual(sorted(self.tree("lin", "hrx")), ["src/lib/hrx/libmha.so", "src/lib/hrx/libqwen3_npu.so"])
+        self.assertIn("hrx runtime(s) only", text)
+        # The swap: every manifest is there, the XRT ones empty.
+        manifests = {k: self.manifest(*k) for k in ds.TEST_JOBS}
+        self.assertEqual([k for k, m in manifests.items() if m.files], [("linux", "hrx"), ("windows", "hrx")])
+        entries, _, errors = ds.plan_swap(manifests, "100", HEAD)
+        self.assertEqual((errors, len(entries)), ([], 6))
+        self.assertTrue(all(p.startswith("src/lib/hrx/") for p in entries))
+        # Without --runtimes, the missing XRT libraries are an error, as before.
+        code, text, _ = self.stage()
+        self.assertEqual(code, 1)
+        self.assertIn("linux xrt: engines to stage (mha, qwen3_npu) but no dev-kit libraries", text)
+
+    def test_runtimes_argument(self):
+        for bad in ("", "xrt,gpu", "XRT"):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.stage("--runtimes", bad)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.stage("--runtimes", "hrx", "--full-refresh")
 
     def test_not_a_library(self):
         (self.libs / "devkit-libs-lin-xrt" / "libqwen3_npu.so").write_bytes(b"MZ not an ELF")
@@ -329,6 +359,63 @@ class Selection(StageCase):
         # Something staged always tests: flm loads every engine at start-up.
         self.assertEqual(st.union_suites("none", "", True), "chat")
         self.assertEqual(st.union_suites("none", "", False), "none")
+
+    def test_every_engine_staged_requires_the_unpicked_ones(self):
+        """Every engine staged gives the tests no families, so they load the
+        pr tier's models only: an engine none of whose models is one of them
+        gets its smallest model required, or its new library would be
+        swapped with no test loading it."""
+        code, text, out = self.stage()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out["families"], out["required"], out["hrx-required"]), ("", "", ""))
+        unpicked = {"qwen3": None}
+        no_suite_model = {k: {"pr": []} for k in st.SUITE_MODELS}
+        with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
+            code, text, out = self.stage()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out["families"], out["required"], out["hrx-required"]), ("", "qwen3:0.6b", "qwen3:0.6b"))
+        self.assertIn("the pr tier loads no model of these engines, so each is required once (hrx, xrt jobs): "
+                      "qwen3:0.6b", text)
+        # An HRX pin bump stages the HRX engines only: the XRT jobs need not load it.
+        with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
+            code, text, out = self.stage("--runtimes", "hrx")
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out["required"], out["hrx-required"]), ("", "qwen3:0.6b"))
+
+    def test_pr_tier_models(self):
+        def model(family, size):
+            return {"details": {"family": family}, "size": size}
+        catalog = {"a:1b": model("a", 1), "a:8b": model("a", 8), "b:2b": model("b", 2), "b:9b": model("b", 9),
+                   "c:1b": model("c", 1), "asr:1b": model("asr", 1), "emb:1b": model("emb", 1)}
+        suites = {"embedding": {"pr": ["emb:1b"], "full": None}, "x": {"pr": ["gone:1b"]}}
+        # a's pick; b is not listed: its smallest; c is None; asr is non-chat with no
+        # suite model; emb's suite lists it; a suite model the catalog lacks is dropped.
+        self.assertEqual(st.pr_tier_models(catalog, {"a": "a:8b", "c": None}, suites, {"asr", "emb"}),
+                         {"a:8b", "b:2b", "emb:1b"})
+
+    def test_unpicked_engine_models(self):
+        engines = st.changes.DevkitEngines(shared=frozenset(["mha"]), engines={
+            "picked_npu": {"families": ["picked"], "models": ["picked:1b"]},
+            "big_npu": {"families": ["big"], "models": ["big:70b", "big:8b", "nosize:1b"]},
+            # A family it shares with picked_npu does not cover it: its own models do.
+            "alias_npu": {"families": ["alias", "picked"], "models": ["alias:1b"]},
+            "nomodels_npu": {"families": ["pair-a", "pair-b"], "models": []},  # its families' models
+            "gone_npu": {"families": ["gone"], "models": ["gone:1b"]},          # no NPU catalog model
+            "draft_npu": {"families": ["plain", "draft"], "models": ["plain:17b", "draft:1b"]},
+        })
+        def model(family, size):
+            return {"details": {"family": family}, "size": size}
+        catalog = {"picked:1b": model("picked", 1), "big:70b": model("big", 70), "big:8b": model("big", 8),
+                   "nosize:1b": {"details": {"family": "big"}}, "alias:1b": model("alias", 1),
+                   "pair-a:5b": model("pair-a", 5), "pair-b:3b": model("pair-b", 3),
+                   # The draft is small, but it is pulled with its 17 GB base.
+                   "plain:17b": model("plain", 17), "draft:1b": {**model("draft", 0.5), "base_model": "plain:17b"}}
+        units = sorted(engines.engines) + ["mha"]
+        self.assertEqual(st.unpicked_engine_models(catalog, engines, units, loaded={"picked:1b"}),
+                         ["alias:1b", "big:8b", "pair-b:3b", "plain:17b"])
+        self.assertEqual(st.unpicked_engine_models(catalog, engines, units,
+                                                   loaded={"picked:1b", "alias:1b", "big:70b", "pair-a:5b",
+                                                           "draft:1b"}), [])
 
     def test_full_refresh_requires_every_catalog_model(self):
         code, text, out = self.stage("--require-all", "--full-refresh", kernels=["qwen3:0.6b"])

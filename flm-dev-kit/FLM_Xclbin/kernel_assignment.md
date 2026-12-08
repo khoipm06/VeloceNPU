@@ -12,7 +12,7 @@ CI build each comes from: `xclbins-<unit, / as _>[_<MODEL_TYPE>]`, a folder of t
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| slot file | CI build (folder in `devkit-xclbins-shard-<i>`) | compiler |
+| slot file (`.xclbin` or `.switches`) | CI build (folder in `devkit-xclbins-shard-<i>`) | compiler |
 
 ## How to Test Your Kernel Code
 
@@ -23,7 +23,7 @@ assemble them per model. To try them on your machine:
 
 1. Download the `devkit-xclbins` artifact from that run (the run's page, or
    `gh run download <run id> -R ROCm/FastFlowLM -n devkit-xclbins -D <dir>`). It is laid out as
-   FastFlowLM's xclbins tree: `<model folder>/<slot>.xclbin`, the folders and slots of the
+   FastFlowLM's xclbins tree: `<model folder>/<slot>` (`.xclbin`, or a `.switches` file), the folders and slots of the
    tables below. A model only some of whose kernels the change rebuilt gets only those.
 2. Copy the model folders you want over the installed ones, keeping the file names:
    - **Linux:** `<install dir>/opt/fastflowlm/share/flm/xclbins/`
@@ -66,6 +66,8 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Qwen3.6 MoE](#qwen36-moe)
 - [Qwen3.8 MTP](#qwen38-mtp)
 - [Hy-Memory](#hy-memory)
+- [MiniCPM5](#minicpm5)
+- [Qwen4](#qwen4)
 - [MiniCPM-V](#minicpm-v)
 - [GPT-OSS](#gpt-oss)
 - [LiquidAI/LFM](#liquidailfm)
@@ -263,9 +265,41 @@ columns on each of the two DDR channels.
 | `GateDeltaNet_prefill.xclbin` | `xclbins-Qwen3_5_gate_delta_net_prefill_hostDeltaNetPrefill` | Peano |
 | `layer.xclbin` | `xclbins-Qwen3_5_qwen3_5_decoding_QWEN3_5_4B` | Peano |
 | `lm_head.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B` | Peano |
+| `lm_head_q4k.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K` | Peano |
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
+| `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_rtm2_glu.xclbin` | `xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512` | Peano |
+| `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
+| `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
+| `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
+| `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches` | Peano |
+| `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
+| `qwen3_5_vision_acc16.switches` | `xclbins-Qwen3_5_vision_switches_acc16` | Peano |
+| `verify.xclbin` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_4B-VISION-MM` | Peano |
+| `vision_mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_VISION` | Peano |
+
+`mm_acc16.xclbin` and `vision_mm_acc16.xclbin` are the two builds of `dequant_mm_bfp16_acc16_512x1024` (bfp16
+operands, bf16 partial sums between k slices): when they are in the folder the prompt matmuls and the vision encoder's
+linears run on them instead of `mm_rtm2_glu.xclbin` and `vision_mm.xclbin`, with `qwen3_5_acc16.switches` and
+`qwen3_5_vision_acc16.switches` in place of `qwen3_5.switches` and `qwen3_5_vision.switches` (same apps, the acc16
+matmul). `QWEN35_NO_BF16ACC=1` (prefill) and `QWEN35_VIS_NO_BF16ACC=1` (vision) turn them off.
+
+`qwen3_5.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the prefill's conv1d,
+gated delta net and attention run in the hardware context of `mm_rtm2_glu.xclbin` (about 0.1 ms per switch instead of
+about 2.6 ms for a second context); see `Qwen3_5/prefill_switches/README.md`. The engine uses it when it is in the
+folder and `mm_rtm2_glu.xclbin` is the mm kernel; `QWEN35_NO_SWITCH=1` turns it off. `qwen3_5_vision.switches` does
+the same for the vision encoder: its attention runs in the hardware context of `vision_mm.xclbin` (see
+`Qwen3_5/vision_switches/README.md`); `QWEN35_VISION_NO_SWITCH=1` turns it off. `qwen3_5_decode.switches` lets the
+decode's q4_k lm_head run in the hardware context of `layer.xclbin` (see `Qwen3_5/decode_switches/README.md`);
+`QWEN35_DECODE_NO_SWITCH=1` turns it off.
+
+Speculative decoding (`qwen3.5-dflash2:4b`, which uses this folder) adds `verify.xclbin`, the 8-row verify context,
+with `qwen3_5_verify.switches`: the 8-row gated delta net and attention layers (`Qwen3_8/gate_delta_net_verify` and
+`Qwen3_8/gated_attention_verify` built for the 4B), the 8-row q4_k lm_head (`Qwen3_5/lm_head8`) and the DFlash2
+drafter (`Qwen3_5/dflash2_layer`) as apps of one hardware context (`Qwen3_5/verify_switches` builds both). The XRT
+engine only; HRX runs `qwen3.5-dflash2:4b` as plain decode.
 
 #### `qwen3.5:9b` → `Qwen3.5-9B-NPU2`
 
@@ -315,10 +349,14 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2` | Peano |
+| `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
-| `layer.xclbin` | `xclbins-Gemma3_gemma_npu_bin` | Peano |
-| `lm_head.xclbin` | `xclbins-Gemma3_gemma_lm_head_npu_bin` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
+| `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
+| `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM` | Peano |
@@ -476,10 +514,14 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2` | Peano |
+| `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
-| `layer.xclbin` | `xclbins-Gemma3_gemma_npu_bin` | Peano |
-| `lm_head.xclbin` | `xclbins-Gemma3_gemma_lm_head_npu_bin` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
+| `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
+| `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM` | Peano |
@@ -488,10 +530,14 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2` | Peano |
+| `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
-| `layer.xclbin` | `xclbins-Gemma3_gemma_npu_bin` | Peano |
-| `lm_head.xclbin` | `xclbins-Gemma3_gemma_lm_head_npu_bin` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
+| `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
+| `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM` | Peano |
@@ -502,10 +548,14 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_256_GQA_1_2` | Peano |
+| `attn.xclbin` | `xclbins-Gemma3_prefill_attention_DH256_GEMMA3_4B_RNE` | Peano |
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
-| `layer.xclbin` | `xclbins-Gemma3_gemma_npu_bin` | Peano |
-| `lm_head.xclbin` | `xclbins-Gemma3_gemma_lm_head_npu_bin` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B` | Peano |
+| `dequant_mm_bfp_glu_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_glu_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_glu_GEMMA3_4B_M64` | Peano |
+| `dequant_mm_bfp_m32.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M32` | Peano |
+| `dequant_mm_bfp_m64.xclbin` | `xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B_M64` | Peano |
+| `layer_lm.xclbin` | `xclbins-Gemma3_gemma_npu_lm_bin` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA3_4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA3_4B-VISION-MM` | Peano |
@@ -556,6 +606,39 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `lm_head.xclbin` | `xclbins-Hy_mem_30BA3B_lm_head_npu_bin` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Hy_mem_30BA3B_prefill_overlay` | Peano |
 
+### MiniCPM5
+
+#### `minicpm5:15b-a2.5b` → `MiniCPM5-15B-A2.5B-NPU2`
+
+OpenBMB MiniCPM5-15B-A2.5B (MoE). One layer xclbin serves all 28 layers: layer 0's dense MLP
+(8,192 wide) runs as 16 fixed experts of 512 on the MoE overlay. Batched prefill has its own
+overlay: the Hy-Memory prefill attention (the same 32 q / 4 kv heads of 128 after the host
+duplicates the 2 KV heads) beside a bfp16 dequant_mm with a run-time row count and a fused GLU,
+reading the decode weight buffers.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `moe_layer.xclbin` | `xclbins-MiniCPM5_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-MiniCPM5_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-MiniCPM5_prefill_overlay` | Peano |
+
+### Qwen4
+
+#### `qwen4:35b-a3b` → `Qwen4-35B-A3B-NPU2`
+
+Qwen4-35B-A3B (MoE, 40 layers: 3 gated delta net to 1 gated attention, four hyper-connection streams, an
+n-gram embedding table). One decode xclbin serves every layer and the Q8_0 lm_head: the Q8_0 matrices and
+the 256-expert top-8 Q4_K MoE with its shared expert run as GEMV rounds beside the stream-mixing glue.
+Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weights with a run-time row
+count and a fused GLU, reading the decode weight buffers. The vision tower is Qwen3.6's, with its kernels.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM` | Peano |
+
 ### MiniCPM-V
 
 #### `minicpm-v-4.7:1b` → `MiniCPM-V-4.7-1B-NPU2`
@@ -581,6 +664,29 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 The tower uses `vision_mm_p` (design C on packed bfp16 operands) and `vision_attn_kv` when they are present.
 `vision_mm_c` / `vision_mm_a` / `vision_mm_b` / `vision_attn` are the fallbacks (`FLM_MINICPM_V_VISION_MM_P=0`,
 `FLM_MINICPM_V_VISION_ATTN_KV=0`). `vision_mm_a` is also the single-context home of the attention.
+
+#### `minicpm-v-4.7-bf16:1b` → `MiniCPM-V-4.7-1B-BF16-NPU2`
+
+The unquantized (bf16) MiniCPM-V-4.7-1B. Every kernel builds from its own folder `FLM_Xclbin/MiniCPM_V_BF16/`: copies
+of the 1B model's units, plus a bf16 weight path in `decoding` (`QWEN3_5_08B_BF16_SL`, the lm_head is a run of
+`layer.xclbin`) and `bfp16_mm` (a copy of `bfp16_gemm`) for the prefill projections. The conv1d and the gated delta
+rule run on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked` | Peano |
+| `layer.xclbin` | `xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
+| `vision_attn.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn` | Peano |
+| `vision_attn_kv.xclbin` | `xclbins-MiniCPM_V_BF16_vision_attn_kv` | Peano |
+| `vision_mm_a.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_b.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm` | Peano |
+| `vision_mm_p.xclbin` | `xclbins-MiniCPM_V_BF16_vision_mm_p` | Peano |
+
+As in `minicpm-v-4.7:1b`, the tower uses `vision_mm_p` and `vision_attn_kv`; `vision_mm_a` / `vision_mm_b` /
+`vision_attn` must be present too (fallbacks; A / B also run the ops whose N is not a multiple of 384).
+`MiniCPM_V_BF16/vision_mm_c` is built but not shipped: only `vision_mm_p`'s host test uses it, so
+`FLM_MINICPM_V_VISION_MM_P=0` falls back to A / B.
 
 #### `minicpm-v-4.7-moe:35b-a3b` → `MiniCPM-V-4.7-35B-A3B-NPU2`
 
@@ -748,13 +854,30 @@ conv1d runs on the host.
 
 #### `r2t2:1.7b` → `Confucius4-R2T2-NPU2`
 
-Decode only: the prompt is prefilled on the host (AVX-512), the audio encoder is host code too. Mixed decode weights
-(`QWEN3_ASR_1_7B_MIX`): Q4_1 for q/k/o/gate/up and the LM head, Q8_0 for v_proj and down_proj (4-bit everywhere breaks this
-fine-tune); the package's `npu_q41.q4nx` holds the Q4_1 copies. `QWEN3_ASR_1_7B` is the all-Q8_0 build (packages without that file).
+The prompt prefill's projections (q/k/v, o, up/gate, down) run on `prefill.xclbin`, a 32-core GEMM that reads the decode
+weights below in place and multiplies them as block float; the host keeps the norms, RoPE and the last token's LM head.
+Prompts of about 384 tokens or more also run their attention on the NPU, the shared prefill attention, inside
+`prefill.xclbin`'s hardware context through `r2t2.switches` (shorter ones, or with `QWEN3_ASR_CPU_ATTENTION=1`, keep it
+on the host). Without `r2t2.switches`, or with `QWEN3_ASR_NO_SWITCH=1`, `attn.xclbin` runs it in its own context from
+about 1024 tokens (switching contexts twice per layer costs more below). Without
+`prefill.xclbin`, or with `QWEN3_ASR_CPU_PREFILL=1`, the prompt is prefilled on the host (AVX-512). The audio
+encoder's matrix products (conv2/3, conv_out, qkv, o, fc1, fc2, proj1/2) run on `audio_gemm.xclbin`, a 32-core block-float
+GEMM for its bf16 weights; the host keeps conv1 (K = 9), LayerNorm and window attention. Without that file, or with
+`QWEN3_ASR_CPU_ENCODER=1`, the encoder runs on the host. Mixed
+decode weights (`QWEN3_ASR_1_7B_MIX`): Q4_1 for q/k/o/gate/up and the LM head, Q8_0 for v_proj and down_proj (4-bit
+everywhere breaks this fine-tune); the package's `npu_q41.q4nx` holds the Q4_1 copies. `QWEN3_ASR_1_7B` is the all-Q8_0
+build (packages without that file).
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_2` | Peano |
+| `audio_gemm.xclbin` | `xclbins-bfp16_gemm` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX` | Peano |
+| `prefill.xclbin` | `xclbins-dequant_mm_mix_bfp16` | Peano |
+| `r2t2.switches` | `xclbins-r2t2_switches` | Peano |
+
+`r2t2.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches between `prefill.xclbin`'s GEMM and
+the attention; see `r2t2_switches/README.md`.
 
 ### Whisper
 
@@ -877,8 +1000,41 @@ that model's two vision kernels; no kernel is built for it.
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
 | `mm_rtm2_glu.xclbin` | `xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512` | Peano |
 | `attn.xclbin` | `xclbins-Qwen3_5_bidirectional_attention_prefill` | Peano |
+| `d3.switches` | `xclbins-d3_switches` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5_0_8B-VISION-MM` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_5_0_8B-VISION-ATTENTION` | Peano |
+
+`d3.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let attention (from 512 tokens) and conv1d (from 1,536 rows)
+run in the hardware context of `mm_rtm2_glu.xclbin` (about 0.12 ms per switch instead of 2.2-2.8 ms for a second context); see `d3_switches/README.md`.
+The engine uses it when it is in the folder and `mm_rtm2_glu.xclbin` is the mm kernel; `D3_NO_SWITCH=1` turns it off.
+
+### Inkling
+
+#### `inkling-2:mini` → `Inkling-2-Mini-NPU2`
+
+Thinking Machines Inkling-2-Mini (MoE). Prefill and decode do not load one xclbin per kernel: each
+phase is a set of aie2p-launchlib apps, switched between by control packets, so the slots hold
+`.switches` files (`switches` and `decode_switches` build them, with the xclbin each is made for)
+next to the xclbins. `mm_rtm2_glu.xclbin` and `prefill_attn.xclbin` are the base contexts of
+the prefill matmul and attention apps; `decode.xclbin` the decode overlay. Speculative decoding (`inkling-2-dflash2:mini`, which uses this folder) adds
+`verify.xclbin`, the 8-row verify overlay, with `inkling2_verify.switches`, its warm switches with the lm_head8 window
+(`verify_switches` builds both), and `dflash2.xclbin`, the DFlash2 drafter's matrix products and context attention
+(`dflash2_layer`). The vision tower
+(`vision_mm.xclbin`, `vision_attn.xclbin`) is the Qwen3-VL-4B one (same 1,024 width, 16 x 64 heads):
+no kernel is built for it.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `decode.xclbin` | `xclbins-Inkling2_decode_switches` | Peano |
+| `dflash2.xclbin` | `xclbins-Inkling2_dflash2_layer` | Peano |
+| `inkling2.switches` | `xclbins-Inkling2_switches` | Peano |
+| `inkling2_decode.switches` | `xclbins-Inkling2_decode_switches` | Peano |
+| `inkling2_verify.switches` | `xclbins-Inkling2_verify_switches` | Peano |
+| `mm_rtm2_glu.xclbin` | `xclbins-Inkling2_prefill_moe` | Peano |
+| `prefill_attn.xclbin` | `xclbins-Inkling2_prefill_attention` | Peano |
+| `verify.xclbin` | `xclbins-Inkling2_verify_switches` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_4B-VISION-ATTENTION` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_4B-VISION-MM` | Peano |
 
 ### SmolVLA
 
@@ -887,5 +1043,12 @@ that model's two vision kernels; no kernel is built for it.
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `expert.xclbin` | `xclbins-SMOLVLA_expert` | Peano |
+| `expert_bf16.xclbin` | `xclbins-SMOLVLA_expert_bf16` | Peano |
 | `text.xclbin` | `xclbins-SMOLVLA_text` | Peano |
 | `vision.xclbin` | `xclbins-SMOLVLA_vision` | Peano |
+| `vision_mm8.xclbin` | `xclbins-SMOLVLA_vision_mm8` | Peano |
+| `vision.switches` | `xclbins-SMOLVLA_vision_switches` | Peano |
+
+`vision.switches` is not a kernel: it packs the aie2p-launchlib switches that let the vision tower's attention (`vision_attn32`) run in the
+hardware context of `vision_mm8.xclbin` (about 0.17 ms per switch as control packets); see `SMOLVLA/vision_switches/README.md`.
+`vision.xclbin` is the `SMOLVLA_VISION_L32=0` kill switch design, `expert_bf16.xclbin` the `SMOLVLA_EXPERT_BF16=1` one.

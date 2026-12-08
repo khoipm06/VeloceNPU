@@ -86,6 +86,9 @@ private:
 
     bool enable_think = false;
     bool enable_tool = false;
+    // the catalog entry's "vlm" and "asr": a text-only entry's engine has no vision or audio tower
+    bool accepts_images = false;
+    bool accepts_audio = false;
     void setup_tokenizer(std::string model_path);
     
     // Image processing functionality
@@ -346,6 +349,10 @@ public:
         nlohmann::ordered_json no_tools = nlohmann::ordered_json::object();
         return Gemma4e::apply_chat_template(messages, no_tools, continue_final_message);
     }
+
+    /// \brief The template above drops the tools: no tool grammar, and a forced call is refused
+    ///        rather than made up for a tool the model never saw.
+    bool tools_enabled() const override { return false; }
 
     /// \brief Single-turn (every insert() starts over), so the server rejects
     ///        continue_final_message for it; Gemma4e's true is not inherited.

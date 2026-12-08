@@ -58,8 +58,8 @@ void Gemma4_12B::load_model(std::string model_path, json model_info, int default
     config.min_p = 0.0;
     config.temperature = 1.0;
     config.rep_penalty = 1.0;
-    config.freq_penalty = 1.0;
-    config.pre_penalty = 1.0f;
+    config.freq_penalty = 0.0f;
+    config.pre_penalty = 0.0f;
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
@@ -86,25 +86,12 @@ std::string Gemma4_12B::apply_chat_template(nlohmann::ordered_json& messages, nl
     opt.polyfill_tool_responses = false;
     opt.polyfill_object_arguments = false;
 
-    // The template raises if tool_calls[].function.arguments is a string, but OpenAI-style
-    // clients send it serialized. Deserialize it here (what polyfill_object_arguments would do).
-    nlohmann::ordered_json normalized = messages;
-    for (auto& message : normalized) {
-        if (!message.is_object() || !message.contains("tool_calls")) continue;
-        for (auto& tool_call : message["tool_calls"]) {
-            if (!tool_call.is_object() || !tool_call.contains("function")) continue;
-            auto& function = tool_call["function"];
-            if (!function.is_object() || !function.contains("arguments")) continue;
-            auto& arguments = function["arguments"];
-            if (!arguments.is_string()) continue;
-            auto raw = arguments.get<std::string>();
-            if (raw.empty()) {
-                arguments = nlohmann::ordered_json::object();
-                continue;
-            }
-            auto parsed = nlohmann::ordered_json::parse(raw, nullptr, /* allow_exceptions= */ false);
-            if (parsed.is_object()) arguments = parsed;
-        }
+    // OpenAI-style clients send tool call arguments serialized; the template renders only an object
+    nlohmann::ordered_json normalized;
+    try {
+        normalized = gemma4_template_messages(messages);
+    } catch (const std::invalid_argument& e) {
+        throw ModelRequestError(400, false, e.what(), "invalid_request_error");
     }
 
     minja::chat_template_inputs inputs;

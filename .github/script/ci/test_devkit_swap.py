@@ -883,6 +883,11 @@ class Manifests(unittest.TestCase):
                 entry["repo_path"], entry["artifact_path"] = path, path[len("src/xclbins/"):]
                 with self.assertRaisesRegex(ds.ManifestError, "src/xclbins/<folder>/<slot>.xclbin"):
                     self.parse(bad_kernel)
+        # A control-packet switch file is a kernel slot too.
+        sw = self.good()
+        entry = next(e for e in sw["files"] if e["repo_path"] == KERNEL)
+        entry["repo_path"], entry["artifact_path"] = "src/xclbins/M-NPU2/m.switches", "M-NPU2/m.switches"
+        self.parse(sw)
         # A third-party file is no dev-kit build, whatever its name.
         third = manifest("windows", "xrt", {"src/lib/xrt/aiebu_static.lib": b"a"}, head=self.HEAD, base=self.BASE)
         with self.assertRaisesRegex(ds.ManifestError, "third-party"):
@@ -990,6 +995,79 @@ class Redirects(unittest.TestCase):
         self.assertEqual([p for p, _ in seen], [f"/repos/{REPO}/actions/runs/1"])
 
 
+class Retries(unittest.TestCase):
+    """A server error or a dropped connection is retried; a client error is
+    an answer. GitHub answered a 73-job run's jobs list with 502s."""
+
+    def serve(self, codes: list[int]) -> tuple["ds.Api", list[str]]:
+        import http.server
+        import threading
+        seen, codes = [], list(codes)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                code = codes.pop(0) if codes else 200
+                body = b'{"jobs": [{"id": 7}]}' if code == 200 else b"{}"
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = mock.patch.object(ds.time, "sleep")
+        self.sleeps = sleep.start()
+        self.addCleanup(sleep.stop)
+        return ds.Api(REPO, "secret", base=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def test_server_errors_are_retried(self):
+        api, seen = self.serve([502, 503])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(api.jobs("1"), [{"id": 7}])
+        self.assertEqual(len(seen), 3)
+        self.assertEqual([c.args[0] for c in self.sleeps.call_args_list], list(ds.RETRY_PAUSES[:2]))
+        self.assertIn("HTTP 502; retrying", err.getvalue())
+
+    def test_a_client_error_is_not_retried(self):
+        api, seen = self.serve([404])
+        with self.assertRaisesRegex(ds.SwapError, "HTTP 404"):
+            api.run("1")
+        self.assertEqual(len(seen), 1)
+        self.sleeps.assert_not_called()
+
+    def test_gives_up_after_the_last_pause(self):
+        api, seen = self.serve([502] * (len(ds.RETRY_PAUSES) + 1))
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ds.SwapError, r"actions/runs/1: HTTP 502$"):
+            api.run("1")
+        self.assertEqual(len(seen), len(ds.RETRY_PAUSES) + 1)
+
+    def test_a_dropped_connection_is_retried(self):
+        calls = []
+
+        def attempt():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionResetError("reset by peer")
+            return "ok"
+        with mock.patch.object(ds.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ds._retrying("x", attempt), "ok")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_swap_error_is_not_retried(self):
+        def attempt():
+            raise ds.SwapError("artifact 1: larger than 10 bytes")
+        with mock.patch.object(ds.time, "sleep") as sleep, self.assertRaises(ds.SwapError):
+            ds._retrying("x", attempt)
+        sleep.assert_not_called()
+
+
 class Targets(unittest.TestCase):
     def test_symlinked_directory_is_refused(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1002,6 +1080,81 @@ class Targets(unittest.TestCase):
             self.skipTest("cannot create a symbolic link here")
         with self.assertRaisesRegex(ds.SwapError, "symbolic link"):
             ds.safe_target(tmp / "repo", "src/xclbins/M/a.xclbin")
+
+
+class MainMoved(unittest.TestCase):
+    """main_moved: which commits on main since a run's base make its swap
+    stale (documentation under SOURCE_PATHS does not; code, build inputs and
+    binaries do)."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        self.repo = Repo(tmp)
+        self.base = self.repo.commit({**DEVKIT_DATA, **OLD}, "base")
+        self.git = ds.Git(self.repo.path)
+
+    def moved(self, files: dict[str, bytes]) -> list[str]:
+        commit = self.repo.commit(files)
+        moved = ds.main_moved(self.git, self.base, "main")
+        self.assertIn(moved, ([], [commit]))
+        return moved
+
+    def test_docs_only_does_not_count(self):
+        # Like a pull request editing only the Markdown under FLM_DLL.
+        self.assertEqual(self.moved({"flm-dev-kit/FLM_DLL/README.md": b"# x\n",
+                                     "flm-dev-kit/FLM_DLL/detail/foo_npu/NOTES.md": b"x\n",
+                                     "flm-dev-kit/FLM_Xclbin/.gitignore": b"build/\n"}), [])
+
+    def test_elsewhere_does_not_count(self):
+        self.assertEqual(self.moved({"src/server/x.cpp": b"//\n", "flm-dev-kit/FLM_Pybind/x.cpp": b"//\n"}), [])
+
+    def test_code_counts(self):
+        for path in ("flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp", "flm-dev-kit/FLM_DLL/detail/foo_npu/Makefile",
+                     "flm-dev-kit/FLM_Xclbin/x/gen.py"):
+            with self.subTest(path=path):
+                self.assertEqual(len(self.moved({path: path.encode()})), 1)
+                self.base = self.repo.git("rev-parse", "HEAD")
+
+    def test_docs_beside_code_counts(self):
+        self.assertEqual(len(self.moved({"flm-dev-kit/FLM_DLL/README.md": b"# y\n",
+                                         "flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp": b"//\n"})), 1)
+
+    def test_binaries_count(self):
+        # Anything under src/lib and src/xclbins, even a Markdown file.
+        for path, data in ((KERNEL, blob("main-k")), (XRT_LIN, blob("main-so")),
+                           ("src/xclbins/M-NPU2/README.md", b"# x\n"), ("src/lib/xrt/notes.md", b"x\n")):
+            with self.subTest(path=path):
+                self.assertEqual(len(self.moved({path: data})), 1)
+                self.base = self.repo.git("rev-parse", "HEAD")
+
+    def test_merged_side_branch(self):
+        self.repo.git("checkout", "-q", "-b", "side")
+        code = self.repo.commit({"flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp": b"//\n"})
+        docs = self.repo.commit({"flm-dev-kit/FLM_DLL/README.md": b"# x\n"})
+        self.repo.git("checkout", "-q", "main")
+        self.repo.commit({"src/server/x.cpp": b"//\n"})
+        self.repo.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+        moved = ds.main_moved(self.git, self.base, "main")
+        self.assertIn(code, moved)
+        self.assertNotIn(docs, moved)
+
+    def test_unknown_or_unrelated_base(self):
+        with self.assertRaisesRegex(ds.SwapError, "not in this clone"):
+            ds.main_moved(self.git, "0" * 40, "main")
+        self.repo.git("checkout", "-q", "--orphan", "other")
+        other = self.repo.commit({"x.txt": b"x\n"})
+        with self.assertRaisesRegex(ds.SwapError, "is not a commit of main"):
+            ds.main_moved(self.git, other, "main")
+
+    def test_non_code_is_changes_pys(self):
+        # verify runs the pull request's code, and changes.py is not in
+        # SWAP_CI_PATHS: main_moved keeps its own copy of NON_CODE, which
+        # must stay equal to changes.py's.
+        import changes
+        self.assertEqual((ds.NON_CODE.pattern, ds.NON_CODE.flags),
+                         (changes.NON_CODE.pattern, changes.NON_CODE.flags))
+        self.assertNotIn("changes", vars(ds))
 
 
 class Wiring(unittest.TestCase):

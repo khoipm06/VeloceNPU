@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,17 @@ MD = """# Kernel Assignment
 | `attn.xclbin` | `xclbins-Attn` | Peano |
 | `mm.xclbin` | — | — |
 """
+
+
+def rmtree(path: Path) -> None:
+    """shutil.rmtree that also removes read-only files (git objects on Windows)."""
+    def fix(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=fix)
+    else:
+        shutil.rmtree(path, onerror=fix)
 
 
 class Tree:
@@ -120,7 +132,7 @@ class Synthetic(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def tearDown(self):
-        shutil.rmtree(self.tmp)
+        rmtree(self.tmp)
 
     def assertError(self, *fragments: str) -> None:
         errors = self.tree.errors()
@@ -172,6 +184,11 @@ class Synthetic(unittest.TestCase):
                 self.assertTrue(any("is not a plain relative path" in x for x in e), e)
         e = errors({"a": {"folder": "F", "kernels": {"../attn.xclbin": "xclbins-Attn"}}})
         self.assertTrue(any("is not a plain file name" in x for x in e), e)
+        # A slot is an .xclbin or a .switches file, nothing else.
+        e = errors({"a": {"folder": "F", "kernels": {"inkling2.switches": "xclbins-Attn"}}})
+        self.assertFalse(any("slot" in x for x in e), e)
+        e = errors({"a": {"folder": "F", "kernels": {"attn.bin": "xclbins-Attn"}}})
+        self.assertTrue(any("does not end in .xclbin or .switches" in x for x in e), e)
 
     def test_markdown_must_agree(self):
         cases = {
@@ -568,7 +585,9 @@ class Catalog(Synthetic):
 
 class RealTree(unittest.TestCase):
     def test_tree_passes(self):
-        errors, _ = dc.run(dc.REPO_ROOT)
+        # A pull request that adds a slot has it pending until its swap commit (the CLI's --pending-ok);
+        # the strict check runs on the swap commit and on main.
+        errors, _ = dc.run(dc.REPO_ROOT, pending=[])
         self.assertEqual(errors, [])
 
 

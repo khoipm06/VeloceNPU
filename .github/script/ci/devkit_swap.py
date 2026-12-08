@@ -38,7 +38,8 @@ failed job or summary step is not), that the product test job of
 every system and runtime the run staged files into passed, that the pull
 request is not from a fork, and that main gained no commit touching the
 dev-kit engine or kernel sources or the prebuilt binaries since the run's
-base (else merge main and let CI run again). Then it downloads the manifests
+base (documentation there does not count, see main_moved; else merge main
+and let CI run again). Then it downloads the manifests
 and the artifacts holding the files that differ from the branch, checks
 every file's size and SHA-256 against the manifests, writes them under
 src/lib and src/xclbins, and makes ONE commit (no push) whose message ends
@@ -59,10 +60,10 @@ bytes, and carries every file the run staged (no half swap: one system's
 build of an engine, part of the kernels), the recorded run passes the
 checks fetch makes (read with the job's token, actions: read: only the
 small manifests are downloaded), main gained no dev-kit source or binary
-change between the run's base and the pull request's base, and the pull
-request changes none of SWAP_CI_PATHS (the code that stages, writes and
-checks the manifests: it runs from the pull request's merge commit, so a
-swap must not come with changes to it). The bytes are compared by git blob
+change (documentation does not count) between the run's base and the pull
+request's base, and the pull request changes none of SWAP_CI_PATHS (the
+code that stages, writes and checks the manifests: it runs from the pull
+request's merge commit, so a swap must not come with changes to it). The bytes are compared by git blob
 id (the manifest records it beside the SHA-256; both hash exactly the
 bytes), read from the trees alone, so the changes job's blob:none clone
 downloads no binary. Prints the reasons and writes swap-verified=true|false
@@ -120,6 +121,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -171,8 +173,25 @@ BENCH_JOB_PREFIX = "devkit-bench / "
 
 BINARY_ROOTS = ("src/lib/", "src/xclbins/")
 # What a change on main since the run's base must not touch: the dev-kit
-# engine and kernel sources and build inputs, and the binaries themselves.
+# engine and kernel sources and build inputs, and the binaries themselves
+# (main_moved: documentation under them, NON_CODE, does not count; anything
+# under BINARY_ROOTS does).
 SOURCE_PATHS = ("flm-dev-kit/FLM_DLL/", "flm-dev-kit/FLM_Xclbin/", "src/lib/", "src/xclbins/")
+# changes.py's NON_CODE, copied rather than imported: verify runs the pull
+# request's code, and changes.py is not in SWAP_CI_PATHS, so a pull request
+# widening its NON_CODE would otherwise hide source commits on main from
+# main_moved. test_devkit_swap pins the two equal.
+NON_CODE = re.compile(
+    r"^(docs/"
+    r"|assets/"                 # README images and the like, at the repo root
+    r"|src/tb_files/"
+    r"|src/iceCream\.jpg$"
+    r"|\.github/ISSUE_TEMPLATE/"
+    r"|\.github/(PULL_REQUEST_TEMPLATE[^/]*|CODEOWNERS|FUNDING\.yml)$"
+    r"|(.*/)?\.gitignore$|\.mailmap$"
+    r"|.*\.md$"
+    r"|.*~$)",                  # editor backups such as src/home_install.sh~
+    re.IGNORECASE)
 THIRD_PARTY = {k: v for k, v in devkit_check.CATALOG_ALLOW.items() if k.startswith("src/lib/")}
 
 
@@ -198,7 +217,7 @@ RUN_ID = re.compile(r"^[1-9][0-9]{0,19}$")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
 ENGINE_FILE = {"linux": re.compile(r"^lib[A-Za-z0-9_+-]+\.so$"),
                "windows": re.compile(r"^[A-Za-z0-9_+-]+\.(dll|lib)$")}
-KERNEL_SLOT = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.xclbin$")
+KERNEL_SLOT = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.(xclbin|switches)$")
 
 
 class SwapError(Exception):
@@ -267,7 +286,7 @@ def check_entry_path(kind: str, repo_path: str, os_name: str, runtime: str) -> O
         return None
     if kind == "kernel":
         if len(parts) != 4 or parts[:2] != ["src", "xclbins"] or not KERNEL_SLOT.match(parts[-1]):
-            return f"{repo_path}: a kernel must be src/xclbins/<folder>/<slot>.xclbin"
+            return f"{repo_path}: a kernel must be src/xclbins/<folder>/<slot>.xclbin (or .switches)"
         return None
     return f"unknown kind {kind!r}"
 
@@ -381,6 +400,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# GitHub answers a large run's jobs list with an occasional 502 (a 73-job
+# Build and Test run did, twice in a row, and failed an auto-swap), so a
+# server error or a dropped connection is retried, after these pauses. A
+# client error (4xx) or a redirect is an answer, and is not retried.
+RETRY_PAUSES = (5, 15, 45)
+RETRY_CODES = frozenset({500, 502, 503, 504})
+
+
+def _retrying(what: str, attempt):
+    """attempt(), again after each of RETRY_PAUSES while it fails with a
+    server error or a network error; the last failure propagates."""
+    for pause in (*RETRY_PAUSES, None):
+        try:
+            return attempt()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRY_CODES or pause is None:
+                raise
+            reason = f"HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if pause is None:
+                raise
+            reason = str(getattr(exc, "reason", exc))
+        print(f"devkit_swap: {what}: {reason}; retrying in {pause} s", file=sys.stderr)
+        time.sleep(pause)
+
+
 class Api:
     """The GitHub REST calls this script makes, and nothing else. The tests
     replace it with a fake of the same methods."""
@@ -401,9 +446,12 @@ class Api:
         # No redirect is followed: urllib would send the token to wherever
         # it points (a moved repository answers 301).
         opener = urllib.request.build_opener(_NoRedirect)
-        try:
+
+        def attempt():
             with opener.open(self._request(path, params), timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return resp.read()
+        try:
+            return json.loads(_retrying(f"GitHub API {path}", attempt).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             moved = " (a redirect, not followed: is --repo the repository's current name?)"                 if 300 <= exc.code < 400 else ""
             raise SwapError(f"GitHub API {path}: HTTP {exc.code}{moved}") from None
@@ -446,8 +494,10 @@ class Api:
         """The artifact's zip to dest, at most limit bytes. GitHub answers
         with a redirect to its storage, followed without the token."""
         opener = urllib.request.build_opener(_NoRedirect)
+        path = f"actions/artifacts/{int(artifact_id)}/zip"
         try:
-            opener.open(self._request(f"actions/artifacts/{int(artifact_id)}/zip"), timeout=60)
+            _retrying(f"artifact {artifact_id}",
+                      lambda: opener.open(self._request(path), timeout=60).close())
             raise SwapError(f"artifact {artifact_id}: no redirect to its download")
         except urllib.error.HTTPError as exc:
             if exc.code not in (301, 302, 303, 307, 308):
@@ -456,8 +506,10 @@ class Api:
         if not location.startswith("https://"):
             raise SwapError(f"artifact {artifact_id}: unexpected download location")
         req = urllib.request.Request(location, headers={"User-Agent": "devkit-swap"})
-        got = 0
-        try:
+
+        def attempt():
+            # From the start each time: "wb" drops what a failed try wrote.
+            got = 0
             with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as out:
                 while True:
                     chunk = resp.read(CHUNK)
@@ -467,6 +519,8 @@ class Api:
                     if got > limit:
                         raise SwapError(f"artifact {artifact_id}: larger than {limit} bytes")
                     out.write(chunk)
+        try:
+            _retrying(f"artifact {artifact_id} download", attempt)
         except (urllib.error.URLError, OSError) as exc:
             raise SwapError(f"artifact {artifact_id}: download failed: {exc}") from None
 
@@ -767,16 +821,33 @@ def check_recorded_run(api, repo: str, run_id: str, tested: str, pr: Pr, tmp: Pa
     return RunCheck(run, manifests, entries, notes, errors)
 
 
+def counts_for_swap(path: str) -> bool:
+    """Whether a change to path (under SOURCE_PATHS) on main makes a run's
+    swap stale: every binary does, and every source or build input but
+    documentation (NON_CODE, changes.py's, so that the two agree)."""
+    return path.startswith(BINARY_ROOTS) or not NON_CODE.match(path)
+
+
 def main_moved(git: Git, since: str, until: str) -> list[str]:
-    """Commits on until since since that touch SOURCE_PATHS (a SwapError
-    when since is unknown here, or is no commit of until's history: a
-    run's base is a commit of main)."""
+    """Commits on until since since that change a SOURCE_PATHS file that
+    counts_for_swap (a commit changing only documentation there does not
+    count; a SwapError when since is unknown here, or is no commit of
+    until's history: a run's base is a commit of main). Trees only (no
+    blob is read): a blob:none clone fetches nothing."""
     if not git.rev(since):
         raise SwapError(f"the run's base {since[:10]} is not in this clone: fetch main")
     if not git.is_ancestor(since, until):
         raise SwapError(f"the run's base {since[:10]} is not a commit of {until}")
-    out = git.run("rev-list", f"{since}..{until}", "--", *SOURCE_PATHS)
-    return out.split()
+    moved = []
+    for commit in git.run("rev-list", f"{since}..{until}", "--", *SOURCE_PATHS).split():
+        # -c: a merge lists the files it changed against every parent (what
+        # a side brought in is listed by the side's own commits); --root:
+        # a root commit lists its files.
+        out = git.run("diff-tree", "-r", "-c", "--root", "--no-commit-id", "--name-only", "-z",
+                      commit, "--", *SOURCE_PATHS)
+        if any(counts_for_swap(p) for p in out.split("\0") if p):
+            moved.append(commit)
+    return moved
 
 
 # ── verify ───────────────────────────────────────────────────────────────────
@@ -790,6 +861,8 @@ def main_moved(git: Git, since: str, until: str) -> list[str]:
 # run from the pull request's merge commit). changes.py is not here: a new
 # model family needs its engine table (ENGINES) and comes with its swap;
 # what it decides runs from the pull request's code whatever this says.
+# verify does not depend on it: main_moved uses this file's copy of its
+# NON_CODE.
 # npu_test's pr-tier table (plan.py PR_CHAT) needs no entry for a new
 # family (it gets its smallest model), so a new model needs no harness edit.
 SWAP_CI_PATHS = (

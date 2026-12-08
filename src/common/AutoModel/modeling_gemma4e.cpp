@@ -277,6 +277,8 @@ void Gemma4e::load_model(std::string model_path, json model_info, int default_co
     this->sampler.reset();
 
     this->enable_tool = (model_info["size"] > 800000000)? true : false;
+    this->accepts_images = model_info.value("vlm", false);
+    this->accepts_audio = model_info.value("asr", false);
 
     sampler_config config;
     config.top_k = 64;
@@ -284,8 +286,8 @@ void Gemma4e::load_model(std::string model_path, json model_info, int default_co
     config.min_p = 0.0;
     config.temperature = 1.0;
     config.rep_penalty = 1.0;
-    config.freq_penalty = 1.0;
-    config.pre_penalty = 1.0f;
+    config.freq_penalty = 0.0f;
+    config.pre_penalty = 0.0f;
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
@@ -315,25 +317,12 @@ std::string Gemma4e::apply_chat_template(nlohmann::ordered_json& messages, nlohm
     opt.polyfill_tool_responses = false;
     opt.polyfill_object_arguments = false;
 
-    // The template raises if tool_calls[].function.arguments is a string, but OpenAI-style clients send it
-    // serialized. Deserialize it here (what polyfill_object_arguments would do).
-    nlohmann::ordered_json normalized = messages;
-    for (auto& message : normalized) {
-        if (!message.is_object() || !message.contains("tool_calls")) continue;
-        for (auto& tool_call : message["tool_calls"]) {
-            if (!tool_call.is_object() || !tool_call.contains("function")) continue;
-            auto& function = tool_call["function"];
-            if (!function.is_object() || !function.contains("arguments")) continue;
-            auto& arguments = function["arguments"];
-            if (!arguments.is_string()) continue;
-            auto raw = arguments.get<std::string>();
-            if (raw.empty()) {
-                arguments = nlohmann::ordered_json::object();
-                continue;
-            }
-            auto parsed = nlohmann::ordered_json::parse(raw, nullptr, /* allow_exceptions= */ false);
-            if (parsed.is_object()) arguments = parsed;
-        }
+    // OpenAI-style clients send tool call arguments serialized; the template renders only an object
+    nlohmann::ordered_json normalized;
+    try {
+        normalized = gemma4_template_messages(messages);
+    } catch (const std::invalid_argument& e) {
+        throw ModelRequestError(400, false, e.what(), "invalid_request_error");
     }
 
     minja::chat_template_inputs inputs;
@@ -442,18 +431,30 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         header_print("WARNING", "No messages or prompt provided");
         return false;
     }
-    // On OGA the package's processor takes the images, and there is no audio. A ModelRequestError,
-    // not the engine_config() error: the handlers turn only the former into an HTTP 400.
+    // On OGA the package's processor takes the images, and there is no audio. A text-only entry takes
+    // neither, so an extension engine behind it never sees a payload it cannot read. A ModelRequestError,
+    // not the engine_config() or payload error: the handlers turn only the former into an HTTP 400.
     const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
-    if (oga) {
-        bool audios = !input.audios.empty();
-        for (const auto& message : input.messages)
-            audios = audios || (message.contains("audios") && !message["audios"].empty());
-        if (audios) {
-            throw ModelRequestError(400, false,
-                "the loaded backend '" + this->backend_id() + "' does not accept audio input",
-                "invalid_request_error");
-        }
+    bool images = !input.images.empty();
+    bool audios = !input.audios.empty();
+    for (const auto& message : input.messages) {
+        images = images || (message.contains("images") && !message["images"].empty());
+        audios = audios || (message.contains("audios") && !message["audios"].empty());
+    }
+    if (audios && oga) {
+        throw ModelRequestError(400, false,
+            "the loaded backend '" + this->backend_id() + "' does not accept audio input",
+            "invalid_request_error");
+    }
+    if (images && !this->accepts_images) {
+        throw ModelRequestError(400, false,
+            "the loaded model does not accept image input: its catalog entry does not set \"vlm\"",
+            "invalid_request_error");
+    }
+    if (audios && !this->accepts_audio) {
+        throw ModelRequestError(400, false,
+            "the loaded model does not accept audio input: its catalog entry does not set \"asr\"",
+            "invalid_request_error");
     }
 #if defined(FLM_ENABLE_OGA_HIPEP)
     std::vector<std::string> oga_image_bytes;

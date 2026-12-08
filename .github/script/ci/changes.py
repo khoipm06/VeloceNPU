@@ -5,8 +5,13 @@
     changes.py --files src/server/server.cpp docs/index.md
 
 Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
-  run_tests  false only when every changed file is documentation or otherwise
-             never built or packaged, so no NPU runner is reserved for it
+  run_tests  false only when every changed file is documentation, otherwise
+             never built or packaged, or used by no Build and Test job
+             (OUTSIDE_BUILD_AND_TEST: workflows, actions and script/ci files
+             outside build_and_test_closure, scan configs, the CI unit tests, the src/test programs cpu-tests.yml runs or no CI
+             builds, developer scripts), so no NPU runner is reserved for it.
+             A package or installer input no test observes (BUILD_ONLY)
+             builds the packages with suites "none" and no HIPEP
   families   comma-separated model families (details.family in
              src/model_list.json) whose engine or NPU catalog entry changed;
              the pr tier tests every model in them instead of one per engine
@@ -31,12 +36,21 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              their size, outside the pr tier's download budget, and fail if
              they cannot; only entries an NPU2 (aie2p) runner can run
   hipep_models
-             comma-separated oga-hipep entries (model ids) the change adds or
-             edits in model_list.json or model_info.json, new weights or not
-             (an edit names no family for the GPU, so this is how one gets
-             tested). Test Windows HIPEP requires them, as the NPU jobs do
-             new_models: downloaded whatever their size, and a failure if
-             they cannot be
+             comma-separated oga-hipep entries (model ids) with weights no
+             runner has yet: entries the change adds, whose download fields
+             (DOWNLOAD_FIELDS) or model_info.json hashes it changes, that it
+             moves onto the oga-hipep backend, or that it edits and that have
+             no family to stand for them. Test Windows HIPEP requires
+             them, as the NPU jobs do new_models: downloaded whatever their
+             size, and a failure if they cannot be
+  hipep_families
+             comma-separated families Test Windows HIPEP treats as touched:
+             families, and the families of the oga-hipep entries the change
+             edits without new weights (a capability, a context length).
+             Such an edit tests its family's one model (npu_test PR_GPU), not
+             every edited entry: an edit to many entries at once would
+             otherwise re-verify and test each, holding the one STX Halo for
+             hours
   devkit     true when a change needs a dev-kit job: code under flm-dev-kit/
              (the kernel, engine, converter and pybind sources, built by their
              own jobs), a src/lib/xrt file the dev kit links (libaiebu.a,
@@ -71,7 +85,9 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              catalog rules: what src/ ships against the dev kit's JSON)
              reads changed: src/model_list.json, src/xclbins/, src/lib/,
              flm-dev-kit/FLM_DLL/engines.json or FLM_Xclbin/
-             kernel_assignment.{json,md} or build_units.json, or the changed
+             kernel_assignment.{json,md} or build_units.json, a kernel host
+             program or route viewer (XCLBIN_NO_BITSTREAM: for the notice
+             check of an added one), or the changed
              files are unknown. Runs devkit-static (as devkit does) and
              nothing else: no product suite, dev-kit build or staging
   devkit_areas
@@ -79,10 +95,11 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              dll, converter, pybind and launchlib, plus the areas that build
              from a changed file of another area, of src/lib/xrt or of
              hrx-integration/, and xclbin for a shipped kernel
-             (src/xclbins/<folder>/<slot>.xclbin), which devkit-xclbins
+             (src/xclbins/<folder>/<slot>), which devkit-xclbins
              rebuilds from its sources to compare (devkit_xclbin_plan.py);
              every area when the changed files are unknown, a changed dev-kit file
-             is in none of them, or the dev-kit CI changed
+             is in none of them, or the dev-kit CI changed. A kernel host
+             program or route viewer (XCLBIN_NO_BITSTREAM) selects none
   devkit_families
              comma-separated catalog families whose dev-kit engines the change
              rebuilds from changed source, whose libraries are staged into
@@ -91,10 +108,12 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              detail/<engine>/ or its include/models/<x>/ headers gives the
              engine's families and those of every engine that uses it; a
              change to anything else that builds into the engines (the
-             shared units, the common headers, common/, cmake/, the build
+             shared units, the common headers, cmake/, the build
              scripts, a src/lib/xrt library they link) or an unknown change
              gives every engine's families. Per-model helper scripts
-             (build_<model>.sh) and model_list*.json give none; an
+             (build_<model>.sh), model_list*.json, FLM_DLL/common/ and
+             tests/, and an engine's tools/ and host_ref/ programs
+             (DEVKIT_DLL_NO_BUILD) give none; an
              engines.json change gives the engines whose entry changed (a
              new engine's). The dev-kit CI gives none: it runs the dev-kit
              builds (every area) to exercise them, but stages nothing, as
@@ -102,6 +121,12 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              would be noise, and no verified swap can come with a change
              to the CI that checks it). Empty when no dev-kit engine is
              touched
+  devkit_runtimes
+             comma-separated runtimes whose dev-kit engines devkit-engines
+             builds and devkit-stage stages: "xrt,hrx", or "hrx" when the
+             dll area is selected only by the pinned HRX package
+             (hrx-integration/, HRX_PIN), which no XRT build reads. Product
+             builds and suites are not narrowed by it
   devkit_stage
              true when a pull request's run (and the dev-kit full refresh)
              stages dev-kit files into its product builds (build-and-test.yml
@@ -129,8 +154,11 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              kernel_assignment.json, engines.json, the RTP lock and
              toolchain.image), and Build and Test stages something for it to
              bench (devkit_stage). Documentation, images and licence files,
-             the per-model helper scripts and model registries under FLM_DLL
-             (DEVKIT_DLL_NO_BUILD), the kernel build image and its
+             the FLM_DLL files no engine compiles (DEVKIT_DLL_NO_BUILD: the
+             per-model helper scripts, model registries, common/, tests/,
+             engine tools/ and host_ref/), the kernel host programs and
+             route viewers (XCLBIN_NO_BITSTREAM), SmolVLA's kernels
+             (DEVKIT_XCLBIN_UNSTAGED), the kernel build image and its
              toolchain.lock (DEVKIT_ONLY: devkit-aie-image.yml tests those),
              the converter, pybind and launchlib, the product, and CI-only
              changes (.github/, the dev-kit and bench CI included) give
@@ -162,6 +190,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -248,6 +277,16 @@ DEVKIT_FROM_PRODUCT = (
     (re.compile(r"^\.github/windows-deps/"), {"dll"}),
 )
 
+# The pinned HRX package (hrx-integration/: hrx-release.env and the fetch
+# scripts). Only the HRX builds read it: the dev-kit engines through
+# build_manylinux.sh, build.ps1 -Runtime HRX, hrx.mk and cmake/flm_hrx.cmake,
+# never the XRT ones (build.sh, build.ps1 -Runtime XRT). When nothing else
+# selects the dll area, devkit-engines builds and devkit-stage stages the HRX
+# engines alone (devkit_runtimes "hrx"): a rebuilt XRT library, not byte for
+# byte the committed one, would only ask for a swap of src/lib/xrt. The
+# product suites stay as they are (every suite, every package).
+HRX_PIN = re.compile(r"^hrx-integration/")
+
 # The files devkit_check.py's catalog rules read: what the product ships
 # (src/model_list.json, src/xclbins, src/lib) and the dev-kit JSON describing
 # where it comes from. A change to one runs devkit-static (devkit_catalog)
@@ -259,7 +298,7 @@ DEVKIT_CATALOG = re.compile(
 # maps to its slot and compares the two (report only). It selects the xclbin
 # area, but nothing is staged: the product suites test the shipped file, and the
 # rebuild comes from sources this change did not touch.
-SHIPPED_KERNEL = re.compile(r"^src/xclbins/.+/[^/]+\.xclbin$")
+SHIPPED_KERNEL = re.compile(r"^src/xclbins/.+/[^/]+\.(xclbin|switches)$")
 
 # The kernel build image: its Dockerfile, kernel check script and pinned PDIs
 # (docker/aie-build*), its versions (toolchain.lock, which would otherwise be
@@ -281,7 +320,7 @@ DEVKIT_ONLY = (
 # the product builds (devkit_families, devkit_stage). DEVKIT_ONLY's workflow
 # is not part of it.
 DEVKIT_CI = re.compile(
-    r"^\.github/(workflows/(build-and-test|release|devkit-(?!bench)[^/]+)\.yml$"
+    r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
     r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
@@ -297,6 +336,60 @@ BENCH_CI = re.compile(
     r"|script/devkit-bench/|script/ci/test_devkit_bench[^/]*\.py$)")
 
 
+# Files no job of a pull request's Build and Test run builds, packages or
+# reads, beyond the changes job's own checks (the CI unit tests,
+# check_internal_refs.py), which run on every event, and the summary job's
+# merge_reports.py, which runs on every run whatever changed (an NPU suite
+# only feeds it reports; test_merge_reports.py tests it on reports the
+# npu_test harness writes, so a harness change, which runs every suite,
+# checks the contract both ways): a change made only of
+# these (and documentation) builds and tests nothing, and they select no
+# dev-kit area. Other workflows test them on the same pull request where
+# they can: cpu-tests.yml builds and runs the src/test and src/tests
+# programs it lists (oga_hipep through oga_hipep_tests.ps1),
+# pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
+# itself. The rest run on a schedule or dispatch (build-container.yml, which
+# builds the root Dockerfile into the image the Linux builds pull; the weekly
+# scan; auto-label.yml, on new issues and pull requests; release.yml, which
+# calls Build and Test, never the other way; signing-test.yml, which signs
+# the latest release's files), or by hand (the engine test harnesses under
+# src/test, the developer scripts).
+# src/test is all of it but NPU_TEST_INPUTS, which a Build and Test job reads.
+# Workflows, actions and script/ci files are also outside when they are not
+# in build_and_test_closure, so a new standalone workflow and its script need
+# no entry here; the workflows listed below are the fallback for a checkout
+# where the closure cannot be worked out.
+NPU_TEST_INPUTS = ("openai_api_test/", "openai_usage/", "d3_video/fixtures/",
+                   "model_extension_gemma4e/", "model_extension_consumer/")
+OUTSIDE_BUILD_AND_TEST = re.compile(
+    r"^(Dockerfile$"
+    r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
+    r"|\.github/scan_tools_configs/"
+    r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
+    r"|build-container|release|signing-test)\.yml$"
+    r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
+    r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
+    r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
+    r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
+    r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
+    r"|src/inno/(flm\.iss|terms\.txt)$"
+    r"|src/tests/"
+    r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r")))")
+
+# Files that go into a package or an installer, or check a built package,
+# but that no NPU or GPU test can observe: the packages build (so a broken
+# one fails the run) and no NPU suite or HIPEP runs for them. The .deb and
+# MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
+# copies) have install tests of their own, off unless FLM_INSTALL_TESTS is
+# set; the licence texts ship beside the binary.
+BUILD_ONLY = re.compile(
+    r"^(debian/"
+    r"|src/wix/"
+    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
+    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|\.github/actions/(win-msi|remove-package)/"
+    r"|\.github/script/ci/check_no_copyleft_libs\.sh$)")
+
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
 # compiles), plus the shared detail/ units. ENGINES below maps the product's
@@ -304,30 +397,107 @@ BENCH_CI = re.compile(
 # checks the two agree for every engine both have.
 DEVKIT_DLL = "flm-dev-kit/FLM_DLL/"
 DEVKIT_ENGINES = "flm-dev-kit/FLM_DLL/engines.json"
-# FLM_DLL files that build into no engine library: the per-model dev helpers
-# (CI runs build.sh and build_manylinux.sh) and the model registries.
+# FLM_DLL files that build into no engine library. They keep the dll area
+# (devkit-engines still builds, and its lin-hrx job compiles and runs
+# tests/), but select no engine family, so nothing is staged, benched or
+# swapped for them (engine builds are not byte-reproducible: a rebuild for
+# a file no engine compiles would only churn the committed binaries):
+#   - the per-model dev helpers (CI runs build.sh and build_manylinux.sh) and
+#     the model registries
+#   - common/: no Makefile, CMakeLists.txt or build script reads it
+#     (COMMON_LIB_DIR in the Makefiles is an unused build-output path)
+#   - tests/: compiled and run on its own by devkit-build-lib-lin (HRX), never
+#     into an engine
+#   - an engine's tools/ and host_ref/ and qwen3_asr_npu's audio/test/ and
+#     decoder test programs: own main()s behind opt-in make targets, never in
+#     an engine's "all" or its CMakeLists.txt (whose globs do not reach
+#     subdirectories). An allowlist of file types: a header (or a
+#     CMakeLists.txt) there still counts, as a quoted #include reaches it.
+#     qwen3_5_omni globs recursively (CMakeLists.txt GLOB_RECURSE), so its
+#     subdirectories all count. test_changes.py DevKitNoStageGuards fails
+#     when a build or an #include starts reading any of these
 DEVKIT_DLL_NO_BUILD = re.compile(
     r"^flm-dev-kit/FLM_DLL/(build_(?!manylinux\.sh$)[A-Za-z0-9_]+\.sh|model_list[^/]*\.json"
-    r"|(.*/)?\.gitattributes)$")
+    r"|(.*/)?\.gitattributes|common/.+|tests/.+)$"
+    r"|^flm-dev-kit/FLM_DLL/detail/(?!qwen3_5_omni/)[^/]+/(tools|host_ref)/(.*/)?"
+    r"((?!(?i:CMakeLists\.txt)$)[^/]+\.(?i:cpp|cc|cxx|py|sh|json|md|txt)|Makefile|\.gitignore)$"
+    r"|^flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/(audio/test/([^/]+\.(?i:cpp|cc|cxx|py|sh|json|md)"
+    r"|Makefile|\.gitignore)|decoder/(test_[^/]*\.cpp|Makefile))$")
+
+# FLM_Xclbin files that "make bitstream" (what devkit-xclbins runs) never
+# reads: a unit's host program sources (host/, built only by "make host",
+# which CI never runs) and its route viewer (visualize.py, "make viz"). They
+# select no dev-kit area and are no kernel source, so no kernel is rebuilt,
+# staged or swapped for them (devkit_xclbin_plan.py maps them to no unit);
+# devkit-static still runs (devkit_catalog) for the copyright-notice check of
+# an added file. Only C/C++ sources: host.mk is parsed by make bitstream and
+# -includes host/*.d. minicpm_ocr/vision_overlay/ is left out: its bitstream
+# recipe writes and compares host/op_configs.hpp and host/overlay_layout.hpp.
+# The regex is the shape; xclbin_no_bitstream() also requires host/ or
+# visualize.py to sit directly in the deepest build unit (build_units.json)
+# holding the file, so a unit named host, or a host/ inside a unit's kernel
+# tree, still counts as kernel source.
+XCLBIN = "flm-dev-kit/FLM_Xclbin/"
+BUILD_UNITS = f"{XCLBIN}build_units.json"
+XCLBIN_NO_BITSTREAM = re.compile(
+    r"^flm-dev-kit/FLM_Xclbin/(?!minicpm_ocr/vision_overlay/)(?:[^/]+/)+"
+    r"(?:host/(?:[^/]+/)*[^/]+\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|inl)|visualize\.py)$")
+
+
+def load_build_units(repo: Path) -> Optional[frozenset]:
+    """The build unit names of build_units.json in repo; None when unreadable."""
+    try:
+        units = json.loads((repo / BUILD_UNITS).read_text(encoding="utf-8"))["units"]
+        return frozenset(u for u in units if isinstance(u, str))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def xclbin_no_bitstream(path: str, units: Optional[Iterable[str]]) -> bool:
+    """Whether path is a kernel host program source or route viewer no
+    bitstream build reads: XCLBIN_NO_BITSTREAM's shape, and host/ or
+    visualize.py directly in the deepest build unit holding it. Unknown
+    units (None): False, so the file counts as kernel source."""
+    if units is None or not XCLBIN_NO_BITSTREAM.match(path):
+        return False
+    rel = path[len(XCLBIN):]
+    unit = max((u for u in units if rel.startswith(u + "/")), key=len, default=None)
+    if unit is None:
+        return False
+    rest = rel[len(unit) + 1:]
+    return rest.startswith("host/") or rest == "visualize.py"
+
+# Kernels only a model outside the NPU catalog loads (kernel_assignment.json
+# smolvla:500m, engines.json served_elsewhere: FLM_Pybind/SmolVLA).
+# devkit_stage.py never stages them, so they select the xclbin area (the
+# devkit-xclbins compile and RTP checks) but are no source to stage: no
+# devkit_stage, so no product build or npu-approve waits for nothing, and no
+# bench. test_changes.py checks no catalog model is assigned one.
+DEVKIT_XCLBIN_UNSTAGED = re.compile(r"^flm-dev-kit/FLM_Xclbin/SMOLVLA/")
 
 # What the dev-kit perf and accuracy benches (devkit-bench.yml) measure: the
 # dev-kit engine and kernel sources and what builds them. Under these
 # prefixes every file counts but documentation (NON_CODE), the FLM_DLL files
-# that build no engine (DEVKIT_DLL_NO_BUILD) and BENCH_NOT_SOURCE.
+# that build no engine (DEVKIT_DLL_NO_BUILD), the kernel host programs and
+# route viewers (xclbin_no_bitstream), SmolVLA's kernels
+# (DEVKIT_XCLBIN_UNSTAGED) and BENCH_NOT_SOURCE.
 DEVKIT_BENCH_SOURCE = re.compile(r"^flm-dev-kit/(FLM_DLL|FLM_Xclbin)/")
 # Figures, rendered pages and licence copies beside the sources: no build
 # reads them.
 BENCH_NOT_SOURCE = re.compile(r"\.(png|jpe?g|gif|svg|pdf|html?)$|(^|/)LICENSE[^/]*$", re.IGNORECASE)
 
 
-def is_bench_source(path: str) -> bool:
+def is_bench_source(path: str, units: Optional[Iterable[str]] = None) -> bool:
     """Whether a changed file is dev-kit engine or kernel source (devkit_bench,
     which also needs Build and Test to build something to bench). The kernel
     build image's files (DEVKIT_ONLY, toolchain.lock included) are not:
     devkit-aie-image.yml tests them, and Build and Test builds nothing for
-    them."""
+    them. Nor are the files DEVKIT_BENCH_SOURCE's comment lists; units are
+    the build units (load_build_units) xclbin_no_bitstream needs, None:
+    a host program counts as source."""
     return bool(DEVKIT_BENCH_SOURCE.match(path)) and devkit_only_areas(path) is None and not (
-        is_non_code(path) or DEVKIT_DLL_NO_BUILD.match(path) or BENCH_NOT_SOURCE.search(path))
+        is_non_code(path) or DEVKIT_DLL_NO_BUILD.match(path) or BENCH_NOT_SOURCE.search(path)
+        or xclbin_no_bitstream(path, units) or DEVKIT_XCLBIN_UNSTAGED.match(path))
 
 
 @dataclass
@@ -436,10 +606,14 @@ ENGINES = {
     # Qwen3VL_Flash derives from Qwen3VL and its engine includes qwen3vl_npu.
     ("qwen3vl",):                            ("qwen3vl", "qwen3vl-flash"),
     ("qwen3vl_flash",):                      ("qwen3vl-flash",),
-    ("qwen3_5vl",):                          ("qwen3.5",),
+    # qwen3.5-dflash2 is the same engine and frontend with a draft package.
+    ("qwen3_5vl",):                          ("qwen3.5", "qwen3.5-dflash2"),
     ("minicpm_v_4_7", "minicpm_v"):          ("minicpm-v-4.7",),
     ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
+    ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
+    ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
+    ("qwen4_moe", "qwen4"):                  ("qwen4",),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
     # qwen3.8-dflash2 is the same engine with a draft package (Qwen3_8DFlash2 derives from Qwen3_8MTP).
     ("qwen3_8mtp", "qwen3_8_mtp"):           ("qwen3.8-mtp", "qwen3.8-dflash2"),
@@ -453,6 +627,8 @@ ENGINES = {
     ("gemma4_12b",):                         ("gemma4-12b",),
     ("hunyuan",):                            ("hunyuan",),
     ("hy_mem", "hy_memory"):                 ("hy-memory",),
+    # inkling-2-dflash2 is the same engine and frontend with a draft package.
+    ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
     ("lfm3",):                               ("lfm3",),
@@ -464,6 +640,8 @@ ENGINES = {
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # A frontend with no engine library: its families run on oga-hipep alone.
+    ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
     ("qwen3_5_omni",):                       (),
 }
@@ -480,13 +658,20 @@ CORE_FAMILIES = {
     "qwen36": ("qwen3.6-moe",),
 }
 
+# Frontend sources that hold more than their engine's frontend:
+# modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
+# run its _speculative_loop.
+FRONTEND_FAMILIES = {
+    "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
+}
+
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
-     r"|src/include/decision_model\.hpp$|src/test/d3_\w+/", ("d3",)),
+     r"|src/include/decision_model\.hpp$|src/test/d3_video/fixtures/", ("d3",)),
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
@@ -499,8 +684,10 @@ SUBSYSTEMS = (
 # or without one, a name ending in GPU_SUFFIX (model_list::backend_for_family).
 # No NPU model runs its code (bar the header above) or those entries, so they
 # name no family and run no NPU job: Test Windows HIPEP tests them, on every
-# GPU entry.
-GPU_ONLY = re.compile(r"^(src/(common|include)/oga/|src/test/oga_hipep/)")
+# GPU entry. Its machine matrix (hipep-machines.json, hipep_machines.py) only
+# shapes that job.
+GPU_ONLY = re.compile(r"^(src/(common|include)/oga/"
+                      r"|\.github/(hipep-machines\.json|script/ci/hipep_machines\.py)$)")
 GPU_SUFFIX = "-oga-hipep"
 # An entry's "backend" key (flm::backend::kBackendKey), when present, overrides
 # the suffix rule; GPU_BACKEND is the oga-hipep backend's id.
@@ -513,6 +700,10 @@ GPU_FRONTEND = re.compile(r"^src/(include|common)/AutoModel/")
 GPU_SUITES = {"chat", "api", "shutdown"}
 # Those that test no NPU model, so a change to their tests runs no NPU job.
 GPU_ONLY_SUITES = {"shutdown"}
+
+# The extension bundle's own sources: Test Windows HIPEP never builds or loads
+# it, so they run chat (and the extension jobs) without HIPEP.
+EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
 
 # Tests of shared code kept in an engine's test directory, which name no family:
 # test_model_downloader tests src/pull, beside the phi4 corelib tests it came
@@ -530,7 +721,6 @@ ASR_ONLY = re.compile(
     r"|src/(common|include)/AutoModel/modeling_qwen3_asr[^/]*\.(cpp|hpp)$"
     r"|src/xclbins/Confucius4-R2T2-NPU2/"
     r"|src/lib/(xrt|hrx)/[^/]*qwen3_asr_npu"
-    r"|src/test/qwen3_asr[^/]*/"
     r"|src/(common|include)/audio_process_utils/"
     r"|src/(common|include)/audio/"
     r"|src/common/AutoModel/[^/]*_audio\.cpp$"
@@ -538,13 +728,11 @@ ASR_ONLY = re.compile(
     r"|src/include/(pocketfft|dr_libs)/"
     r"|src/cmake/FlmAudioCodecs\.cmake$"
     r"|src/server/multipart\.(cpp|hpp)$"
-    r"|src/test/whisper_npu/"
     r"|\.github/script/npu_test/suites/(asr|whisper)[^/]*\.py$"
-    r"|\.github/script/npu_test/tools/build_asr_eval\.py$"
     r"|\.github/script/npu_test/assets/asr_eval/)")
 # These host /v1/audio/transcriptions but also every other endpoint, so they
 # count only when a changed line is about audio or speech.
-ASR_SHARED = re.compile(r"^src/server/(rest_handler|server)\.cpp$")
+ASR_SHARED = re.compile(r"^src/server/(rest_handler|server|server_routes)\.cpp$")
 ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b|mp3|flac"
                        r"|\bogg\b|opus|m4a|\bpcm\b|resampl", re.IGNORECASE)
 
@@ -558,12 +746,11 @@ TEST_SCOPES = (
     (r"\.github/script/npu_test/suites/(\w+)\.py$", None),  # the suite itself
     (r"\.github/script/npu_test/console\.py$", {"shutdown"}),
     (r"\.github/script/npu_test/assets/d3_goldens[^/]*\.jsonl$", {"decision"}),
-    (r"\.github/script/npu_test/assets/vision/|\.github/script/npu_test/tools/make_vision_assets\.py$",
-     {"chat"}),
+    (r"\.github/script/npu_test/assets/(vision/|test_image1\.jpg$)", {"chat"}),
     (r"src/test/(openai_api_test|openai_usage)/", {"api"}),
-    # The model-extension contracts run in cpu-tests.yml on every change; the
-    # Gemma4-open bundle and its NPU tests run with chat.
-    (r"src/test/(model_frontend|model_backend|model_list_platform|model_extension_\w+)/"
+    # The Gemma4-open bundle and its NPU tests run with chat (the model-
+    # extension contracts are OUTSIDE_BUILD_AND_TEST: cpu-tests.yml).
+    (r"src/test/model_extension_(gemma4e|consumer)/"
      r"|src/schemas/|src/cmake/FastFlowLMModelExtension[^/]*\.cmake(\.in)?$", {"chat"}),
 )
 
@@ -584,6 +771,77 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
             if any(family_of(e) == fam and e.get("asr") for e in catalog.values()):
                 out.add("asr")
     return out
+
+
+# The CI files Build and Test can run (build_and_test_closure): workflows,
+# actions and the scripts in script/ci. A changed one outside the closure is
+# OUTSIDE_BUILD_AND_TEST, whatever its name (a new standalone workflow and its
+# script, say), so no list of them has to be kept.
+CLOSURE_DIRS = (".github/workflows/", ".github/actions/", ".github/script/ci/")
+USES_WORKFLOW = re.compile(r"uses:\s*\./\.github/workflows/([\w.-]+\.ya?ml)")
+USES_ACTION = re.compile(r"uses:\s*\./\.github/actions/([\w.-]+)")
+PY_IMPORT = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_]\w*)", re.MULTILINE)
+
+
+@lru_cache(maxsize=None)
+def build_and_test_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Optional[frozenset]:
+    """The CI files a Build and Test run can use, as repository paths (an
+    action as its directory, ending in /): build-and-test.yml, the workflows
+    and actions it calls through uses:, transitively, and the script/ci files
+    (bar the test_* unit tests) any of them names (by file name, comments
+    included) or imports. A reference counts whether or not its target is in the checkout, so a
+    change that deletes or renames away a file Build and Test still names
+    (gone: the changed script/ci file names the checkout lacks) is tested,
+    and fails there. A mention is enough, so it errs towards testing. None
+    when build-and-test.yml cannot be read: then no CI file counts as outside."""
+    gh = repo / ".github"
+    start = gh / "workflows" / "build-and-test.yml"
+    if not start.is_file():
+        return None
+    ci = gh / "script" / "ci"
+    # The CI unit tests (test_*) run in the changes job on every event and
+    # call no other script: they are neither followed nor collected.
+    names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
+    names = {n for n in names | set(gone) if not n.startswith("test_")}
+    named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+                       + r")(?!\w)") if names else None
+    out: set = set()
+    todo = [start]
+    while todo:
+        path = todo.pop()
+        rel = path.relative_to(repo).as_posix()
+        if rel in out:
+            continue
+        out.add(rel)
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        todo += [gh / "workflows" / m for m in USES_WORKFLOW.findall(text)]
+        for action in USES_ACTION.findall(text):
+            key = f".github/actions/{action}/"
+            if key not in out:
+                out.add(key)
+                todo += [f for f in (gh / "actions" / action).rglob("*") if f.is_file()]
+        if named:
+            todo += [ci / n for n in set(named.findall(text))]
+        if path.suffix == ".py":
+            todo += [ci / (m + ".py") for m in PY_IMPORT.findall(text) if m + ".py" in names]
+    return frozenset(p for p in out if not (p.startswith(".github/actions/") and not p.endswith("/")))
+
+
+def unused_ci(path: str, closure: Optional[frozenset]) -> bool:
+    """A workflow, action or script/ci file no Build and Test run uses. A
+    file in a subdirectory of script/ci counts as used (the closure tracks
+    top-level scripts only)."""
+    if closure is None or not path.startswith(CLOSURE_DIRS) or devkit_only_areas(path) is not None:
+        return False
+    if path.startswith(".github/actions/"):
+        return "/".join(path.split("/")[:3]) + "/" not in closure
+    if path.startswith(".github/workflows/") and not path.endswith((".yml", ".yaml")):
+        return False
+    if path.startswith(".github/script/ci/") and "/" in path[len(".github/script/ci/"):]:
+        return False
+    return path not in closure
 
 
 def is_non_code(path: str) -> bool:
@@ -651,9 +909,12 @@ class Decision:
     hipep: bool = False
     # NPU catalog entries no runner has yet (see new_downloads).
     new_models: list = field(default_factory=list)
-    # The oga-hipep entries added or edited in the head catalog, which include
-    # those with new weights (new_downloads' GPU half).
+    # The oga-hipep entries with weights no runner has yet (new_downloads'
+    # GPU half, and entries moved onto the GPU).
     gpu_models: set = field(default_factory=set)
+    # The families of the oga-hipep entries edited without new weights:
+    # Test Windows HIPEP tests one model of each (hipep_families).
+    gpu_edit_families: set = field(default_factory=set)
     # Dev-kit areas (DEVKIT_AREAS) a changed flm-dev-kit/ file needs.
     devkit_areas: set = field(default_factory=set)
     # The areas something other than the dev-kit CI or a shipped kernel
@@ -663,6 +924,9 @@ class Decision:
     devkit_families: set = field(default_factory=set)
     # Changed kernel build image files (DEVKIT_ONLY).
     image_only: list = field(default_factory=list)
+    # The runtimes whose dev-kit engines devkit-engines builds and
+    # devkit-stage stages (devkit_runtimes; HRX_PIN).
+    devkit_runtimes: tuple = ("xrt", "hrx")
     # The first changed dev-kit engine or kernel source (is_bench_source), or
     # a reason for benching when the changed files are unknown; None: no
     # source changed. The benches run only when Build and Test also builds
@@ -670,6 +934,10 @@ class Decision:
     bench_source: Optional[str] = None
     # Changed bench CI files (BENCH_CI), which Build and Test leaves alone.
     bench_ci: list = field(default_factory=list)
+    # Changed files no Build and Test job uses (OUTSIDE_BUILD_AND_TEST).
+    outside: list = field(default_factory=list)
+    # Changed package and installer files no test observes (BUILD_ONLY).
+    build_only: list = field(default_factory=list)
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -704,6 +972,7 @@ class Decision:
         self.hipep = False
         self.new_models = []
         self.gpu_models = set()
+        self.gpu_edit_families = set()
         self.devkit_areas = set()
         self.source_areas = set()
         self.devkit_families = set()
@@ -748,11 +1017,13 @@ class Decision:
 
         Accepted cost: any such xclbin change counts, before the kernel plan
         is known, so one that rebuilds no catalog model's kernel (an
-        unassigned build unit, SmolVLA only) still makes the product builds
-        wait for the kernel build and asks an untrusted pull request for
-        npu-approve; the staging then stages nothing and the product jobs
-        run as for any other change. Narrowing it would mean running the
-        kernel plan (devkit_xclbin_plan.py) here."""
+        unassigned build unit) still makes the product builds wait for the
+        kernel build and asks an untrusted pull request for npu-approve;
+        the staging then stages nothing and the product jobs run as for any
+        other change. Narrowing it would mean running the kernel plan
+        (devkit_xclbin_plan.py) here. SmolVLA's kernels
+        (DEVKIT_XCLBIN_UNSTAGED) and the files no bitstream build reads
+        (XCLBIN_NO_BITSTREAM) are not counted."""
         return (bool(self.devkit_families and "dll" in self.devkit_areas)
                 or "xclbin" in self.source_areas)
 
@@ -785,15 +1056,26 @@ class Decision:
                 return f"flm-dev-kit only: {what}{devkit}"
             if self.image_only:
                 return "kernel build image only (devkit-aie-image.yml): NPU tests and dev-kit jobs skipped"
+            if self.bench_ci and self.outside:
+                return ("bench CI and files Build and Test does not use: NPU tests, HIPEP, "
+                        "dev-kit jobs and benches skipped")
             if self.bench_ci:
                 return ("bench CI only (devkit-bench.yml, called for engine or kernel source only): "
                         "NPU tests, dev-kit jobs and benches skipped")
+            if self.outside:
+                return ("files Build and Test does not use (other workflows, CPU tests, scan configs, "
+                        "developer scripts): NPU tests, HIPEP and dev-kit jobs skipped")
             return "documentation only: NPU tests skipped" + devkit
         return self._product_summary() + devkit
 
     def _product_summary(self) -> str:
         hipep = "HIPEP: " + ("runs" if self.runs_hipep() else "skipped")
         if self.suites_value() == "none":
+            if self.build_only and not self.runs_hipep():
+                if self.devkit_stage():
+                    return ("packaging only: packages build with the dev-kit files staged, "
+                            "NPU-tested for them; HIPEP skipped")
+                return "packaging only: packages build, NPU tests and HIPEP skipped"
             return f"oga-hipep only: NPU tests skipped; {hipep}"
         parts = ["NPU tests run"]
         parts.append("families in full: " + (", ".join(sorted(self.families)) or "none"))
@@ -803,14 +1085,16 @@ class Decision:
             parts.append("new models: " + ", ".join(self.new_models))
         parts.append(hipep)
         if self.gpu_models:
-            parts.append("GPU models added or edited: " + ", ".join(sorted(self.gpu_models)))
+            parts.append("GPU models with new weights: " + ", ".join(sorted(self.gpu_models)))
+        if self.gpu_edit_families:
+            parts.append("GPU families edited: " + ", ".join(sorted(self.gpu_edit_families)))
         return "; ".join(parts)
 
     def suites_value(self) -> str:
         if self.suites is None:
             return "all"
         if not self.suites:
-            return "none" if self.hipep else "all"
+            return "none" if self.hipep or self.build_only else "all"
         return ",".join(s for s in SUITES if s in self.suites)
 
     def outputs(self) -> dict[str, str]:
@@ -824,10 +1108,12 @@ class Decision:
                 "hipep": str(self.runs_hipep()).lower(),
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
+                "hipep_families": ",".join(sorted(self.families | self.gpu_edit_families)),
                 "devkit": str(bool(self.devkit_areas)).lower(),
                 "devkit_catalog": str(self.devkit_catalog).lower(),
                 "devkit_areas": self.devkit_value(),
                 "devkit_families": ",".join(sorted(self.devkit_families)),
+                "devkit_runtimes": ",".join(self.devkit_runtimes),
                 "devkit_stage": str(self.devkit_stage()).lower(),
                 "devkit_bench": str(self.bench()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
@@ -890,7 +1176,8 @@ RUNNER_PLATFORMS = {"aie2p"}
 # no runner has yet. A raised flm_min_version marks a downloaded copy outdated
 # (model_downloader.cpp), so flm pull fetches the files again; that and new
 # model_info.json hashes are how republished weights ship.
-DOWNLOAD_FIELDS = ("name", "url", "file_url", "files", "flm_min_version")
+# model_info_key points the entry at other hashes in model_info.json.
+DOWNLOAD_FIELDS = ("name", "url", "file_url", "files", "flm_min_version", "model_info_key")
 
 
 def split_downloads(ids: Iterable[str], head: dict[str, dict]) -> tuple[list, list]:
@@ -917,6 +1204,13 @@ def new_downloads(base: dict[str, dict], head: dict[str, dict]) -> tuple[list, l
         (mid for mid, entry in head.items()
          if base.get(mid) is None
          or any(base[mid].get(k) != entry.get(k) for k in DOWNLOAD_FIELDS)), head)
+
+
+def moved_onto_gpu(base: dict[str, dict], head: dict[str, dict]) -> list:
+    """Entries in both catalogs that only the head runs on the GPU: weights
+    no HIPEP machine has tested, whatever their download fields."""
+    return sorted(mid for mid, entry in head.items()
+                  if mid in base and runs_on_gpu(mid, entry) and not runs_on_gpu(mid, base[mid]))
 
 
 def split_entry(mid: str, sides: list, fams: set, gpu: list) -> None:
@@ -965,8 +1259,10 @@ def model_info_diff(base_text: Optional[str], head_text: Optional[str],
 def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
                        catalog: dict[str, dict], neither: str) -> None:
     """A catalog file's changed entries: their NPU families in full, and Test
-    Windows HIPEP for GPU entries, which also tests those the head catalog
-    still runs on the GPU. A change to neither is not scoped."""
+    Windows HIPEP for GPU entries, which tests one model of the family of
+    each the head catalog still runs on the GPU (the entries with new
+    weights are required on their own, through add_new_downloads). A change
+    to neither is not scoped."""
     d.families |= fams
     if fams:
         d.add_suites(family_suites(fams, catalog))
@@ -975,7 +1271,10 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
         d.hipep = True
-        d.gpu_models |= {mid for mid in gpu if mid in catalog and runs_on_gpu(mid, catalog[mid])}
+        edited = [mid for mid in gpu if mid in catalog and runs_on_gpu(mid, catalog[mid])]
+        d.gpu_edit_families |= {family_of(catalog[mid]) for mid in edited} - {""}
+        # An entry with no family has no family model to stand for it.
+        d.gpu_models |= {mid for mid in edited if not family_of(catalog[mid])}
         what += (f"; {len(gpu)} oga-hipep entr{'y' if len(gpu) == 1 else 'ies'}, e.g. {gpu[0]},"
                  " which only Test Windows HIPEP runs")
     d.reasons.append(f"{path}: entries changed in {what}")
@@ -1012,6 +1311,8 @@ def engine_families(path: str, xclbin_families: dict[str, set]) -> Optional[tupl
         return f"{parts[3]} core backend", CORE_FAMILIES[parts[3]]
     if top in ("include", "common") and sub == "AutoModel" and len(parts) == 4:
         m = re.match(r"modeling_(\w+?)(_image|_audio)?\.(hpp|cpp)$", parts[3])
+        if m and m.group(1) in FRONTEND_FAMILIES:
+            return f"frontend modeling_{m.group(1)}", FRONTEND_FAMILIES[m.group(1)]
         if m and m.group(1) in ENGINE_FAMILIES:
             return f"frontend modeling_{m.group(1)}", ENGINE_FAMILIES[m.group(1)]
         return None
@@ -1154,7 +1455,35 @@ def devkit_engines_diff(git: Optional[Git], head: Optional[DevkitEngines]) -> Op
 def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
-           engine_libs: Optional[frozenset] = None) -> Decision:
+           engine_libs: Optional[frozenset] = None,
+           repo: Optional[Path] = None) -> Decision:
+    """The decision for a list of changed files (None: git could not tell);
+    see _decide. devkit_runtimes is "hrx" alone when the HRX pin (HRX_PIN)
+    changed and the rest, decided on its own, would build no XRT engine: it
+    stages none (no engine family) and holds neither dev-kit CI (which
+    builds every area to exercise it) nor a src/lib/xrt file (a library an
+    earlier swap brought in: the XRT engines are rebuilt from the current
+    source, so a stale one asks for a swap again)."""
+    d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    if files is None or "dll" not in d.devkit_areas:
+        return d
+    pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]
+    if not pin:
+        return d
+    rest = [f for f in files if f not in pin]
+    other = _decide(rest, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    if not (other.devkit_families or any(DEVKIT_CI.match(f) or f.startswith("src/lib/xrt/") for f in rest)):
+        d.devkit_runtimes = ("hrx",)
+        d.reasons.append(f"{pin[0]}: the pinned HRX package, which only the HRX builds read, and nothing "
+                         "else selects the dll area -> the HRX dev-kit engines alone are built and staged")
+    return d
+
+
+def _decide(files: Optional[list[str]], git: Optional[Git] = None,
+           head_catalog_text: Optional[str] = None,
+           devkit_engines: Optional[DevkitEngines] = None,
+           engine_libs: Optional[frozenset] = None,
+           repo: Optional[Path] = None) -> Decision:
     """The decision for a list of changed files (None: git could not tell).
 
     git supplies the changed lines and the base and head versions of the
@@ -1202,7 +1531,29 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.reasons.append("bench CI only: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
-    bench = next((f for f in files if is_bench_source(f)), None)
+    root = repo or REPO_ROOT
+    gone = frozenset(f.rsplit("/", 1)[1] for f in files
+                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (root / f).exists())
+    closure = build_and_test_closure(root, gone)
+
+    def is_outside(f: str) -> bool:
+        return bool(OUTSIDE_BUILD_AND_TEST.match(f)) or unused_ci(f, closure)
+
+    outside = [f for f in files if is_outside(f) and not is_non_code(f)]
+    if outside:
+        d.outside = outside
+        files = [f for f in files if not is_outside(f)]
+        d.reasons.append(f"{len(outside)} file(s) no Build and Test job uses, e.g. {outside[0]}: "
+                         "nothing built or tested for them here (OUTSIDE_BUILD_AND_TEST, or CI "
+                         "outside build_and_test_closure)")
+        if not [f for f in files if not is_non_code(f)]:
+            d.run_tests = False
+            d.suites = set()
+            d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+            return d
+
+    units = load_build_units(root)
+    bench = next((f for f in files if is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench
         d.reasons.append(f"{bench}: dev-kit engine or kernel source (benched when the dev-kit "
@@ -1211,8 +1562,14 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     # flm-dev-kit/ code selects dev-kit areas only; the product rules below
     # see the other files. Its documentation counts as nothing. The kernel
     # build image (DEVKIT_ONLY) is handled here too and selects no area.
+    no_bitstream = [f for f in files if xclbin_no_bitstream(f, units)]
+    if no_bitstream:
+        d.devkit_catalog = True
+        d.reasons.append(f"{no_bitstream[0]}{f' and {len(no_bitstream) - 1} more' if len(no_bitstream) > 1 else ''}"
+                         ": kernel host program or route viewer, which no bitstream build reads "
+                         "(XCLBIN_NO_BITSTREAM): no dev-kit area; devkit-static only")
     devkit = [f for f in files if (f.startswith(DEVKIT_ROOT) or devkit_only_areas(f) is not None)
-              and not is_non_code(f)]
+              and not is_non_code(f) and f not in no_bitstream]
     for path in devkit:
         only = devkit_only_areas(path)
         if only is not None:
@@ -1230,6 +1587,10 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.source_areas |= ALL_DEVKIT_AREAS
             continue
         d.devkit_areas.add(area)
+        if DEVKIT_DLL_NO_BUILD.match(path) or DEVKIT_XCLBIN_UNSTAGED.match(path):
+            # Built (or compiled and run on its own), but nothing to stage,
+            # and what DEVKIT_ALSO maps a directory to does not build it.
+            continue
         d.source_areas.add(area)
         d.source_areas |= devkit_extra_areas(path)
         extra = devkit_extra_areas(path) - d.devkit_areas
@@ -1241,13 +1602,13 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reasons.append(f"{len(tree)} changed flm-dev-kit file(s), e.g. {tree[0]}: dev-kit areas "
                          f"{d.devkit_value() or 'none'}; no product build or suite for them")
 
-    in_devkit = set(devkit)
+    in_devkit = set(devkit) | set(no_bitstream)
     code = [f for f in files if not is_non_code(f) and f not in in_devkit]
     add_devkit_families(d, files, code, devkit_engines, git, engine_libs)
     d.suites = set()  # narrowed per file below; None once any file is unscoped
     if not code:
         d.run_tests = False
-        if devkit:
+        if devkit or no_bitstream:
             d.reasons.append("no product code changed: product builds and NPU tests skipped")
         else:
             d.reasons.append(f"all {len(files)} changed file(s) are documentation or non-code")
@@ -1257,7 +1618,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     # Product files the dev kit builds from, and the CI that runs it, also
     # select dev-kit areas; their product rules below are unchanged.
     for path in code:
-        if DEVKIT_CI.match(path):
+        if DEVKIT_CI.match(path) and not (BUILD_ONLY.match(path) or GPU_ONLY.match(path)):
             new = ALL_DEVKIT_AREAS - d.devkit_areas
             d.devkit_areas |= ALL_DEVKIT_AREAS
             if new:
@@ -1284,6 +1645,11 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
 
     gpu_code = []
     for path in code:
+        if BUILD_ONLY.match(path):
+            d.build_only.append(path)
+            d.reasons.append(f"{path}: packaged or checks a package, which no NPU or GPU test "
+                             "observes: packages build, no suite for it")
+            continue
         hit = None if SHARED_TESTS.match(path) else engine_families(path, xclbin_families)
         if hit is None:
             hit = next(((why, fams) for why, pattern, fams in SUBSYSTEMS
@@ -1309,7 +1675,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
                 scope = names if names is not None else (
                     {m.group(1)} if m.group(1) in SUITES else None)
                 break
-        if scope and scope & GPU_SUITES:
+        if scope and scope & GPU_SUITES and not EXTENSION_TESTS.match(path):
             d.reach_hipep(f"{path}: tests the {', '.join(sorted(scope & GPU_SUITES))} suite,"
                           " which Test Windows HIPEP runs")
         if scope:
@@ -1340,6 +1706,11 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
             d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog))
+            moved = moved_onto_gpu(base, head_catalog)
+            if moved:
+                d.gpu_models |= set(moved)
+                d.reasons.append(f"{MODEL_LIST}: moved onto the oga-hipep backend, tested whatever "
+                                 "their size: " + ", ".join(moved))
     if MODEL_INFO in code:
         diff = None
         if git:
@@ -1399,9 +1770,15 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
     files = git.files_since(swap)
     if files is None:
         return
-    since = decide(files, None, head_catalog_text, engines, engine_library_files(engines, repo))
+    since = decide(files, None, head_catalog_text, engines, engine_library_files(engines, repo), repo)
     if not since.devkit_stage():
         d.keep_swap(swap, since)
+    elif since.devkit_runtimes == ("hrx",) and d.devkit_runtimes != ("hrx",):
+        # Only the HRX pin (and nothing an XRT build reads) changed since the
+        # swap: its XRT libraries stay what its run tested.
+        d.devkit_runtimes = ("hrx",)
+        d.reasons.append(f"since swap commit {swap[:10]} only the HRX pin changed for the XRT builds: "
+                         "the HRX dev-kit engines alone are rebuilt and staged")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1440,7 +1817,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             engines_text = None
     devkit_engines = DevkitEngines.parse(engines_text)
     decision = decide(files, git, head_catalog, devkit_engines,
-                      engine_library_files(devkit_engines, args.repo))
+                      engine_library_files(devkit_engines, args.repo), args.repo)
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():

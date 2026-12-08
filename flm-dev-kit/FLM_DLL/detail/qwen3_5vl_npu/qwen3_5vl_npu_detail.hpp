@@ -89,9 +89,21 @@ struct qwen3_5vl_npu::Impl{
     buffer<bf16> logits;
     buffer<bf16> logits_valid;
     buffer<u8> lm_head_weights;
+    /// @brief lm_head_weights holds the tied q8_0 lm_head re-quantized to q4_k (lm_head_q4k.xclbin), see lm_head_q4k.hpp
+    bool lm_head_q4k = false;
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
+    /// @brief decode control-packet switches (FLM_Xclbin/Qwen3_5/decode_switches): the q4_k lm_head runs as a guest
+    ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer
+    qwen3_5vl_launch dll{{"cold_layer", "layer_then_lm", "lm_then_layer"}, "QWEN35_DECODE"};
+#if !defined(FLM_USE_HRX)
+    xrt::runlist lm_head_window;
+#endif
+    /// @brief start lm_head on x (in its own context, or as a window in the layer context)
+    void lm_head_start();
+    /// @brief wait for lm_head_start's run
+    void lm_head_wait();
     int current_context_length;
     int general_token_idx;
 
@@ -131,4 +143,17 @@ struct qwen3_5vl_npu::Impl{
     size_t state_row_bytes();
     /// @brief host bytes of the recurrent state, summed over the linear layers
     size_t state_fixed_bytes();
+
+    // ---- qwen3.5-dflash2 (qwen3_5vl_speculate.cpp) ----
+    std::unique_ptr<struct qwen35_spec> spec;
+    void spec_load(buffer<u8>& lm_head_q80);
+    bool spec_make_verify();
+    void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    void spec_forget(int L, bool reset);
+    /// waits for the commit job and brings the decode sequence up to the context length:
+    /// call before anything reads or writes the cache BOs or runs the decode layers
+    void spec_settle(bool sequence = true);
+    void speculate_cycle(int last_token, int max_draft, std::vector<int>& out);
+    std::string spec_stats_line() const;
+    std::string spec_timing_block() const;
 };
