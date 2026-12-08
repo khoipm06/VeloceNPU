@@ -197,6 +197,7 @@ bool DeepSeek_r1_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inp
 }
 
 std::string DeepSeek_r1_8b::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard profile_flush_guard{this};
     std::vector<int> sampled_tokens;
     std::string result;
     // A continued message already carries its own text: no think preamble of ours.

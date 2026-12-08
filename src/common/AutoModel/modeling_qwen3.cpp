@@ -133,6 +133,7 @@ bool Qwen3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
 }
 
 std::string Qwen3::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard profile_flush_guard{this};
     this->_shared_guard_poisoned();
     try {
         return this->decode(meta_info, length_limit, os, std::move(is_cancelled));
@@ -475,6 +476,7 @@ bool Qwen3_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
 }
 
 std::string Qwen3_TK::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard profile_flush_guard{this};
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -711,6 +713,7 @@ bool DeepSeek_r1_0528_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t
 }
 
 std::string DeepSeek_r1_0528_8b::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard profile_flush_guard{this};
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){

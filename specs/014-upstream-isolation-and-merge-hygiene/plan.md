@@ -14,8 +14,7 @@
 ### 2. Centralized Profile Flush & Server/CLI Helpers (`rest_handler.cpp` & `runner.cpp`)
 - **Profile flush invariance**:
   - `ModelBackend::flush_profile() const` and `AutoModel::flush_profile() const` allow `const` callers to trigger idempotent telemetry flushing.
-  - `AutoModel::_shared_generate()` keeps `ProfileFlushGuard` for every shared-loop exit path (normal, EOS, `length_limit == 0`, cancel, exception).
-  - `AutoModel::print_raw_output()` calls `this->flush_profile()` before its `log_raw_output` early return, covering all custom `generate()` overrides (`Qwen3::decode`, `Qwen3_TK::generate`, `DeepSeek_r1_8b::generate`, `DeepSeek_r1_0528_8b::generate`, `LFM2_5_TK::generate`) across CLI, HTTP, and `flm bench` without modifying any `modeling_*.cpp`.
+  - `AutoModel::ProfileFlushGuard` is placed at the top of `AutoModel::_shared_generate()` and the five custom AIE2 `generate()` overrides (`Qwen3::generate`, `Qwen3_TK::generate`, `DeepSeek_r1_0528_8b::generate`, `DeepSeek_r1_8b::generate`, `LFM2_5_TK::generate`), covering every exit path (normal, EOS, `length_limit == 0`, cancel, exception) across CLI, HTTP, and `flm bench` without disturbing `AutoModel::print_raw_output()` (guarded by `test_log_privacy_sources`).
   - `AutoModel::_clear_live_context()` calls `this->flush_profile()`, covering prefill-abort, cancellation, and exception cleanup paths.
   - All 8 `flush_profile()` lines in `src/server/rest_handler.cpp` are deleted.
 - **`input_audio` extraction helper**: `src/server/input_audio_extract.hpp` provides `flm::server::extract_input_audio_base64(content_item, merged_audio, error_out)` so `rest_handler.cpp` carries a 3-line hook.

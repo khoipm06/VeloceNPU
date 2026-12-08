@@ -13,6 +13,7 @@ add_executable(test_lfm3_multimodal
 )
 target_include_directories(test_lfm3_multimodal PRIVATE
     "${FLM_REPO_ROOT}/src/include"
+    "${FLM_REPO_ROOT}/src/server"
     "${FLM_REPO_ROOT}/flm-dev-kit/FLM_DLL/include"
     "${FLM_REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/lfm3_npu"
 )

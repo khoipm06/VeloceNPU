@@ -3,6 +3,7 @@
 ///        quantization round-trip fidelity, and atomic packaging.
 
 #include "models/lfm3/lfm3_q4nx_convert.hpp"
+#include "input_audio_extract.hpp"
 #include "models/lfm3/lfm3_media_preprocess.hpp"
 #include "modules/aie2_q4nx_host.hpp"
 #include "lfm3_vision.hpp"
@@ -1453,6 +1454,37 @@ void test_media_preprocessing() {
     std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand, content hash) ok\n";
 }
 
+void test_input_audio_extract() {
+    using ojson = nlohmann::ordered_json;
+    std::vector<ojson> merged;
+    std::string err;
+
+    REQUIRE(!flm::server::extract_input_audio_base64(ojson::object(), merged, err));
+    REQUIRE(err.find("must be an object") != std::string::npos);
+
+    err.clear();
+    REQUIRE(!flm::server::extract_input_audio_base64(ojson{{"input_audio", "not-an-object"}}, merged, err));
+    REQUIRE(err.find("must be an object") != std::string::npos);
+
+    err.clear();
+    REQUIRE(!flm::server::extract_input_audio_base64(ojson{{"input_audio", ojson::object()}}, merged, err));
+    REQUIRE(err.find("input_audio.data") != std::string::npos);
+
+    err.clear();
+    REQUIRE(!flm::server::extract_input_audio_base64(ojson{{"input_audio", {{"data", 123}}}}, merged, err));
+    REQUIRE(err.find("input_audio.data") != std::string::npos);
+
+    err.clear();
+    REQUIRE(flm::server::extract_input_audio_base64(ojson{{"input_audio", {{"data", ""}}}}, merged, err));
+    REQUIRE(merged.empty());
+
+    REQUIRE(flm::server::extract_input_audio_base64(ojson{{"input_audio", {{"data", "UklGRg=="}}}}, merged, err));
+    REQUIRE(merged.size() == 1);
+    REQUIRE(merged[0] == "UklGRg==");
+
+    std::cout << "  input_audio_extract schema validation ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1463,6 +1495,7 @@ int main() {
     test_vision_encoder_vs_fp32_oracle();
     test_audio_encoder_vs_fp32_oracle();
     test_media_preprocessing();
+    test_input_audio_extract();
     std::cout << "All LFM3 multimodal tests passed!\n";
     return 0;
 }

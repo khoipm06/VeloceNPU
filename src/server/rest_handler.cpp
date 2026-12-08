@@ -10,6 +10,7 @@
 #include "model_residency.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
+#include "input_audio_extract.hpp"
 #include "openai_generation_params.hpp"
 #include "openai_response_id.hpp"
 #include "prompt_tokens.hpp"
@@ -463,19 +464,10 @@ static json normalize_template(json messages, std::vector<std::shared_ptr<const 
                     raw->push_back(std::move(batch));
                 }
                 else if (*type == "input_audio") {
-                    if (!contentItem.contains("input_audio") || !contentItem["input_audio"].is_object()) {
-                        return fail(message_index, content_index, "'input_audio' must be an object");
+                    std::string audio_err;
+                    if (!flm::server::extract_input_audio_base64(contentItem, merged_audio, audio_err)) {
+                        return fail(message_index, content_index, audio_err);
                     }
-                    const auto& audio_obj = contentItem["input_audio"];
-                    if (!audio_obj.contains("data") || !audio_obj["data"].is_string()) {
-                        return fail(message_index, content_index, "'input_audio.data' is missing or not a string");
-                    }
-                    std::string audio_base64 = audio_obj["data"].get<std::string>();
-                    if (audio_base64.empty()) {
-                        header_print("Warning", "Empty audio, skipping this audio.");
-                        continue;
-                    }
-                    merged_audio.push_back(audio_base64);
                 }
             }
         }
@@ -1384,7 +1376,6 @@ void RestHandler::handle_generate(const json& request,
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
             if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             ostream.finalize_generate(meta_info, history.second);
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
         } else {
             // Non-streaming response
@@ -1431,7 +1422,6 @@ void RestHandler::handle_generate(const json& request,
                 {"done_reason", stop_reason_to_string(meta_info.stop_reason)}
             };
             // std::cout << "history: " << history.first << std::endl;
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             send_response(response);
@@ -1526,7 +1516,6 @@ void RestHandler::handle_chat(const json& request,
             
             if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             ostream.finalize_chat(meta_info);
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             // auto history = this->chat_engine->get_history();
             // std::cout << "history: " << history.first << std::endl;
@@ -1570,7 +1559,6 @@ void RestHandler::handle_chat(const json& request,
                 {"eval_duration", meta_info.decoding_duration},
                 {"done_reason", stop_reason_to_string(meta_info.stop_reason)}
             };
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             if (meta_info.stop_reason == ERROR_DETECTED) close_after_reply(cancellation_token);  // done_reason "error"
             send_response(response);
@@ -3214,7 +3202,6 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 sink.on_error(engine_exception_error(e));
             }
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
         }
         else {
@@ -3294,7 +3281,6 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 header_print("❌ ", "Generation Cancelled!");
                 chat->prompt_cache.reset();
             }
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             sink.on_end(end);
         }
@@ -3608,7 +3594,6 @@ void RestHandler::handle_openai_completion(const json& request,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 send_stream_error(EngineExceptionResponse(e));
             }
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
 
             auto_chat_engine->clear_context();
@@ -3663,7 +3648,6 @@ void RestHandler::handle_openai_completion(const json& request,
                 })},
                 {"usage", completion_usage()}
             };
-            if (auto_chat_engine) auto_chat_engine->flush_profile();
             log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
             send_response(response);
         }

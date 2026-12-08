@@ -28,7 +28,7 @@ All local VeloceNPU capabilities MUST remain first-class with 100% behavioral, n
 
 3. **Minimal `src/server/rest_handler.cpp` & `src/runner/runner.cpp`**:
    - All 8 redundant `flush_profile()` call sites are removed from `src/server/rest_handler.cpp`.
-   - `AutoModel::_shared_generate()` (`ProfileFlushGuard`), `AutoModel::print_raw_output()` (covering custom `generate()` overrides such as `Qwen3::decode`, `Qwen3_TK::generate`, `DeepSeek_r1_8b::generate`, `DeepSeek_r1_0528_8b::generate`, and `LFM2_5_TK::generate`), and `AutoModel::_clear_live_context()` (covering error/cancel/prefill-abort paths) guarantee reliable end-of-generation profile/verify flushing across CLI and HTTP endpoints.
+   - `AutoModel::ProfileFlushGuard` in `AutoModel::_shared_generate()` and the five custom AIE2 `generate()` overrides (`Qwen3::generate`, `Qwen3_TK::generate`, `DeepSeek_r1_0528_8b::generate`, `DeepSeek_r1_8b::generate`, and `LFM2_5_TK::generate`), plus `AutoModel::_clear_live_context()` (covering error/cancel/prefill-abort paths), guarantee reliable end-of-generation profile/verify flushing across CLI and HTTP endpoints while leaving `AutoModel::print_raw_output()` unmodified for `test_log_privacy_sources`.
    - `input_audio` validation moves to `src/server/input_audio_extract.hpp`; CLI `SIGINT` cancellation and `chat_format_spec` think-filter wiring move to `src/include/think_filter.hpp`, reducing upstream hunks to thin call sites.
 
 4. **Zero-Diff `src/model_list.json` & `src/model_info.json`**:

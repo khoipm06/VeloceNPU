@@ -2,8 +2,12 @@
 /// \brief Streaming reasoning block formatter for interactive CLI output
 #pragma once
 
+#include "chat/chat_format.hpp"
+
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <ostream>
 #include <streambuf>
 #include <string>
@@ -40,6 +44,43 @@ inline bool cli_stdout_supports_ansi() {
 #endif
     return should_use_ansi_color(is_tty, std::getenv("NO_COLOR"), std::getenv("TERM"));
 }
+
+namespace flm::cli {
+
+inline volatile std::sig_atomic_t g_sigint_cancelled = 0;
+
+inline void sigint_cancel_handler(int) {
+    g_sigint_cancelled = 1;
+}
+
+/// \brief Scoped SIGINT handler that converts Ctrl-C into an in-turn cancellation flag.
+class ScopedSigintCancel {
+public:
+    ScopedSigintCancel() : prev_(std::signal(SIGINT, sigint_cancel_handler)) {
+        g_sigint_cancelled = 0;
+    }
+    ~ScopedSigintCancel() {
+        std::signal(SIGINT, prev_);
+        g_sigint_cancelled = 0;
+    }
+    ScopedSigintCancel(const ScopedSigintCancel&) = delete;
+    ScopedSigintCancel& operator=(const ScopedSigintCancel&) = delete;
+
+    bool cancelled() const {
+        return g_sigint_cancelled != 0;
+    }
+
+    std::function<bool()> callback() const {
+        return [this]() { return this->cancelled(); };
+    }
+
+private:
+    void (*prev_)(int);
+};
+
+}  // namespace flm::cli
+
+using flm::cli::ScopedSigintCancel;
 
 class think_streambuf : public std::streambuf {
 private:
@@ -255,6 +296,26 @@ public:
 
     explicit cli_think_filter(std::ostream& os, bool start_in_think = true, bool use_ansi = true)
         : std::ostream(&buf_), buf_(os, start_in_think, use_ansi) {}
+
+    cli_think_filter(std::ostream& os,
+                     const chat_format_spec& chat_fmt,
+                     const std::string& prompt_tail,
+                     bool continue_final_message,
+                     bool use_ansi = cli_stdout_supports_ansi())
+        : std::ostream(&buf_),
+          buf_(os,
+               chat_fmt.reasoning_start,
+               chat_fmt.reasoning_end,
+               starts_in_think(chat_fmt, prompt_tail, continue_final_message),
+               use_ansi) {}
+
+    static bool starts_in_think(const chat_format_spec& chat_fmt,
+                                const std::string& prompt_tail,
+                                bool continue_final_message) {
+        const std::string prefill = chat_format_prefill(
+            chat_fmt, prompt_tail, continue_final_message);
+        return !prefill.empty() && prefill == chat_fmt.reasoning_start;
+    }
 
     void finish() {
         buf_.finish();

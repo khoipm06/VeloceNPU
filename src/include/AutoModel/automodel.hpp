@@ -562,6 +562,14 @@ public:
 		}
 	}
 
+	/// \brief RAII guard that flushes buffered backend profile/verify telemetry on scope exit.
+	struct ProfileFlushGuard {
+		const AutoModel* self;
+		~ProfileFlushGuard() {
+			if (self) self->flush_profile();
+		}
+	};
+
 	/// \brief total time held by one profiler slot, in ms
 	/// \param slot index into profiler_list, see profiler_type
 	float get_profiler_ms(int slot){

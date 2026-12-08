@@ -191,6 +191,7 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
 
 std::string LFM2_5_TK::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard profile_flush_guard{this};
     if (meta_info.continue_final_message) {
         // insert() held back no "<think>\n": the message goes on from the sample insert() made
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);

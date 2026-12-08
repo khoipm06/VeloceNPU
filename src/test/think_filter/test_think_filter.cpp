@@ -223,6 +223,36 @@ void test_chat_format_prefill_integration() {
              "<|channel>thought", "gemma4_prefill_on");
     check_eq(chat_format_prefill(gemma4_fmt, "<|turn>model\n<|channel>thought\n<channel|>"),
              "", "gemma4_prefill_off");
+
+    // Constructor overload taking chat_format_spec + RAII destructor finish on exception
+    {
+        std::ostringstream out;
+        try {
+            cli_think_filter filter(out, lfm3_fmt, "<|im_start|>assistant\n<think>\n", false, true);
+            filter << "Step 1" << std::flush;
+            throw std::runtime_error("simulated abort");
+        } catch (const std::runtime_error&) {
+        }
+        check_eq(out.str(), "\033[90m<think>\nStep 1\033[0m", "chat_format_ctor_raii_finish_on_throw");
+    }
+    {
+        std::ostringstream out;
+        {
+            cli_think_filter filter(out, lfm3_fmt, "<|im_start|>assistant\n<think></think>\n", false, false);
+            filter << "Direct answer";
+        }
+        check_eq(out.str(), "Direct answer", "chat_format_ctor_thinking_off");
+    }
+}
+
+void test_scoped_sigint_cancel() {
+    ScopedSigintCancel guard;
+    check_true(!guard.cancelled(), "sigint_initially_false");
+    auto cb = guard.callback();
+    check_true(!cb(), "sigint_cb_initially_false");
+    std::raise(SIGINT);
+    check_true(guard.cancelled(), "sigint_sets_cancelled");
+    check_true(cb(), "sigint_cb_reflects_cancelled");
 }
 
 } // namespace
@@ -238,6 +268,7 @@ int main() {
     test_utf8_through_wstream_buf_and_think_filter();
     test_ansi_color_policy();
     test_chat_format_prefill_integration();
+    test_scoped_sigint_cancel();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";
