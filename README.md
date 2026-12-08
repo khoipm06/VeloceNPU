@@ -1,12 +1,12 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM, multimodal, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **21 models** across five engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, and `EmbeddingGemma`).
+VeloceNPU is a C++20 local LLM, multimodal, ASR, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **25 models** across nine engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, `Qwen 2.5`, `Phi-4-mini`, `Gemma 3 Text`, `Whisper V3 Turbo` ASR, and `EmbeddingGemma`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 21 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` embeddings + multi-slot & content-hashed media prefix caching + co-loaded chat and embeddings) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 25 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`, `whisper-v3` (ASR), and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill/encode + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` weight/embedding loaders + multi-slot & content-hashed media prefix caching + 3-way co-loaded chat, embeddings, and ASR within 6 hardware contexts) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
@@ -21,7 +21,7 @@ See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architec
 
 ### Build
 
-Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and stage `model_list.json`, `model_info.json`, and `xclbins_aie2/` alongside `flm` so both build-tree (`./build-xrt/flm`) and installed (`./dist-xrt/bin/flm`) binaries work out of the box:
+Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, `whisper_npu`, `qwen2_npu`, `phi4_npu`, `gemma_text_npu` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and stage `model_list.json`, `model_info.json`, and `xclbins_aie2/` alongside `flm` so both build-tree (`./build-xrt/flm`) and installed (`./dist-xrt/bin/flm`) binaries work out of the box:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git
@@ -68,11 +68,12 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 ./dist-xrt/bin/flm run lfm3-vl:2b
 ./dist-xrt/bin/flm run lfm3-omni:2b
 
-# OpenAI-compatible HTTP server (chat, image_url/input_audio multimodal, standalone or co-loaded embeddings)
+# OpenAI-compatible HTTP server (chat, image_url/input_audio multimodal, ASR, standalone or 3-way co-loaded)
 ./dist-xrt/bin/flm serve llama3.2:1b --port 52625
 ./dist-xrt/bin/flm serve lfm3-omni:2b --port 52625
 ./dist-xrt/bin/flm serve -e embed-gemma:300m --port 52625
-./dist-xrt/bin/flm serve qwen3:0.6b -e embed-gemma:300m --port 52625
+./dist-xrt/bin/flm serve -a whisper-v3:turbo --port 52625
+./dist-xrt/bin/flm serve qwen2.5-it:3b -e embed-gemma:300m -a whisper-v3:turbo --port 52625
 ```
 
 First load of `lfm3-vl:2b`, `lfm3-audio:2b`, or `lfm3-omni:2b` atomically converts the pulled HuggingFace `model.safetensors` into a local `model.q4nx` cache inside the model directory (no Python or PyTorch runtime required). Multimodal models support image and/or audio understanding with text output.
@@ -84,15 +85,16 @@ First load of `lfm3-vl:2b`, `lfm3-audio:2b`, or `lfm3-omni:2b` atomically conver
 | `VELOCE_PLATFORM` / `FLM_FORCE_PLATFORM` | `aie2`, `aie2p`, `dev04` | Override detected NPU platform |
 | `FLM_MODEL_PATH` | default `~/.config/flm/models` | Directory for downloaded model weights |
 | `FLM_XCLBIN_PATH` | asset root path | Override directory containing `xclbins/` and `xclbins_aie2/` |
-| `FLM_AIE2_PREFILL` | `aie2` (default) / `host` | Select GEMM backend for AIE2 engines (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
-| `FLM_AIE2_PREFILL_MIN` | default `96` (`32` for `embed-gemma`) | Minimum chunk length dispatched to 16-core AIE2 NPU GEMM (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
-| `FLM_AIE2_DECODE` | `hybrid` (default) / `npu` / `cpu` | Select single-token (`L = 1`) Q4NX decode backend on AIE2 LLM engines (`lfm3`, `lfm2`, `llama3`, `qwen3`) |
+| `FLM_AIE2_PREFILL` | `aie2` (default) / `host` | Select GEMM backend for AIE2 engines (`lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`, `whisper-v3`, `embed-gemma`) |
+| `FLM_AIE2_PREFILL_MIN` | default `96` (`32` for `embed-gemma`, `128` for `whisper-v3`) | Minimum chunk length dispatched to 16-core AIE2 NPU GEMM |
+| `FLM_AIE2_DECODE` | `hybrid` (default) / `npu` / `cpu` | Select single-token (`L = 1`) Q4NX decode backend on AIE2 LLM engines (`lfm3`, `lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`) and opt-in Whisper decoder |
+| `FLM_AIE2_WHISPER_DECODE` | `0` (default) / `1` | Enable optional 2nd `hw_context` slot (`q4nx_matvec_4col`) for `whisper-v3:turbo` decoder and `lm_head` (`0` keeps Whisper at 1 slot for 3-way co-loading) |
 | `FLM_AIE2_DECODE_MIN_MB` | default `14.0` | Minimum projection weight size (MiB) dispatched to hybrid CPU+NPU `L = 1` decode |
 | `FLM_AIE2_DECODE_NPU_RATIO` | default `0.42` (`0.0..1.0`) | Fraction of output rows assigned to the 4-column AIE2 Q4NX matvec overlay in `hybrid` decode mode |
-| `FLM_AIE2_DECODE_VERIFY` | `0` / `1` | Compare every AIE2 Q4NX `L = 1` decode projection against the AVX-512 CPU reference |
-| `FLM_AIE2_DECODE_PROFILE` | `0` / `1` | Print AIE2 Q4NX `L = 1` dispatch counts, wait latency, and effective NPU bandwidth |
-| `FLM_AIE2_VERIFY` | `0` / `1` | Compare every AIE2 NPU projection against FP32 CPU reference (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
-| `FLM_AIE2_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s (`lfm2`, `llama3`, `qwen3`, `embed-gemma`) |
+| `FLM_AIE2_DECODE_VERIFY` | `0` / `1` | Compare every AIE2 Q4NX `L = 1` decode projection against the AVX-512 CPU reference (flushed automatically at generation / HTTP request boundaries) |
+| `FLM_AIE2_DECODE_PROFILE` | `0` / `1` | Print AIE2 Q4NX `L = 1` dispatch counts, wait latency, overlap %, and effective NPU bandwidth (flushed automatically at generation / HTTP request boundaries) |
+| `FLM_AIE2_VERIFY` | `0` / `1` | Compare every AIE2 NPU prefill/encode projection against FP32 CPU reference |
+| `FLM_AIE2_PROFILE` | `0` / `1` | Print AIE2 NPU dispatch counts, wall/wait/prep latency, and effective GFLOP/s |
 | `LFM3_PREFILL` | `aie2` (on `aie2`), `mm+attn+swa` (on `aie2p`), `host` | Select LFM3 prefill backend |
 | `LFM3_PREFILL_MIN` | default `96` on `aie2`, `128` on `aie2p` | Minimum prompt chunk length dispatched to NPU prefill |
 | `LFM3_DECODE` | `conv`, `full`, `host` (on `aie2p`; use `FLM_AIE2_DECODE` on `aie2`) | Select LFM3 decode backend |

@@ -1236,7 +1236,7 @@
         },
         "phi4-mini-it": {
             "4b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2", "aie2p"],
                 "name": "Phi4-mini-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Phi4-mini-Instruct-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Phi4-mini-Instruct-NPU2/tree/main",
@@ -1564,7 +1564,7 @@
         },
         "whisper-v3": {
             "turbo": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2", "aie2p"],
                 "name": "Whisper-V3-Turbo-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Whisper-V3-Turbo-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Whisper-V3-Turbo-NPU2/tree/main",
@@ -1596,7 +1596,7 @@
         },
         "gemma3": {
             "1b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2", "aie2p"],
                 "name": "Gemma3-1B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Gemma3-1B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-1B-NPU2/tree/main",
@@ -2139,7 +2139,7 @@
         },
         "qwen2.5-it": {
             "3b": {
-                "supported_platforms": ["aie2p"],
+                "supported_platforms": ["aie2", "aie2p"],
                 "name": "Qwen2.5-3B-Instruct-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen2.5-3B-Instruct-NPU2/tree/main",

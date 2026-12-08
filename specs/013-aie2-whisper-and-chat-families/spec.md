@@ -1,7 +1,7 @@
 # Feature Specification: AIE2 Expansion to Whisper ASR and Qwen2 / Phi-4 / Gemma3-Text Chat Families, plus Request-Boundary Profile Flush
 
 **Spec ID**: `013-aie2-whisper-and-chat-families`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
