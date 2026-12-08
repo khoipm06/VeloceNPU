@@ -1,0 +1,15 @@
+# Tasks: Spec 014 — Upstream Merge-Surface Minimization & Adapter Isolation
+
+**Spec ID**: `014-upstream-isolation-and-merge-hygiene`
+
+- [x] **T001**: Codify the Upstream-Minimal Seam Principle in `.specify/memory/constitution.md` and author Spec 014 (`specs/014-upstream-isolation-and-merge-hygiene/{spec.md,plan.md,tasks.md}`).
+- [ ] **T002**: Move AIE2 profile-flush metadata into `src/include/AutoModel/aie2_profile_traits.hpp`, wire into `src/include/AutoModel/flm_backend.hpp`, restore `src/common/AutoModel/builtin_backends.cpp` to 0 lines diff vs `rocm-upstream/main`, and test traits coverage in `src/test/model_backend/test_model_backend.cpp`.
+- [ ] **T003**: Remove the 8 redundant `flush_profile()` sites from `src/server/rest_handler.cpp` (wiring `AutoModel::print_raw_output()` and `_clear_live_context()` alongside `_shared_generate()` `ProfileFlushGuard`), extract `input_audio` validation into `src/server/input_audio_extract.hpp`, extract `ScopedSigintCancel` and `cli_think_filter(chat_format_spec)` wiring into `src/include/think_filter.hpp`, and add unit tests.
+- [ ] **T004**: Move AIE2 platform admissions and multimodal catalog/info entries into standalone `src/model_list_aie2.json` and `src/model_info_aie2.json` overlaid via `src/include/AutoModel/aie2_catalog_overlay.hpp` in `model_list` and `ModelDownloader`, add CMake staging/install rules, restore `src/model_list.json` and `src/model_info.json` to 0 lines diff vs `rocm-upstream/main`, and extend `src/test/model_list_platform/test_model_list_platform.cpp`.
+- [ ] **T005**: Add `CONFIGURE_DEPENDS` to `src/cmake/devkit_engine.cmake` and extract inline AIE2 implementations from `llama_npu` and `qwen3_npu` into sibling `*_aie2.{hpp,cpp}` files, restoring `llama_model_def.hpp` and `qwen3_model_def.hpp` to 0 lines diff.
+- [ ] **T006**: Extract inline AIE2 implementations from `qwen2_npu` and `phi4_npu` into sibling `*_aie2.{hpp,cpp}` files, restoring `qwen2_model_def.hpp` and `phi4_model_def.hpp` to 0 lines diff.
+- [ ] **T007**: Extract inline AIE2 implementation from `lfm2_npu` into sibling `lfm2_npu_aie2.{hpp,cpp}`, restoring `lfm2_model_def.hpp` to 0 lines diff.
+- [ ] **T008**: Extract inline AIE2 implementations from `gemma_text_npu` and `gemma_embedding` into sibling `*_aie2.{hpp,cpp}` files.
+- [ ] **T009**: Extract inline AIE2 implementations from `whisper_npu` (`whisper_npu.cpp`, `whisper_encoder.cpp`, `whisper_decoder.cpp`, `whisper_lm_head.hpp`) into sibling `whisper_npu_aie2.{hpp,cpp}`.
+- [ ] **T010**: Extract inline AIE2 and multimodal wiring from `lfm3_npu` (`lfm3_npu.cpp`, `lfm3_npu_detail.hpp`) into sibling `lfm3_npu_aie2.{hpp,cpp}`.
+- [ ] **T011**: Run full CTest, Python CI (619+ tests), static hygiene, symbol-clash, HRX (`FLM_USE_HRX=1`), and live `/dev/accel/accel0` verification (`gemma3:1b`, `whisper-v3:turbo`, `qwen2.5-it:3b`, `lfm3-vl:2b`, `qwen3:0.6b` + single-request HTTP profile flush), document the minimal-seam architecture and measured diff reduction in `docs/aie2-architecture.md`, finalize Spec 014 status, push `origin/main`, and verify all 3 GitHub Actions workflows green.

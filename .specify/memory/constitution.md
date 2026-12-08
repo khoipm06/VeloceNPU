@@ -11,15 +11,16 @@ Every hardware-accelerated kernel or engine stage MUST be verified against the h
 - Unit tests MUST assert observable behavior and edge cases at module seams rather than mocking internals or weakening assertions.
 
 ### III. Platform Honesty & Explicit Support Boundaries
-Catalog entries (`src/model_list.json`), runtime platform detection (`src/common/npu_platform.cpp`), and documentation MUST accurately reflect what the installed engine and silicon support:
+Catalog manifests (`src/model_list.json` overlaid with `src/model_list_aie2.json`), runtime platform detection (`src/common/npu_platform.cpp`), and documentation MUST accurately reflect what the installed engine and silicon support:
 - A platform (`aie2`, `aie2p`, `dev04`) MUST only expose catalog models whose engine explicitly supports that silicon without crashing or hanging.
 - Multimodal capabilities (`vlm`, `asr`) MUST only be declared when real vision/audio encoder weights and pipelines are wired end-to-end; media payloads MUST never be silently discarded.
 
-### IV. Upstream Mergeability with ROCm/FastFlowLM
-VeloceNPU tracks upstream `ROCm/FastFlowLM`. Changes MUST preserve clean mergeability:
+### IV. Upstream Mergeability & Minimal-Seam Isolation
+VeloceNPU tracks upstream `ROCm/FastFlowLM`. Changes MUST minimize diffs to upstream-owned files so future `git merge rocm-upstream/main` syncs remain near-conflict-free:
+- **Upstream-Minimal Seam Principle**: Upstream-owned files (`src/model_list.json`, `src/model_info.json`, `src/common/AutoModel/builtin_backends.cpp`, `src/server/rest_handler.cpp`, `src/runner/runner.cpp`, and engine sources under `flm-dev-kit/FLM_DLL/detail/*/*.{cpp,hpp}`) MUST carry either zero diff (preferred via compile-time traits headers, runtime overlay manifests, or sibling translation units) or strictly minimal 1–2 line include/dispatch hooks delegating to VeloceNPU-owned sibling files (`*_aie2.{hpp,cpp}`, `*_aie2.json`, dedicated helper headers).
 - Keep upstream AIE2P kernel tables (`flm-dev-kit/FLM_Xclbin/kernel_assignment.json`, `build_units.json`, `src/xclbins/`) unmodified unless updating upstream-managed AIE2P artifacts.
 - Isolate AIE2 (XDNA 1) kernel sources and overlays in dedicated, self-contained directories (`aie2-kernels/`, `src/xclbins_aie2/`).
-- Preserve ABI compatibility for shared runtime structs (`npu_xclbin_manager`) across prebuilt engines.
+- Preserve ABI compatibility for shared runtime structs (`npu_xclbin_manager`, `causal_lm`, `flm_state_api`) across prebuilt engines, and keep all sibling engine translation units free of GNU-unique DSO symbol clashes (`devkit_symbol_clash.py`) and buildable under both XRT and HRX (`FLM_USE_HRX=1`).
 - Guard fork-inapplicable self-hosted CI jobs cleanly behind `github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true'`.
 
 ### V. Spec-Driven Atomic Delivery
