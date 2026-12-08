@@ -2,7 +2,6 @@
 
 #pragma once
 #include "models/gemma_text/gemma_text_npu.hpp"
-#include "modules/aie2_q4nx_host.hpp"
 #include "modules/mha.hpp"
 #include "utils/kv_rows_state.hpp"
 typedef struct {
@@ -161,59 +160,24 @@ struct gemma_text_npu::Impl{
 
     buffer<bf16> logits_temp;
 
-    // AIE2 (NPU1 / Phoenix / Hawk Point) execution path: 16-core AIE2 BF16->FP32
-    // GEMM prefill + 4-col 14-core Q4NX hybrid/NPU decode with 16x128->32x256
-    // repacked weights and global + sliding-window host KV caches.
-    static constexpr int AIE2_UP_GATE_SLICE = 256;
-    struct aie2_layer_offsets {
-        size_t q_off = 0;
-        size_t k_off = 0;
-        size_t v_off = 0;
-        size_t o_off = 0;
-        size_t upgate_off = 0;
-        size_t down_off = 0;
-        size_t total_bytes = 0;
-    };
-    struct aie2_layer_views {
-        flm::q4nx::qmat q_proj;
-        flm::q4nx::qmat k_proj;
-        flm::q4nx::qmat v_proj;
-        flm::q4nx::qmat o_proj;
-        flm::q4nx::qmat ffn_up;
-        flm::q4nx::qmat ffn_gate;
-        flm::q4nx::qmat ffn_down;
-    };
-    struct aie2_scratch_buffers {
-        std::vector<uint16_t> x_buf;
-        std::vector<uint16_t> h_pad;
-        std::vector<uint16_t> mix_buf;
-        std::vector<uint16_t> q;
-        std::vector<uint16_t> k;
-        std::vector<uint16_t> v;
-        std::vector<uint16_t> attn_o;
-        std::vector<uint16_t> up_buf;
-        std::vector<uint16_t> gate_buf;
-        std::vector<uint16_t> last_pad;
-    };
-    bool is_aie2 = false;
-    uint32_t aie2_padded_d = 0;
-    uint32_t aie2_padded_d_rows = 0;
-    uint32_t aie2_vocab_size = 0;
-    uint32_t aie2_vocab_padded = 0;
-    float aie2_rms_eps = 1e-6f;
-    float aie2_attn_scale = 0.0625f;
-    aie2_layer_offsets aie2_offsets;
-    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
-    std::vector<flm::aie2::Q4MvWeightBo> aie2_proj_bos;
-    flm::aie2::Q4MvWeightBo aie2_lm_head_bo;
-    buffer<u8> aie2_lm_head_weights;
-    buffer<bf16> aie2_logits_buf;
-    flm::q4nx::MappedEmbedding aie2_mapped_embedding;
-    std::vector<aie2_layer_views> aie2_layers;
-    flm::q4nx::qmat aie2_lm_head;
-    aie2_scratch_buffers aie2_scratch;
-
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_load_weights(Q4NX& q4nx);
     void _aie2_build_views();
     buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
     buffer<bf16> _aie2_prefill(std::vector<int>& ids);
+    buffer<bf16> _aie2_get_k_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_v_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    void _aie2_clear_context();
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_allocate_checkpoint_buffers();
+    int _aie2_checkpoint();
+    int _aie2_restore();
+    void _aie2_update_max_length(uint32_t MAX_L);
+    void _aie2_register(const void* engine);
+    static void _aie2_unregister(const void* engine);
 };

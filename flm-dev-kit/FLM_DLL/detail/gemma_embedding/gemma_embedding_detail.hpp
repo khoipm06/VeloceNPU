@@ -5,7 +5,6 @@
 #include "models/gemma_embedding/gemma_embedding.hpp"
 #include "gemma_embedding_params.hpp"
 #include "gemma_embedding_sequences.hpp"
-#include "modules/aie2_q4nx_host.hpp"
 #include <thread>
 #include <future>
 #ifndef VERBOSE
@@ -240,8 +239,6 @@ private:
     // ---- GELU (approximate="tanh") implemented in bf16 ----
     inline bf16 gelu_tanh_bf16(bf16 x_bf16) {
         float x = float(x_bf16);
-        if (x <= -10.0f) return bf16(0.0f);
-        if (x >= 10.0f) return x_bf16;
 
         // tanh‑based approximation: 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3)))
         const float sqrt_2_over_pi = 0.7978845608f;
@@ -434,37 +431,11 @@ private:
     flm_rt::runlist layers_run;
     inline bool is_sliding_window(int layer_idx) {return (layer_idx + 1) % 6 != 0;}
 
-    // AIE2 (NPU1 / Phoenix / Hawk Point) execution path: genuine 16-core AIE2
-    // BF16->FP32 GEMM projections with AVX-512 bidirectional full/sliding attention.
-    bool is_aie2 = false;
-    uint32_t vocab_size = 0;
-    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
-    flm::q4nx::MappedEmbedding aie2_mapped_embedding;
-    std::vector<float> aie2_rope_cos_local;
-    std::vector<float> aie2_rope_sin_local;
-    std::vector<float> aie2_rope_cos_global;
-    std::vector<float> aie2_rope_sin_global;
-    int aie2_rope_cached_L = 0;
-
-    void _aie2_ensure_rope_tables(int L) {
-        if (L <= aie2_rope_cached_L) return;
-        constexpr int half = DH / 2;
-        aie2_rope_cos_local.resize(static_cast<size_t>(L) * half);
-        aie2_rope_sin_local.resize(static_cast<size_t>(L) * half);
-        aie2_rope_cos_global.resize(static_cast<size_t>(L) * half);
-        aie2_rope_sin_global.resize(static_cast<size_t>(L) * half);
-        for (int pos = aie2_rope_cached_L; pos < L; ++pos) {
-            const size_t off = static_cast<size_t>(pos) * half;
-            for (int j = 0; j < half; ++j) {
-                aie2_rope_cos_local[off + j] = std::cos(inv_freq_local[j] * pos);
-                aie2_rope_sin_local[off + j] = std::sin(inv_freq_local[j] * pos);
-                aie2_rope_cos_global[off + j] = std::cos(inv_freq[j] * pos);
-                aie2_rope_sin_global[off + j] = std::sin(inv_freq[j] * pos);
-            }
-        }
-        aie2_rope_cached_L = L;
-    }
-
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_ensure_rope_tables(int L);
+    void _aie2_load_weights(Q4NX& q4nx);
     buffer<bf16> _aie2_embed(std::vector<int>& tokens);
 public:
 

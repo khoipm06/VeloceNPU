@@ -1,7 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "gemma_text_npu_detail.hpp"
-#include <atomic>
+#include "gemma_text_npu_aie2.hpp"
 #include <chrono>
 #include <thread>
 #include "metrices.hpp"
@@ -37,92 +37,7 @@ gemma_text_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, i
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
 
-    this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
-    if (this->is_aie2) {
-        this->layer_app_manager = nullptr;
-        this->gemm_app_manager = nullptr;
-        this->dequant_app_manager = nullptr;
-        this->mha_app_manager = nullptr;
-
-        this->aie2_padded_d = ((D + 255u) / 256u) * 256u;
-        this->aie2_padded_d_rows = ((D + 63u) / 64u) * 64u;
-        this->aie2_vocab_size = config.get("vocab_size");
-        this->aie2_vocab_padded = ((this->aie2_vocab_size + 63u) / 64u) * 64u;
-        this->aie2_rms_eps = config.get<f32>("rms_norm_eps", 1e-6f);
-        const int pre_attn_scalar = config.get<int>("query_pre_attn_scalar", static_cast<int>(DH));
-        this->aie2_attn_scale = 1.0f / std::sqrt(static_cast<float>(pre_attn_scalar > 0 ? pre_attn_scalar : static_cast<int>(DH)));
-
-        const int max_k = std::max<int>({static_cast<int>(aie2_padded_d), static_cast<int>(DQ), static_cast<int>(INTERMEDIATE_SIZE)});
-        const int max_n = std::max<int>({static_cast<int>(aie2_padded_d_rows), static_cast<int>(DQ), static_cast<int>(INTERMEDIATE_SIZE)});
-        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
-        this->aie2_runner->init(npu_instance, this->config.exec_path, "gemma_text", 96, max_k, max_n);
-
-        auto q4_bytes = [](uint32_t rows, uint32_t cols) -> size_t {
-            return static_cast<size_t>(rows / flm::q4nx::QB_ROWS) *
-                   static_cast<size_t>(cols / flm::q4nx::QB_COLS) *
-                   static_cast<size_t>(flm::q4nx::QB_BYTES);
-        };
-        auto& off = this->aie2_offsets;
-        size_t cur = 0;
-        off.q_off = cur; cur += q4_bytes(DQ, aie2_padded_d);
-        off.k_off = cur; cur += q4_bytes(DK, aie2_padded_d);
-        off.v_off = cur; cur += q4_bytes(DV, aie2_padded_d);
-        off.o_off = cur; cur += q4_bytes(aie2_padded_d_rows, DQ);
-        off.upgate_off = cur; cur += 2 * q4_bytes(INTERMEDIATE_SIZE, aie2_padded_d);
-        off.down_off = cur; cur += q4_bytes(aie2_padded_d_rows, INTERMEDIATE_SIZE);
-        off.total_bytes = cur;
-
-        rms_weights.resize(num_hidden_layers);
-        proj_weights.resize(num_hidden_layers);
-        kv_caches.resize(num_hidden_layers);
-        rope_rms_weights.resize(num_hidden_layers);
-        attn_mask.resize(num_hidden_layers);
-        aie2_proj_bos.resize(num_hidden_layers);
-        for (uint32_t i = 0; i < num_hidden_layers; i++) {
-            attn_mask[i] = !is_sliding_window(static_cast<int>(i));
-        }
-
-        const size_t kv_cache_size = static_cast<size_t>(this->MAX_L) * DK * 2;
-        const size_t kv_cache_size_sliding = static_cast<size_t>(SLIDING_WINDOW) * DK * 2;
-        for (uint32_t i = 0; i < num_hidden_layers; i++) {
-            if (this->aie2_runner->decode_ready()) {
-                aie2_proj_bos[i] = this->aie2_runner->alloc_weight_bo(off.total_bytes);
-            }
-            if (aie2_proj_bos[i].valid()) {
-                proj_weights[i] = buffer<u8>(aie2_proj_bos[i].ptr, off.total_bytes);
-            } else {
-                proj_weights[i] = buffer<u8>(off.total_bytes);
-                flm::q4nx::advise_hugepage(proj_weights[i].data(), off.total_bytes);
-            }
-            kv_caches[i] = buffer<bf16>(is_sliding_window(static_cast<int>(i)) ? kv_cache_size_sliding : kv_cache_size);
-            kv_caches[i].memset((bf16)0);
-            rope_rms_weights[i] = buffer<bf16>(static_cast<size_t>(DH) * 3);
-            rms_weights[i] = buffer<bf16>(static_cast<size_t>(D) * 4);
-        }
-
-        this->x = buffer<bf16>(D);
-        this->final_rms_weight = buffer<bf16>(D);
-        this->aie2_logits_buf = buffer<bf16>(aie2_vocab_padded);
-        this->logits_temp = buffer<bf16>(this->aie2_logits_buf.data(), aie2_vocab_size);
-
-        const size_t lm_bytes = q4_bytes(aie2_vocab_padded, aie2_padded_d);
-        if (this->aie2_runner->decode_ready()) {
-            this->aie2_lm_head_bo = this->aie2_runner->alloc_weight_bo(lm_bytes);
-        }
-        if (this->aie2_lm_head_bo.valid()) {
-            this->aie2_lm_head_weights = buffer<u8>(this->aie2_lm_head_bo.ptr, lm_bytes);
-        } else {
-            this->aie2_lm_head_weights = buffer<u8>(lm_bytes);
-            flm::q4nx::advise_hugepage(this->aie2_lm_head_weights.data(), lm_bytes);
-        }
-
-        this->K_offset = 0;
-        this->V_offset = static_cast<size_t>(this->MAX_L) * DK;
-        this->sliding_K_offset = 0;
-        this->sliding_V_offset = static_cast<size_t>(SLIDING_WINDOW) * DK;
-        this->set_context_length(0);
-        return;
-    }
+    if (this->_aie2_try_init(npu_instance)) return;
 
     mha_type_t mha_type = mha_type_t::mha_d256_q4;
 
@@ -215,409 +130,8 @@ gemma_text_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, i
     this->dequant->generate_seq(this->dequant_3.seq(), INTERMEDIATE_SIZE, PADDED_D, ((D * (DQ + DK + DV) + DQ * PADDED_D) + D * INTERMEDIATE_SIZE * 2) * 5 / 8);
 }
 
-void gemma_text_npu::Impl::_aie2_build_views() {
-    using namespace flm::q4nx;
-    aie2_layers.resize(num_hidden_layers);
-    const int PD = static_cast<int>(aie2_padded_d);
-    const int PDR = static_cast<int>(aie2_padded_d_rows);
-    const int dq = static_cast<int>(DQ);
-    const int dk = static_cast<int>(DK);
-    const int dv = static_cast<int>(DV);
-    const int I = static_cast<int>(INTERMEDIATE_SIZE);
-    const auto& off = this->aie2_offsets;
-
-    const int slice_rb = AIE2_UP_GATE_SLICE / QB_ROWS;
-    const size_t slice_bytes = static_cast<size_t>(slice_rb) * static_cast<size_t>(PD / QB_COLS) * QB_BYTES;
-
-    for (uint32_t i = 0; i < num_hidden_layers; i++) {
-        const uint8_t* base = proj_weights[i].data();
-        auto& lv = aie2_layers[i];
-        lv.q_proj = qmat{base + off.q_off, dq, PD, false, 2, 0, 0};
-        lv.q_proj.is_signed = detect_q4_signed(lv.q_proj, false);
-        const bool is_s = lv.q_proj.is_signed;
-        lv.k_proj = qmat{base + off.k_off, dk, PD, is_s, 2, 0, 0};
-        lv.v_proj = qmat{base + off.v_off, dv, PD, is_s, 2, 0, 0};
-        lv.o_proj = qmat{base + off.o_off, PDR, dq, is_s, 2, 0, 0};
-        lv.ffn_up = qmat{base + off.upgate_off, I, PD, is_s, 2, slice_rb, slice_bytes * 2};
-        lv.ffn_gate = qmat{base + off.upgate_off + slice_bytes, I, PD, is_s, 2, slice_rb, slice_bytes * 2};
-        lv.ffn_down = qmat{base + off.down_off, PDR, I, is_s, 2, 0, 0};
-    }
-
-    aie2_lm_head = qmat{aie2_lm_head_weights.data(), static_cast<int>(aie2_vocab_padded), PD, false, 2, 0, 0};
-    aie2_lm_head.is_signed = detect_q4_signed(aie2_lm_head, false);
-}
-
-buffer<bf16> gemma_text_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) {
-    using namespace flm::q4nx;
-    if (n <= 0) return buffer<bf16>();
-    if (static_cast<uint32_t>(current_context_length + n) > MAX_L) {
-        throw std::runtime_error("gemma_text_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
-    }
-    const int d = static_cast<int>(D);
-    const int pd = static_cast<int>(aie2_padded_d);
-    const int pdr = static_cast<int>(aie2_padded_d_rows);
-    const int dq = static_cast<int>(DQ);
-    const int dk = static_cast<int>(DK);
-    const int dh = static_cast<int>(DH);
-    const int I = static_cast<int>(INTERMEDIATE_SIZE);
-    const uint32_t nh = DQ / DH;
-    const uint32_t nkv = DK / DH;
-    const float eps = this->aie2_rms_eps;
-    const int pos0 = this->current_context_length;
-    const int half_dh = dh / 2;
-
-    auto ensure_cap = [](std::vector<uint16_t>& buf, size_t need) {
-        if (buf.size() < need) buf.resize(need);
-    };
-    auto& sc = this->aie2_scratch;
-    ensure_cap(sc.x_buf, static_cast<size_t>(n) * d);
-    ensure_cap(sc.h_pad, static_cast<size_t>(n) * pd);
-    ensure_cap(sc.mix_buf, static_cast<size_t>(n) * pdr);
-    ensure_cap(sc.q, static_cast<size_t>(n) * dq);
-    ensure_cap(sc.k, static_cast<size_t>(n) * dk);
-    ensure_cap(sc.v, static_cast<size_t>(n) * dk);
-    ensure_cap(sc.attn_o, static_cast<size_t>(n) * dq);
-    ensure_cap(sc.up_buf, static_cast<size_t>(n) * I);
-    ensure_cap(sc.gate_buf, static_cast<size_t>(n) * I);
-
-    if (this->aie2_mapped_embedding.valid()) {
-        this->aie2_mapped_embedding.prefetch_tokens(ids, static_cast<size_t>(n));
-    }
-    for (int t = 0; t < n; t++) {
-        if (ids[t] < 0 || static_cast<uint32_t>(ids[t]) >= aie2_vocab_size) {
-            throw std::runtime_error("gemma_text_npu: token id out of range");
-        }
-        if (this->aie2_mapped_embedding.valid()) {
-            this->aie2_mapped_embedding.lookup(ids[t], &sc.x_buf[static_cast<size_t>(t) * d]);
-        } else {
-            buffer<bf16> row(reinterpret_cast<bf16*>(&sc.x_buf[static_cast<size_t>(t) * d]), static_cast<size_t>(d));
-            this->embedding->forward(ids[t], row);
-        }
-    }
-
-    const auto& off = this->aie2_offsets;
-    for (uint32_t li = 0; li < num_hidden_layers; li++) {
-        const auto& lv = aie2_layers[li];
-        const auto& pbo = aie2_proj_bos[li];
-        const uint16_t* rms_base = u16p(rms_weights[li].data());
-        const uint16_t* rms_pre_attn = rms_base + static_cast<size_t>(0) * d;
-        const uint16_t* rms_post_attn = rms_base + static_cast<size_t>(1) * d;
-        const uint16_t* rms_pre_mlp = rms_base + static_cast<size_t>(2) * d;
-        const uint16_t* rms_post_mlp = rms_base + static_cast<size_t>(3) * d;
-        const uint16_t* q_norm_w = u16p(rope_rms_weights[li].data()) + dh;
-        const uint16_t* k_norm_w = u16p(rope_rms_weights[li].data()) + 2 * dh;
-        const bool sliding = is_sliding_window(static_cast<int>(li));
-
-        #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-        for (int t = 0; t < n; t++) {
-            uint16_t* dst = &sc.h_pad[static_cast<size_t>(t) * pd];
-            rms_norm_vec(dst, &sc.x_buf[static_cast<size_t>(t) * d], rms_pre_attn, d, eps);
-            if (pd > d) {
-                std::memset(dst + d, 0, static_cast<size_t>(pd - d) * sizeof(uint16_t));
-            }
-        }
-
-        aie2_runner->linear_bo(sc.q.data(), dq, lv.q_proj, pbo, off.q_off, sc.h_pad.data(), pd, n, "q_proj");
-        aie2_runner->linear_bo(sc.k.data(), dk, lv.k_proj, pbo, off.k_off, sc.h_pad.data(), pd, n, "k_proj");
-        aie2_runner->linear_bo(sc.v.data(), dk, lv.v_proj, pbo, off.v_off, sc.h_pad.data(), pd, n, "v_proj");
-
-        const f32* freq = sliding ? this->inv_freq_local : this->inv_freq;
-        #pragma omp parallel if(n >= 4) num_threads(host_threads())
-        {
-            float cos_stack[256];
-            float sin_stack[256];
-            std::vector<float> cos_dyn;
-            std::vector<float> sin_dyn;
-            float* cosv = cos_stack;
-            float* sinv = sin_stack;
-            if (half_dh > 256) {
-                cos_dyn.resize(static_cast<size_t>(half_dh));
-                sin_dyn.resize(static_cast<size_t>(half_dh));
-                cosv = cos_dyn.data();
-                sinv = sin_dyn.data();
-            }
-            #pragma omp for schedule(static)
-            for (int t = 0; t < n; t++) {
-                const int pos = pos0 + t;
-                for (int j = 0; j < half_dh; j++) {
-                    cosv[j] = std::cos(freq[j] * pos);
-                    sinv[j] = std::sin(freq[j] * pos);
-                }
-                for (uint32_t hd = 0; hd < nh; hd++) {
-                    uint16_t* qh = &sc.q[static_cast<size_t>(t) * dq + static_cast<size_t>(hd) * dh];
-                    rms_norm_vec(qh, qh, q_norm_w, dh, eps);
-                    rope_head(qh, cosv, sinv, dh);
-                }
-                for (uint32_t kh = 0; kh < nkv; kh++) {
-                    uint16_t* kk = &sc.k[static_cast<size_t>(t) * dk + static_cast<size_t>(kh) * dh];
-                    rms_norm_vec(kk, kk, k_norm_w, dh, eps);
-                    rope_head(kk, cosv, sinv, dh);
-                }
-            }
-        }
-
-        uint16_t* kv = u16p(kv_caches[li].data());
-        if (sliding) {
-            uint16_t* rk = kv + sliding_K_offset;
-            uint16_t* rv = kv + sliding_V_offset;
-            if (n == 1) {
-                const int slot = pos0 % SLIDING_WINDOW;
-                std::memcpy(rk + static_cast<size_t>(slot) * dk, sc.k.data(), static_cast<size_t>(dk) * sizeof(uint16_t));
-                std::memcpy(rv + static_cast<size_t>(slot) * dk, sc.v.data(), static_cast<size_t>(dk) * sizeof(uint16_t));
-                gqa_attention_linear_host(sc.attn_o.data(), sc.q.data(), rk, rv, 1, pos0, nh, nkv, DH,
-                                          this->aie2_attn_scale, SLIDING_WINDOW);
-            } else {
-                // Attend against untouched ring slots (< pos0) plus in-flight chunk K/V (>= pos0)
-                // before writing the chunk into the circular ring, avoiding wrap-around clobber.
-                gqa_attention_sliding_prefill_host(sc.attn_o.data(), sc.q.data(), rk, rv,
-                                                   sc.k.data(), sc.v.data(), n, pos0, nh, nkv, DH,
-                                                   this->aie2_attn_scale, SLIDING_WINDOW);
-                for (int t = 0; t < n; t++) {
-                    const int slot = (pos0 + t) % SLIDING_WINDOW;
-                    std::memcpy(rk + static_cast<size_t>(slot) * dk, &sc.k[static_cast<size_t>(t) * dk], static_cast<size_t>(dk) * sizeof(uint16_t));
-                    std::memcpy(rv + static_cast<size_t>(slot) * dk, &sc.v[static_cast<size_t>(t) * dk], static_cast<size_t>(dk) * sizeof(uint16_t));
-                }
-            }
-        } else {
-            uint16_t* gk = kv + K_offset;
-            uint16_t* gv = kv + V_offset;
-            std::memcpy(gk + static_cast<size_t>(pos0) * dk, sc.k.data(), static_cast<size_t>(n) * dk * sizeof(uint16_t));
-            std::memcpy(gv + static_cast<size_t>(pos0) * dk, sc.v.data(), static_cast<size_t>(n) * dk * sizeof(uint16_t));
-            gqa_attention_linear_host(sc.attn_o.data(), sc.q.data(), gk, gv, n, pos0, nh, nkv, DH,
-                                      this->aie2_attn_scale, 0);
-        }
-
-        aie2_runner->linear_bo(sc.mix_buf.data(), pdr, lv.o_proj, pbo, off.o_off, sc.attn_o.data(), dq, n, "o_proj");
-        #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-        for (int t = 0; t < n; t++) {
-            uint16_t* mrow = &sc.mix_buf[static_cast<size_t>(t) * pdr];
-            rms_norm_vec(mrow, mrow, rms_post_attn, d, eps);
-            residual_add(&sc.x_buf[static_cast<size_t>(t) * d], mrow, static_cast<size_t>(d));
-            uint16_t* dst = &sc.h_pad[static_cast<size_t>(t) * pd];
-            rms_norm_vec(dst, &sc.x_buf[static_cast<size_t>(t) * d], rms_pre_mlp, d, eps);
-            if (pd > d) {
-                std::memset(dst + d, 0, static_cast<size_t>(pd - d) * sizeof(uint16_t));
-            }
-        }
-
-        aie2_runner->linear_geglu_bo(sc.gate_buf.data(), sc.up_buf.data(), lv.ffn_up, lv.ffn_gate,
-                                     pbo, off.upgate_off, AIE2_UP_GATE_SLICE, sc.h_pad.data(), pd, I, n);
-        aie2_runner->linear_bo(sc.mix_buf.data(), pdr, lv.ffn_down, pbo, off.down_off, sc.gate_buf.data(), I, n, "ffn_down");
-        #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-        for (int t = 0; t < n; t++) {
-            uint16_t* mrow = &sc.mix_buf[static_cast<size_t>(t) * pdr];
-            rms_norm_vec(mrow, mrow, rms_post_mlp, d, eps);
-            residual_add(&sc.x_buf[static_cast<size_t>(t) * d], mrow, static_cast<size_t>(d));
-        }
-    }
-
-    current_context_length += n;
-    dirty_rows = std::max(dirty_rows, static_cast<size_t>(current_context_length));
-    if (!want_logits) return buffer<bf16>();
-
-    ensure_cap(sc.last_pad, static_cast<size_t>(pd));
-    rms_norm_vec(sc.last_pad.data(), &sc.x_buf[static_cast<size_t>(n - 1) * d], u16p(final_rms_weight.data()), d, eps);
-    if (pd > d) {
-        std::memset(sc.last_pad.data() + d, 0, static_cast<size_t>(pd - d) * sizeof(uint16_t));
-    }
-    aie2_runner->linear_vec_bo(u16p(aie2_logits_buf.data()), aie2_lm_head, aie2_lm_head_bo, 0, sc.last_pad.data(), "lm_head");
-    return logits_temp;
-}
-
-buffer<bf16> gemma_text_npu::Impl::_aie2_prefill(std::vector<int>& ids) {
-    if (ids.empty()) return logits_temp;
-    aie2_runner->begin_prefill();
-    constexpr int CHUNK = 256;
-    const int total = static_cast<int>(ids.size());
-    for (int begin = 0; begin < total; begin += CHUNK) {
-        const int n = std::min(CHUNK, total - begin);
-        const bool last = (begin + n == total);
-        (void)_aie2_run(ids.data() + begin, n, last);
-    }
-    aie2_runner->end_prefill(total, "gemma_text");
-    return logits_temp;
-}
-
 void gemma_text_npu::Impl::load_weights(Q4NX& q4nx){
-    if (this->is_aie2) {
-        const std::string q4nx_path = utils::path_join(this->config.model_path, "model.q4nx");
-        flm::q4nx::MappedQ4nxReader reader;
-        const bool use_mmap = reader.open(q4nx_path);
-
-        bool emb_mapped = false;
-        if (use_mmap) {
-            emb_mapped = reader.open_embedding("model.embed_tokens.weight",
-                static_cast<int>(aie2_vocab_size), static_cast<int>(D), this->aie2_mapped_embedding);
-        } else if (q4nx.has_tensor("model.embed_tokens.weight")) {
-            const auto meta = q4nx.get_tensor_metadata("model.embed_tokens.weight");
-            const size_t expected = static_cast<size_t>(aie2_vocab_size) * static_cast<size_t>(D) * sizeof(uint16_t);
-            if (meta.dtype == "BF16" && meta.offsets.size() >= 2 &&
-                meta.offsets[1] >= meta.offsets[0] && (meta.offsets[1] - meta.offsets[0]) == expected) {
-                emb_mapped = this->aie2_mapped_embedding.open(
-                    q4nx_path, meta.offsets[0], static_cast<int>(aie2_vocab_size), static_cast<int>(D));
-            }
-        }
-        if (!emb_mapped) {
-            this->embedding = std::make_unique<Embedding>(aie2_vocab_size, D);
-            this->embedding->init_weights(&q4nx, "model.embed_tokens");
-        }
-
-        const int d = static_cast<int>(D);
-        const int pd = static_cast<int>(aie2_padded_d);
-        const int pdr = static_cast<int>(aie2_padded_d_rows);
-        const int dq = static_cast<int>(DQ);
-        const int dk = static_cast<int>(DK);
-        const int dv = static_cast<int>(DV);
-        const int I = static_cast<int>(INTERMEDIATE_SIZE);
-        const int nthreads = flm::q4nx::host_threads();
-
-        auto expected_16x128_bytes = [](int rows, int cols) -> size_t {
-            return static_cast<size_t>(rows / flm::q4nx::QB16x128_ROWS) *
-                   static_cast<size_t>(cols / flm::q4nx::QB16x128_COLS) *
-                   static_cast<size_t>(flm::q4nx::QB16x128_BYTES);
-        };
-
-        auto repack_lm_head_parallel = [&](const uint8_t* src, size_t src_bytes) -> bool {
-            const size_t want = expected_16x128_bytes(static_cast<int>(aie2_vocab_size), d);
-            if (!src || src_bytes != want) return false;
-            constexpr int CHUNK_ROWS = 2048;
-            const int total_rows = static_cast<int>(aie2_vocab_padded);
-            const int src_rows_total = static_cast<int>(aie2_vocab_size);
-            const int chunks = (total_rows + CHUNK_ROWS - 1) / CHUNK_ROWS;
-            const size_t src_row16_bytes = static_cast<size_t>(d / flm::q4nx::QB16x128_COLS) * flm::q4nx::QB16x128_BYTES;
-            const size_t dst_row32_bytes = static_cast<size_t>(pd / flm::q4nx::QB_COLS) * flm::q4nx::QB_BYTES;
-            std::atomic<bool> ok{true};
-            #pragma omp parallel for num_threads(nthreads) schedule(static)
-            for (int c = 0; c < chunks; c++) {
-                const int r0 = c * CHUNK_ROWS;
-                const int dst_rows = std::min(CHUNK_ROWS, total_rows - r0);
-                const int src_rows = std::max(0, std::min(dst_rows, src_rows_total - r0));
-                uint8_t* dst_p = this->aie2_lm_head_weights.data() + static_cast<size_t>(r0 / flm::q4nx::QB_ROWS) * dst_row32_bytes;
-                if (src_rows == 0) {
-                    std::memset(dst_p, 0, static_cast<size_t>(dst_rows / flm::q4nx::QB_ROWS) * dst_row32_bytes);
-                } else {
-                    const uint8_t* src_p = src + static_cast<size_t>(r0 / flm::q4nx::QB16x128_ROWS) * src_row16_bytes;
-                    if (!flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(dst_p, src_p, src_rows, d, dst_rows, pd)) {
-                        ok.store(false, std::memory_order_relaxed);
-                    }
-                }
-            }
-            return ok.load(std::memory_order_relaxed);
-        };
-
-        bool head_loaded = false;
-        if (use_mmap) {
-            const auto* s_norm = reader.view("model.norm.weight");
-            const auto* s_lm = reader.view("lm_head.weight");
-            if (s_norm && s_norm->dtype == "BF16" && s_norm->byte_size == static_cast<size_t>(d) * sizeof(bf16) &&
-                s_lm && repack_lm_head_parallel(s_lm->data, s_lm->byte_size)) {
-                std::memcpy(this->final_rms_weight.data(), s_norm->data, s_norm->byte_size);
-                head_loaded = true;
-            }
-        }
-        if (!head_loaded) {
-            q4nx.load_weights(this->final_rms_weight, "model.norm.weight");
-            buffer<u8> w_lm;
-            q4nx.load_weights(w_lm, "lm_head.weight");
-            if (!repack_lm_head_parallel(w_lm.data(), w_lm.size())) {
-                throw std::runtime_error("gemma_text_npu: failed to repack lm_head.weight for AIE2");
-            }
-        }
-        if (this->aie2_lm_head_bo.valid()) {
-            this->aie2_lm_head_bo.sync_to_device();
-        }
-
-        const auto& off = this->aie2_offsets;
-        std::vector<uint8_t> layer_loaded(num_hidden_layers, 0);
-        if (use_mmap) {
-            #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
-            for (int li = 0; li < static_cast<int>(num_hidden_layers); li++) {
-                const std::string pfx = "model.layers." + std::to_string(li) + ".";
-                u8* base = this->proj_weights[li].data();
-                auto load_q = [&](const std::string& name, size_t dst_off, int sr, int sc, int dr, int dc) -> bool {
-                    const auto* s = reader.view(name);
-                    if (!s || s->byte_size != expected_16x128_bytes(sr, sc)) return false;
-                    return flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + dst_off, s->data, sr, sc, dr, dc);
-                };
-                auto load_bf16 = [&](const std::string& name, bf16* dst, size_t count) -> bool {
-                    const auto* s = reader.view(name);
-                    const size_t bytes = count * sizeof(bf16);
-                    if (!s || s->dtype != "BF16" || s->byte_size != bytes) return false;
-                    std::memcpy(dst, s->data, bytes);
-                    return true;
-                };
-                const auto* s_up = reader.view(pfx + "mlp.up_proj.weight");
-                const auto* s_gate = reader.view(pfx + "mlp.gate_proj.weight");
-                const size_t want_ug = expected_16x128_bytes(I, d);
-                const bool ug_ok = s_up && s_gate && s_up->byte_size == want_ug && s_gate->byte_size == want_ug &&
-                    flm::q4nx::repack_q4nx_16x128_up_gate_vblocks2(
-                        base + off.upgate_off, s_up->data, s_gate->data, I, d, pd, AIE2_UP_GATE_SLICE);
-
-                bf16* rms_ptr = this->rms_weights[li].data();
-                bf16* rr_ptr = this->rope_rms_weights[li].data();
-                if (ug_ok &&
-                    load_q(pfx + "self_attn.q_proj.weight", off.q_off, dq, d, dq, pd) &&
-                    load_q(pfx + "self_attn.k_proj.weight", off.k_off, dk, d, dk, pd) &&
-                    load_q(pfx + "self_attn.v_proj.weight", off.v_off, dv, d, dv, pd) &&
-                    load_q(pfx + "self_attn.o_proj.weight", off.o_off, d, dq, pdr, dq) &&
-                    load_q(pfx + "mlp.down_proj.weight", off.down_off, d, I, pdr, I) &&
-                    load_bf16(pfx + "input_layernorm.weight", rms_ptr + 0 * d, d) &&
-                    load_bf16(pfx + "post_attention_layernorm.weight", rms_ptr + 1 * d, d) &&
-                    load_bf16(pfx + "pre_feedforward_layernorm.weight", rms_ptr + 2 * d, d) &&
-                    load_bf16(pfx + "post_feedforward_layernorm.weight", rms_ptr + 3 * d, d) &&
-                    load_bf16(pfx + "self_attn.q_norm.weight", rr_ptr + DH, DH) &&
-                    load_bf16(pfx + "self_attn.k_norm.weight", rr_ptr + 2 * DH, DH)) {
-                    layer_loaded[li] = 1;
-                }
-            }
-        }
-        reader.close();
-
-        for (uint32_t li = 0; li < num_hidden_layers; li++) {
-            if (!layer_loaded[li]) {
-                const std::string pfx = "model.layers." + std::to_string(li) + ".";
-                u8* base = this->proj_weights[li].data();
-                buffer<u8> wq, wk, wv, wo, wup, wgate, wdown;
-                q4nx.load_weights(wq, pfx + "self_attn.q_proj.weight");
-                q4nx.load_weights(wk, pfx + "self_attn.k_proj.weight");
-                q4nx.load_weights(wv, pfx + "self_attn.v_proj.weight");
-                q4nx.load_weights(wo, pfx + "self_attn.o_proj.weight");
-                q4nx.load_weights(wup, pfx + "mlp.up_proj.weight");
-                q4nx.load_weights(wgate, pfx + "mlp.gate_proj.weight");
-                q4nx.load_weights(wdown, pfx + "mlp.down_proj.weight");
-                if (!flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.q_off, wq.data(), dq, d, dq, pd) ||
-                    !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.k_off, wk.data(), dk, d, dk, pd) ||
-                    !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.v_off, wv.data(), dv, d, dv, pd) ||
-                    !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.o_off, wo.data(), d, dq, pdr, dq) ||
-                    !flm::q4nx::repack_q4nx_16x128_up_gate_vblocks2(base + off.upgate_off, wup.data(), wgate.data(), I, d, pd, AIE2_UP_GATE_SLICE) ||
-                    !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.down_off, wdown.data(), d, I, pdr, I)) {
-                    throw std::runtime_error("gemma_text_npu: failed to repack layer " + std::to_string(li) + " weights for AIE2");
-                }
-                buffer<bf16> w_pre, w_post, w_pre_mlp, w_post_mlp, w_qn, w_kn;
-                q4nx.load_weights(w_pre, pfx + "input_layernorm.weight");
-                q4nx.load_weights(w_post, pfx + "post_attention_layernorm.weight");
-                q4nx.load_weights(w_pre_mlp, pfx + "pre_feedforward_layernorm.weight");
-                q4nx.load_weights(w_post_mlp, pfx + "post_feedforward_layernorm.weight");
-                q4nx.load_weights(w_qn, pfx + "self_attn.q_norm.weight");
-                q4nx.load_weights(w_kn, pfx + "self_attn.k_norm.weight");
-                bf16* rms_ptr = this->rms_weights[li].data();
-                std::memcpy(rms_ptr + 0 * d, w_pre.data(), static_cast<size_t>(d) * sizeof(bf16));
-                std::memcpy(rms_ptr + 1 * d, w_post.data(), static_cast<size_t>(d) * sizeof(bf16));
-                std::memcpy(rms_ptr + 2 * d, w_pre_mlp.data(), static_cast<size_t>(d) * sizeof(bf16));
-                std::memcpy(rms_ptr + 3 * d, w_post_mlp.data(), static_cast<size_t>(d) * sizeof(bf16));
-                bf16* rr_ptr = this->rope_rms_weights[li].data();
-                std::memcpy(rr_ptr + DH, w_qn.data(), static_cast<size_t>(DH) * sizeof(bf16));
-                std::memcpy(rr_ptr + 2 * DH, w_kn.data(), static_cast<size_t>(DH) * sizeof(bf16));
-            }
-            if (li < this->aie2_proj_bos.size() && this->aie2_proj_bos[li].valid()) {
-                this->aie2_proj_bos[li].sync_to_device();
-            }
-        }
-        this->_aie2_build_views();
-        this->clear_context();
-        return;
-    }
-
+    if (this->aie2) { this->_aie2_load_weights(q4nx); return; }
     // read qkv weights
     uint32_t PADDED_D = (D + 255) / 256 * 256;
     this->embedding->init_weights(&q4nx, "model.embed_tokens");
@@ -764,9 +278,7 @@ void gemma_text_npu::Impl::_set_rope_rms_weights(int idx){
 void gemma_text_npu::Impl::set_context_length(int L){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
-    if (this->is_aie2) {
-        return;
-    }
+    if (this->aie2) return;
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, false);
     this->sequence->gen_layer_seq(this->sliding_layer.seq(), L + 1, true);
 
@@ -787,9 +299,7 @@ void gemma_text_npu::Impl::set_context_length(int L){
 }
 
 buffer<bf16> gemma_text_npu::Impl::forward(int ids){
-    if (this->is_aie2) {
-        return this->_aie2_run(&ids, 1, true);
-    }
+    if (this->aie2) return this->_aie2_run(&ids, 1, true);
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -818,9 +328,7 @@ buffer<bf16> gemma_text_npu::Impl::forward(int ids){
     return logits;
 }
 buffer<bf16> gemma_text_npu::Impl::prefill(std::vector<int>& ids, void* payload){
-    if (this->is_aie2) {
-        return this->_aie2_prefill(ids);
-    }
+    if (this->aie2) return this->_aie2_prefill(ids);
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -1072,20 +580,21 @@ buffer<bf16> gemma_text_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
 }
 
 buffer<bf16> gemma_text_npu::Impl::get_k_cache(int layer_idx, int idx){
+    if (this->aie2) return this->_aie2_get_k_cache(layer_idx, idx);
     buffer<bf16> k_cache(DK);
     if (is_sliding_window(layer_idx)){
         if (idx < this->current_context_length - SLIDING_WINDOW){
             header_print("warning", "Out of sliding window range!");
             k_cache.memset((bf16)0.0f);
         }
-        if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
+        this->kv_caches[layer_idx].sync_from_device();
         bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
         uint32_t read_ptr = idx % SLIDING_WINDOW;
         uint32_t offset = read_ptr * DK;
         memcpy(static_cast<void*>(k_cache.data()), static_cast<void*>(k_cache_ptr + offset), DK * sizeof(bf16));
     }
     else{
-        if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
+        this->kv_caches[layer_idx].sync_from_device();
         bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
         uint32_t offset = idx * DK;
         memcpy(static_cast<void*>(k_cache.data()), static_cast<void*>(k_cache_ptr + offset), DK * sizeof(bf16));
@@ -1094,13 +603,14 @@ buffer<bf16> gemma_text_npu::Impl::get_k_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> gemma_text_npu::Impl::get_v_cache(int layer_idx, int idx){
+    if (this->aie2) return this->_aie2_get_v_cache(layer_idx, idx);
     buffer<bf16> v_cache(DV);
     if (is_sliding_window(layer_idx)){
         if (idx < this->current_context_length - SLIDING_WINDOW){
             header_print("warning", "Out of sliding window range!");
             v_cache.memset((bf16)0.0f);
         }
-        if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
+        this->kv_caches[layer_idx].sync_from_device();
         bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
         uint32_t read_ptr = idx % SLIDING_WINDOW;
         uint32_t offset = read_ptr * DV;
@@ -1108,23 +618,16 @@ buffer<bf16> gemma_text_npu::Impl::get_v_cache(int layer_idx, int idx){
         memcpy(static_cast<void*>(v_cache.data()), static_cast<void*>(v_cache_ptr + offset + v_offset), DV * sizeof(bf16));
     }
     else{
-        if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
+        this->kv_caches[layer_idx].sync_from_device();
         bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
-        size_t offset = static_cast<size_t>(idx) * DV;
+        uint32_t offset = idx * DH;
         memcpy(static_cast<void*>(v_cache.data()), static_cast<void*>(v_cache_ptr + offset + V_offset), DV * sizeof(bf16));
     }
     return v_cache;
 }
 
 buffer<bf16> gemma_text_npu::Impl::get_logits(buffer<bf16>& x){
-    if (this->is_aie2) {
-        std::vector<uint16_t> last_pad(this->aie2_padded_d, 0);
-        flm::q4nx::rms_norm_vec(last_pad.data(), flm::q4nx::u16p(x.data()),
-                                flm::q4nx::u16p(final_rms_weight.data()), static_cast<int>(D), this->aie2_rms_eps);
-        this->aie2_runner->linear_vec_bo(flm::q4nx::u16p(aie2_logits_buf.data()),
-                                         aie2_lm_head, aie2_lm_head_bo, 0, last_pad.data(), "lm_head");
-        return this->logits_temp;
-    }
+    if (this->aie2) return this->_aie2_get_logits(x);
     this->x_lm_head_exposed.sync_from_device();
     this->_rms_norm(this->x_lm_head_exposed, x, this->final_rms_weight);
     this->lm_head->execute();
@@ -1407,15 +910,14 @@ void gemma_text_npu::Impl::_gelu(buffer<bf16>& dest, buffer<bf16>& up_gate, int 
 }
 
 void gemma_text_npu::Impl::clear_context(){
+    if (this->aie2) { this->_aie2_clear_context(); return; }
     this->set_context_length(0);
     for (int i = 0; i < this->num_hidden_layers; i++){
         this->kv_caches[i].memset((bf16)0);
-        if (!this->is_aie2) this->kv_caches[i].sync_to_device();
+        this->kv_caches[i].sync_to_device();
     }
-    if (!this->is_aie2) {
-        this->sliding_temp_cache.memset((bf16)0);
-        this->sliding_temp_cache.sync_to_device();
-    }
+    this->sliding_temp_cache.memset((bf16)0);
+    this->sliding_temp_cache.sync_to_device();
     this->temp_dirty = false;
     this->dirty_rows = 0;
 }
@@ -1445,13 +947,12 @@ std::unique_ptr<hybrid_engine_state> gemma_text_npu::Impl::new_state(){
 
 int gemma_text_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
-    const int length = this->is_aie2
-        ? flm::q4nx::host_kv_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask)
-        : kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask);
+    if (this->aie2) return this->_aie2_read_state(state, kv_from);
+    const int length = kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, -1, &attn_mask);
     if (length < 0) return -1;
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) continue;
-        if (!this->is_aie2) this->kv_caches[i].sync_from_device();
+        this->kv_caches[i].sync_from_device();
         state.state[i] = buffer<bf16>(this->kv_caches[i].size());
         memcpy(static_cast<void*>(state.state[i].data()), static_cast<void*>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
     }
@@ -1459,22 +960,18 @@ int gemma_text_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
 }
 
 int gemma_text_npu::Impl::write_state_kv(const hybrid_engine_state& state){
-    return this->is_aie2
-        ? flm::q4nx::host_kv_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask)
-        : kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask);
+    if (this->aie2) return this->_aie2_write_state_kv(state);
+    return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask);
 }
 
 int gemma_text_npu::Impl::write_state(const hybrid_engine_state& state){
+    if (this->aie2) return this->_aie2_write_state(state);
     // check the rings before anything is written
     bool ok = state.state.size() == this->kv_caches.size();
     for (size_t i = 0; ok && i < kv_caches.size(); i++){
         if (!attn_mask[i] && state.state[i].size() != this->kv_caches[i].size()) ok = false;
     }
-    const int length = ok
-        ? (this->is_aie2
-            ? flm::q4nx::host_kv_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask)
-            : kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask))
-        : -1;
+    const int length = ok ? kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L, &attn_mask) : -1;
     if (length < 0){
         header_print_r("FLM", "No valid state to write");
         return -1;
@@ -1482,16 +979,12 @@ int gemma_text_npu::Impl::write_state(const hybrid_engine_state& state){
     header_print_r("FLM", "Writing state at context length " + std::to_string(length));
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) continue;
-        if (!this->is_aie2) this->kv_caches[i].sync_from_device();
+        this->kv_caches[i].sync_from_device();
         memcpy(static_cast<void*>(this->kv_caches[i].data()), static_cast<const void*>(state.state[i].data()), this->kv_caches[i].size() * sizeof(bf16));
-        if (!this->is_aie2) this->kv_caches[i].sync_to_device();
+        this->kv_caches[i].sync_to_device();
     }
     // rows past the length hold what the requests since the state was read left there: put back the zeros of a fresh engine
-    if (this->is_aie2) {
-        flm::q4nx::host_kv_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
-    } else {
-        kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
-    }
+    kv_rows_zero(this->kv_caches, kv_layout(), static_cast<size_t>(length), this->dirty_rows, &attn_mask);
     this->dirty_rows = static_cast<size_t>(length);
     this->set_context_length(length);
     return length;
@@ -1502,27 +995,27 @@ int gemma_text_npu::Impl::get_current_context_length(){
 }
 
 void gemma_text_npu::Impl::_allocate_checkpoint_buffers(){
+    if (this->aie2) { this->_aie2_allocate_checkpoint_buffers(); return; }
     this->kv_checkpoint.clear();
     this->kv_checkpoint.resize(num_hidden_layers);
     for (int i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
-            this->kv_checkpoint[i] = this->is_aie2
-                ? buffer<bf16>(this->kv_caches[i].size())
-                : layer.create_bo_buffer<bf16>(this->kv_caches[i].size());
+            this->kv_checkpoint[i] = layer.create_bo_buffer<bf16>(this->kv_caches[i].size());
         }
     }
 }
 
 int gemma_text_npu::Impl::checkpoint(){
+    if (this->aie2) return this->_aie2_checkpoint();
     header_print_r("FLM", "Creating checkpoint at context length " + std::to_string(this->current_context_length));
     if (!is_checkpoint_valid) {
         _allocate_checkpoint_buffers();
     } // lazy allocation of checkpoint buffers, only allocate when checkpoint is called for the first time
     for (int i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
-            if (!this->is_aie2) this->kv_caches[i].sync_from_device();
+            this->kv_caches[i].sync_from_device();
             memcpy(static_cast<void*>(this->kv_checkpoint[i].data()), static_cast<void*>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
-            if (!this->is_aie2) this->kv_caches[i].sync_to_device();
+            this->kv_caches[i].sync_to_device();
         }
     }
     is_checkpoint_valid = true;
@@ -1531,6 +1024,7 @@ int gemma_text_npu::Impl::checkpoint(){
 }
 
 int gemma_text_npu::Impl::restore(){
+    if (this->aie2) return this->_aie2_restore();
     if (!is_checkpoint_valid) {
         header_print("FLM", "No valid checkpoint found!");
         return -1;
@@ -1538,9 +1032,9 @@ int gemma_text_npu::Impl::restore(){
     header_print_r("FLM", "Restoring checkpoint at context length " + std::to_string(checkpoint_context_length));
     for (int i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
-            if (!this->is_aie2) this->kv_caches[i].sync_from_device();
+            this->kv_caches[i].sync_from_device();
             memcpy(static_cast<void*>(this->kv_caches[i].data()), static_cast<void*>(this->kv_checkpoint[i].data()), this->kv_caches[i].size() * sizeof(bf16));
-            if (!this->is_aie2) this->kv_caches[i].sync_to_device();
+            this->kv_caches[i].sync_to_device();
         }
     }
     this->set_context_length(checkpoint_context_length); // regenerate sequence
@@ -1552,30 +1046,9 @@ void gemma_text_npu::Impl::update_max_length(uint32_t MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
 	}
+    if (this->aie2) { this->_aie2_update_max_length(MAX_L); return; }
     this->MAX_L = MAX_L;
     size_t kv_cache_size = (size_t)MAX_L * DK * 2;   // DK == num_key_value_heads * head_dim
-    if (this->is_aie2) {
-        const size_t old_v_off = this->V_offset;
-        this->K_offset = 0;
-        this->V_offset = static_cast<size_t>(MAX_L) * DK;
-        for (uint32_t i = 0; i < num_hidden_layers; i++){
-            if (is_sliding_window(static_cast<int>(i))) continue;
-            buffer<bf16> next(kv_cache_size);
-            next.memset((bf16)0);
-            const size_t copy_elems = std::min(old_v_off, this->kv_caches[i].size() / 2);
-            if (copy_elems > 0) {
-                std::memcpy(static_cast<void*>(next.data()),
-                            static_cast<const void*>(this->kv_caches[i].data()),
-                            copy_elems * sizeof(bf16));
-                std::memcpy(static_cast<void*>(next.data() + this->V_offset),
-                            static_cast<const void*>(this->kv_caches[i].data() + old_v_off),
-                            copy_elems * sizeof(bf16));
-            }
-            this->kv_caches[i] = std::move(next);
-        }
-        this->set_context_length(this->current_context_length);
-        return;
-    }
     buffer<bf16> kv_cache_temp(this->kv_caches[0].size());
     size_t original_k_offset = this->K_offset;
     size_t original_v_offset = this->V_offset;
@@ -1618,22 +1091,12 @@ gemma_text_npu::Impl::~Impl(){
     this->lm_head.reset();
 }
 */
-namespace {
-std::mutex g_gemma_text_live_mtx;
-std::unordered_map<const void*, std::function<void()>> g_gemma_text_live_flushers;
-}
-
 // ===============================================
 // Externals for gemma_npu
 // ===============================================
 gemma_text_npu::gemma_text_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
-    std::lock_guard<std::mutex> lock(g_gemma_text_live_mtx);
-    g_gemma_text_live_flushers[this] = [impl = this->_impl]() {
-        if (impl && impl->aie2_runner) {
-            impl->aie2_runner->flush_profile();
-        }
-    };
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> gemma_text_npu::forward(int ids){
@@ -1707,19 +1170,7 @@ extern "C" const flm_state_api* gemma_text_npu_state_api(void* engine){
     return hybrid_state_api<gemma_text_npu>(engine);
 }
 
-extern "C" FLM_AIE2_EXPORT void gemma_text_npu_flush_profile(void* engine){
-    if (!engine) return;
-    std::lock_guard<std::mutex> lock(g_gemma_text_live_mtx);
-    auto it = g_gemma_text_live_flushers.find(engine);
-    if (it != g_gemma_text_live_flushers.end() && it->second) {
-        it->second();
-    }
-}
-
 gemma_text_npu::~gemma_text_npu(){
-    {
-        std::lock_guard<std::mutex> lock(g_gemma_text_live_mtx);
-        g_gemma_text_live_flushers.erase(this);
-    }
+    Impl::_aie2_unregister(this);
     delete this->_impl;
 }
