@@ -150,7 +150,8 @@ if(NOT WIN32 AND NOT FLM_USE_HRX
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/gemma_embedding/gemma_embedding.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/whisper_npu/whisper_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen2_npu/qwen2_npu.cpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/phi4_npu/phi4_npu.cpp")
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/phi4_npu/phi4_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/gemma_text_npu/gemma_text_npu.cpp")
     set(_flm_build_aie2_engines_default ON)
 endif()
 option(FLM_BUILD_AIE2_ENGINES "Build AIE2-capable engines from flm-dev-kit" ${_flm_build_aie2_engines_default})
@@ -622,6 +623,7 @@ if(FLM_BUILD_AIE2_ENGINES)
     flm_add_devkit_engine(whisper_npu)
     flm_add_devkit_engine(qwen2_npu)
     flm_add_devkit_engine(phi4_npu)
+    flm_add_devkit_engine(gemma_text_npu)
 endif()
 
 set(FLM_ENGINE_LINK_LIBS
@@ -964,7 +966,7 @@ else()
         install(TARGETS lfm3_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     endif()
     if(FLM_BUILD_AIE2_ENGINES)
-        foreach(_aie2_eng lfm2_npu llama_npu qwen3_npu gemma_embedding whisper_npu qwen2_npu phi4_npu)
+        foreach(_aie2_eng lfm2_npu llama_npu qwen3_npu gemma_embedding whisper_npu qwen2_npu phi4_npu gemma_text_npu)
             list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/lib${_aie2_eng}\\.so[^/]*$")
             set_target_properties(${_aie2_eng} PROPERTIES INSTALL_RPATH "${FLM_ENGINE_INSTALL_RPATH}")
             install(TARGETS ${_aie2_eng} LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
