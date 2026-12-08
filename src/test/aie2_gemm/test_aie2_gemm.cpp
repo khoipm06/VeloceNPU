@@ -251,6 +251,62 @@ void test_shipped_overlays_present() {
     }
 }
 
+void test_resolve_overlay_dir() {
+    const std::filesystem::path shipped(FLM_TEST_XCLBINS_AIE2_DIR);
+    const std::filesystem::path parent = shipped.parent_path();
+
+    // Direct exec_path containing xclbins_aie2.
+    check_true(std::filesystem::equivalent(resolve_overlay_dir(parent.string()), shipped),
+               "resolve_overlay_dir direct exec_path");
+
+#if !defined(_WIN32)
+    struct ScopedEnv {
+        const char* name;
+        bool had = false;
+        std::string old;
+        explicit ScopedEnv(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) {
+                had = true;
+                old = v;
+            }
+        }
+        ~ScopedEnv() {
+            if (had) setenv(name, old.c_str(), 1);
+            else unsetenv(name);
+        }
+    } restore_env("FLM_XCLBIN_PATH");
+
+    const auto empty_root = std::filesystem::temp_directory_path() / "flm_test_aie2_resolve_empty";
+    std::error_code ec;
+    std::filesystem::remove_all(empty_root, ec);
+    std::filesystem::create_directories(empty_root / "xclbins", ec);
+
+    // Direct FLM_XCLBIN_PATH pointing straight at xclbins_aie2 (with and without trailing slash).
+    setenv("FLM_XCLBIN_PATH", shipped.string().c_str(), 1);
+    check_true(std::filesystem::equivalent(resolve_overlay_dir(empty_root.string()), shipped),
+               "resolve_overlay_dir FLM_XCLBIN_PATH direct xclbins_aie2");
+
+    const std::string with_slash = shipped.string() + "/";
+    setenv("FLM_XCLBIN_PATH", with_slash.c_str(), 1);
+    check_true(std::filesystem::equivalent(resolve_overlay_dir(empty_root.string()), shipped),
+               "resolve_overlay_dir FLM_XCLBIN_PATH trailing slash");
+
+    // Parent FLM_XCLBIN_PATH containing xclbins_aie2.
+    setenv("FLM_XCLBIN_PATH", parent.string().c_str(), 1);
+    check_true(std::filesystem::equivalent(resolve_overlay_dir(empty_root.string()), shipped),
+               "resolve_overlay_dir FLM_XCLBIN_PATH parent");
+
+    // Unset FLM_XCLBIN_PATH on an unrelated exec_path lacking xclbins_aie2 returns direct fallback
+    // (or exe-relative xclbins_aie2 if staged beside the test binary).
+    unsetenv("FLM_XCLBIN_PATH");
+    const std::string fallback = resolve_overlay_dir(empty_root.string());
+    check_true(!fallback.empty() && std::filesystem::path(fallback).filename() == "xclbins_aie2",
+               "resolve_overlay_dir fallback ends in xclbins_aie2");
+
+    std::filesystem::remove_all(empty_root, ec);
+#endif
+}
+
 #if FLM_AIE2_HAS_XRT
 int64_t read_npu_active_ms() {
     std::ifstream f("/sys/class/accel/accel0/device/power/runtime_active_time");
@@ -505,6 +561,7 @@ int main() {
     test_tile_planner();
     test_bf16_conversion_and_accum();
     test_shipped_overlays_present();
+    test_resolve_overlay_dir();
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();
 #endif

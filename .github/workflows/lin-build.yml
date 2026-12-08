@@ -216,8 +216,11 @@ jobs:
             include/ \
             share/ \
             xclbins/ \
+            xclbins_aie2/ \
             model_list.json \
+            model_list_aie2.json \
             model_info.json \
+            model_info_aie2.json \
             LICENSE_RUNTIME.txt \
             LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
