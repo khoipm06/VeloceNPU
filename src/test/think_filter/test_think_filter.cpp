@@ -246,13 +246,22 @@ void test_chat_format_prefill_integration() {
 }
 
 void test_scoped_sigint_cancel() {
-    ScopedSigintCancel guard;
-    check_true(!guard.cancelled(), "sigint_initially_false");
-    auto cb = guard.callback();
-    check_true(!cb(), "sigint_cb_initially_false");
-    std::raise(SIGINT);
-    check_true(guard.cancelled(), "sigint_sets_cancelled");
-    check_true(cb(), "sigint_cb_reflects_cancelled");
+    {
+        ScopedSigintCancel guard;
+        check_true(!guard.cancelled(), "sigint_initially_false");
+        auto cb = guard.callback();
+        check_true(!cb(), "sigint_cb_initially_false");
+        std::raise(SIGINT);
+        check_true(guard.cancelled(), "sigint_sets_cancelled");
+        check_true(cb(), "sigint_cb_reflects_cancelled");
+    }
+    // Consecutive turn after a cancelled turn must start clean and cancel again on a second SIGINT.
+    {
+        ScopedSigintCancel guard2;
+        check_true(!guard2.cancelled(), "sigint_second_turn_starts_clean");
+        std::raise(SIGINT);
+        check_true(guard2.cancelled(), "sigint_second_turn_cancels");
+    }
 }
 
 } // namespace

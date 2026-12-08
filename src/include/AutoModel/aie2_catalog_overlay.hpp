@@ -104,9 +104,11 @@ inline bool apply_aie2_catalog_overlay_doc(nlohmann::json& config,
         add_it != overlay.end() && add_it->is_object()) {
         for (const auto& [family, sizes] : add_it->items()) {
             if (!sizes.is_object()) continue;
+            if (!models.contains(family) || !models[family].is_object()) {
+                models[family] = nlohmann::json::object();
+            }
             for (const auto& [size, entry] : sizes.items()) {
-                if (!models.contains(family) || !models[family].is_object() ||
-                    !models[family].contains(size)) {
+                if (!models[family].contains(size)) {
                     models[family][size] = entry;
                 }
             }

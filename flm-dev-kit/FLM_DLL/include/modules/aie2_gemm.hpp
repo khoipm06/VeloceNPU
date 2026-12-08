@@ -140,7 +140,15 @@ inline std::string resolve_overlay_dir(const std::string& exec_path) {
         return direct.string();
     }
     if (const char* env_xcl = std::getenv("FLM_XCLBIN_PATH"); env_xcl && env_xcl[0] != '\0') {
-        const std::filesystem::path env_dir = std::filesystem::path(env_xcl) / "xclbins_aie2";
+        std::string raw(env_xcl);
+        while (raw.size() > 1 && (raw.back() == '/' || raw.back() == '\\')) {
+            raw.pop_back();
+        }
+        const std::filesystem::path env_p(raw);
+        if (env_p.filename() == "xclbins_aie2" && std::filesystem::is_directory(env_p, ec)) {
+            return env_p.string();
+        }
+        const std::filesystem::path env_dir = env_p / "xclbins_aie2";
         if (std::filesystem::is_directory(env_dir, ec)) {
             return env_dir.string();
         }
@@ -157,6 +165,24 @@ inline std::string resolve_overlay_dir(const std::string& exec_path) {
             return c.string();
         }
     }
+#if defined(__linux__)
+    // Out-of-tree AIE2 builds stage xclbins_aie2 next to the binary without copying the larger
+    // AIE2P xclbins tree; recover exe-relative overlays even if find_xclbin_path() returned an
+    // unrelated system xclbins prefix lacking xclbins_aie2.
+    const std::filesystem::path self_exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && self_exe.has_parent_path()) {
+        const std::filesystem::path exe_dir = self_exe.parent_path();
+        const std::filesystem::path exe_candidates[] = {
+            exe_dir / "xclbins_aie2",
+            exe_dir / ".." / "share" / "flm" / "xclbins_aie2",
+        };
+        for (const auto& c : exe_candidates) {
+            if (std::filesystem::is_directory(c, ec)) {
+                return c.string();
+            }
+        }
+    }
+#endif
     return direct.string();
 }
 

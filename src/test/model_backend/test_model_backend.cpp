@@ -45,6 +45,18 @@ extern "C" FLM_TEST_EXPORT void flm_test_optional_profile_flush_hook(void* engin
     }
 }
 
+struct FlmTestProfileHookEngine {
+    int calls = 0;
+};
+
+namespace flm::backend {
+template <>
+struct EngineProfileTraits<FlmTestProfileHookEngine> {
+    static constexpr const char* flush_symbol = "flm_test_optional_profile_flush_hook";
+    static constexpr const char* windows_module = nullptr;
+};
+}  // namespace flm::backend
+
 namespace {
 
 /// \brief a backend that owns no engine
@@ -438,6 +450,28 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<lfm3_npu>::windows_module) == "lfm3_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::flush_symbol) == "phi4_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::windows_module) == "phi4_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<whisper_npu>::flush_symbol) == "whisper_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<whisper_npu>::windows_module) == "whisper_npu.dll");
+
+    // Verify ScopedEngineProfileFlush invokes the resolved trait hook on normal exit and throw,
+    // and safely no-ops on null pointers or non-AIE2 engines.
+    {
+        flm::backend::ScopedEngineProfileFlush<FlmTestProfileHookEngine> null_guard{nullptr};
+        NonAie2Engine non_aie2{};
+        flm::backend::ScopedEngineProfileFlush<NonAie2Engine> non_aie2_guard{&non_aie2};
+    }
+    FlmTestProfileHookEngine hook_eng{};
+    {
+        flm::backend::ScopedEngineProfileFlush<FlmTestProfileHookEngine> guard{&hook_eng};
+        TEST_REQUIRE(hook_eng.calls == 0);
+    }
+    TEST_REQUIRE(hook_eng.calls == 1);
+    try {
+        flm::backend::ScopedEngineProfileFlush<FlmTestProfileHookEngine> guard{&hook_eng};
+        throw std::runtime_error("simulated unwind");
+    } catch (const std::runtime_error&) {
+    }
+    TEST_REQUIRE(hook_eng.calls == 2);
 }
 
 void test_optional_engine_profile_flush() {

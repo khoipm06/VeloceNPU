@@ -5,7 +5,7 @@
 /// \version 0.9.24
 /// \note This is a source file for the modeling_whisper class
 #include "whisper/modeling_whisper.hpp"
-#include "AutoModel/model_backend.hpp"
+#include "AutoModel/aie2_profile_traits.hpp"
 #include "utils/npu_platform.hpp"
 
 
@@ -115,15 +115,7 @@ bool Whisper::load_audio(std::vector<uint8_t>& audio_data) {
 
 std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, bool enable_time_stamp, bool return_time_stamp, std::ostream& os,
                                                       const std::string& language, const std::string& prompt) {
-    struct WhisperProfileFlushGuard {
-        whisper_npu* engine;
-        ~WhisperProfileFlushGuard() {
-            if (engine) {
-                flm::backend::flush_optional_engine_profile(
-                    "whisper_npu_flush_profile", engine, "whisper_npu.dll");
-            }
-        }
-    } profile_flush_guard{this->whisper_engine.get()};
+    flm::backend::ScopedEngineProfileFlush<whisper_npu> profile_flush_guard{this->whisper_engine.get()};
     int length = this->audio_buffer.size();
     int current_idx = 0;
     int overlapping_samples = 5 * FS; // 

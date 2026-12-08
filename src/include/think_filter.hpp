@@ -56,9 +56,7 @@ inline void sigint_cancel_handler(int) {
 /// \brief Scoped SIGINT handler that converts Ctrl-C into an in-turn cancellation flag.
 class ScopedSigintCancel {
 public:
-    ScopedSigintCancel() : prev_(std::signal(SIGINT, sigint_cancel_handler)) {
-        g_sigint_cancelled = 0;
-    }
+    ScopedSigintCancel() : prev_(install_handler()) {}
     ~ScopedSigintCancel() {
         std::signal(SIGINT, prev_);
         g_sigint_cancelled = 0;
@@ -75,6 +73,11 @@ public:
     }
 
 private:
+    static void (*install_handler())(int) {
+        g_sigint_cancelled = 0;
+        return std::signal(SIGINT, sigint_cancel_handler);
+    }
+
     void (*prev_)(int);
 };
 

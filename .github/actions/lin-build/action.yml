@@ -85,7 +85,7 @@ runs:
       id: version
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: echo "version=$(git describe --tags --always | sed 's/^v//')" >> "$GITHUB_OUTPUT"
+      run: echo "version=$(git describe --tags --match 'v[0-9]*' --always | sed 's/^v//')" >> "$GITHUB_OUTPUT"
 
     # The build-environment image carries these (see Dockerfile), but it is
     # rebuilt nightly from main's Dockerfile, so a new one reaches it only
