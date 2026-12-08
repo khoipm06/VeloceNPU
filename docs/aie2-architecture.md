@@ -136,7 +136,7 @@ Measured diff churn across modified upstream files (`git diff --numstat --diff-f
 | `gemma_embedding` | `288` | `+13 / -0` (`13`) | `95.5%` |
 | `whisper_npu` | `+893 / -31` (`924`) | `+77 / -25` (`102`) | `89.0%` |
 | `lfm3_npu` (excl. `lfm3_cpu.hpp` AVX-512 delegation) | `+818 / -169` (`987`) | `+49 / -13` (`62`) | `93.7%` |
-| **All modified upstream files (repository total)** | **`77` files, `+6,972 / -987` (`7,959`)** | **`76` files, `+1,915 / -624` (`2,539`)** | **`68.1%` (`-5,420` lines)** |
+| **All modified upstream files (repository total)** | **`77` files, `+6,972 / -987` (`7,959`)** | **`76` files, `+1,919 / -626` (`2,545`)** | **`68.0%` (`-5,414` lines)** |
 
 ## Current Boundaries & Roadmap
 
