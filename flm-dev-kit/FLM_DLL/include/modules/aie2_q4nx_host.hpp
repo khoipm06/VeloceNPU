@@ -513,6 +513,194 @@ inline bool detect_q4_signed(const qmat& m, bool fallback_signed) {
     return fallback_signed;
 }
 
+constexpr int QB32x128_ROWS = 32;
+constexpr int QB32x128_COLS = 128;
+constexpr int QB32x128_BYTES = 2560; // bf16 scales[4*32] + bf16 mins[4*32] + qs[2][128][8]
+
+constexpr int QB16x128_ROWS = 16;
+constexpr int QB16x128_COLS = 128;
+constexpr int QB16x128_BYTES = 1280; // bf16 scales[4*16] + bf16 mins[4*16] + qs[128][8]
+
+/// \brief Repack a plain row-major `[rb][cb128]` matrix of 32x128 (2560-byte) Q4NX blocks
+/// into standard 32x256 (5120-byte) `vblocks=2` Q4NX blocks, optionally zero-padding rows
+/// (multiple of 64) and/or columns (multiple of 256).
+inline bool repack_q4nx_32x128_to_32x256_vblocks2(uint8_t* dst,
+                                                  const uint8_t* src,
+                                                  int src_rows,
+                                                  int src_cols,
+                                                  int dst_rows = -1,
+                                                  int dst_cols = -1) {
+    if (!dst || !src || src_rows <= 0 || src_cols <= 0) {
+        return false;
+    }
+    if (dst_rows <= 0) dst_rows = src_rows;
+    if (dst_cols <= 0) dst_cols = src_cols;
+    if ((src_rows % QB32x128_ROWS) != 0 || (src_cols % QB32x128_COLS) != 0 ||
+        dst_rows < src_rows || (dst_rows % (QB_ROWS * 2)) != 0 ||
+        dst_cols < src_cols || (dst_cols % QB_COLS) != 0) {
+        return false;
+    }
+
+    const int src_rbs = src_rows / QB32x128_ROWS;
+    const int src_cbs128 = src_cols / QB32x128_COLS;
+    const int dst_rbs = dst_rows / QB_ROWS;
+    const int dst_cbs256 = dst_cols / QB_COLS;
+
+    for (int rb = 0; rb < dst_rbs; ++rb) {
+        for (int cb = 0; cb < dst_cbs256; ++cb) {
+            const size_t dst_idx = static_cast<size_t>(rb / 2) * 2 * static_cast<size_t>(dst_cbs256)
+                                 + static_cast<size_t>(cb) * 2
+                                 + static_cast<size_t>(rb & 1);
+            uint8_t* d = dst + dst_idx * QB_BYTES;
+            std::memset(d, 0, QB_BYTES);
+            if (rb >= src_rbs) {
+                continue;
+            }
+            const int c_even = 2 * cb;
+            if (c_even < src_cbs128) {
+                const uint8_t* s0 = src + (static_cast<size_t>(rb) * src_cbs128 + c_even) * QB32x128_BYTES;
+                std::memcpy(d + 0,    s0 + 0,    256);  // scales g=0..3
+                std::memcpy(d + 512,  s0 + 256,  256);  // mins   g=0..3
+                std::memcpy(d + 1024, s0 + 512,  1024); // qs p=0, c=0..127
+                std::memcpy(d + 3072, s0 + 1536, 1024); // qs p=1, c=0..127
+            }
+            const int c_odd = 2 * cb + 1;
+            if (c_odd < src_cbs128) {
+                const uint8_t* s1 = src + (static_cast<size_t>(rb) * src_cbs128 + c_odd) * QB32x128_BYTES;
+                std::memcpy(d + 256,  s1 + 0,    256);  // scales g=4..7
+                std::memcpy(d + 768,  s1 + 256,  256);  // mins   g=4..7
+                std::memcpy(d + 2048, s1 + 512,  1024); // qs p=0, c=128..255
+                std::memcpy(d + 4096, s1 + 1536, 1024); // qs p=1, c=128..255
+            }
+        }
+    }
+    return true;
+}
+
+/// \brief Merge up to four 16x128 (1280-byte) Q4NX blocks `(tl, tr, bl, br)` into one
+/// standard 32x256 (5120-byte) Q4NX block. Null quadrants contribute exact zeros.
+inline void repack_q4nx_16x128_block_to_32x256(uint8_t* dst,
+                                               const uint8_t* tl,
+                                               const uint8_t* tr,
+                                               const uint8_t* bl,
+                                               const uint8_t* br) {
+    std::memset(dst, 0, QB_BYTES);
+    auto copy_sm = [](uint8_t* d_plane, const uint8_t* s_plane, int g_base, int row_byte_off) {
+        for (int g = 0; g < 4; ++g) {
+            std::memcpy(d_plane + static_cast<size_t>(g_base + g) * 64 + row_byte_off,
+                        s_plane + static_cast<size_t>(g) * 32,
+                        32);
+        }
+    };
+    if (tl) {
+        copy_sm(dst + 0,   tl + 0,   0, 0);
+        copy_sm(dst + 512, tl + 128, 0, 0);
+        std::memcpy(dst + 1024, tl + 256, 1024);
+    }
+    if (tr) {
+        copy_sm(dst + 0,   tr + 0,   4, 0);
+        copy_sm(dst + 512, tr + 128, 4, 0);
+        std::memcpy(dst + 2048, tr + 256, 1024);
+    }
+    if (bl) {
+        copy_sm(dst + 0,   bl + 0,   0, 32);
+        copy_sm(dst + 512, bl + 128, 0, 32);
+        std::memcpy(dst + 3072, bl + 256, 1024);
+    }
+    if (br) {
+        copy_sm(dst + 0,   br + 0,   4, 32);
+        copy_sm(dst + 512, br + 128, 4, 32);
+        std::memcpy(dst + 4096, br + 256, 1024);
+    }
+}
+
+/// \brief Repack a plain row-major `[rb16][cb128]` matrix of 16x128 (1280-byte) Q4NX blocks
+/// into standard 32x256 (5120-byte) `vblocks=2` Q4NX blocks, optionally zero-padding rows
+/// (multiple of 64) and/or columns (multiple of 256).
+inline bool repack_q4nx_16x128_to_32x256_vblocks2(uint8_t* dst,
+                                                  const uint8_t* src,
+                                                  int src_rows,
+                                                  int src_cols,
+                                                  int dst_rows = -1,
+                                                  int dst_cols = -1) {
+    if (!dst || !src || src_rows <= 0 || src_cols <= 0) {
+        return false;
+    }
+    if (dst_rows <= 0) dst_rows = src_rows;
+    if (dst_cols <= 0) dst_cols = src_cols;
+    if ((src_rows % QB16x128_ROWS) != 0 || (src_cols % QB16x128_COLS) != 0 ||
+        dst_rows < src_rows || (dst_rows % (QB_ROWS * 2)) != 0 ||
+        dst_cols < src_cols || (dst_cols % QB_COLS) != 0) {
+        return false;
+    }
+
+    const int src_rb16 = src_rows / QB16x128_ROWS;
+    const int src_cb128 = src_cols / QB16x128_COLS;
+    const int dst_rb32 = dst_rows / QB_ROWS;
+    const int dst_cb256 = dst_cols / QB_COLS;
+
+    auto src_blk = [&](int r16, int c128) -> const uint8_t* {
+        if (r16 < 0 || r16 >= src_rb16 || c128 < 0 || c128 >= src_cb128) {
+            return nullptr;
+        }
+        return src + (static_cast<size_t>(r16) * src_cb128 + c128) * QB16x128_BYTES;
+    };
+
+    for (int rb = 0; rb < dst_rb32; ++rb) {
+        for (int cb = 0; cb < dst_cb256; ++cb) {
+            const size_t dst_idx = static_cast<size_t>(rb / 2) * 2 * static_cast<size_t>(dst_cb256)
+                                 + static_cast<size_t>(cb) * 2
+                                 + static_cast<size_t>(rb & 1);
+            repack_q4nx_16x128_block_to_32x256(
+                dst + dst_idx * QB_BYTES,
+                src_blk(2 * rb,     2 * cb),
+                src_blk(2 * rb,     2 * cb + 1),
+                src_blk(2 * rb + 1, 2 * cb),
+                src_blk(2 * rb + 1, 2 * cb + 1));
+        }
+    }
+    return true;
+}
+
+/// \brief Repack separate 16x128 Q4NX `up_proj` and `gate_proj` tensors into interleaved
+/// `[up_slice, gate_slice]` pairs of `slice_rows` rows in 32x256 `vblocks=2` layout (optionally
+/// zero-padding columns from `src_cols` to `dst_cols`) for fused hybrid/NPU GeGLU or SwiGLU decode.
+inline bool repack_q4nx_16x128_up_gate_vblocks2(uint8_t* dst,
+                                                const uint8_t* src_up,
+                                                const uint8_t* src_gate,
+                                                int rows,
+                                                int src_cols,
+                                                int dst_cols,
+                                                int slice_rows) {
+    if (!dst || !src_up || !src_gate || rows <= 0 || src_cols <= 0 || dst_cols <= 0 || slice_rows <= 0) {
+        return false;
+    }
+    if ((rows % slice_rows) != 0 || (slice_rows % (QB_ROWS * 2)) != 0 ||
+        (src_cols % QB16x128_COLS) != 0 || dst_cols < src_cols || (dst_cols % QB_COLS) != 0) {
+        return false;
+    }
+    const int num_slices = rows / slice_rows;
+    const size_t src_slice_bytes =
+        static_cast<size_t>(slice_rows / QB16x128_ROWS) * static_cast<size_t>(src_cols / QB16x128_COLS) * QB16x128_BYTES;
+    const size_t dst_slice_bytes =
+        static_cast<size_t>(slice_rows / QB_ROWS) * static_cast<size_t>(dst_cols / QB_COLS) * QB_BYTES;
+    for (int s = 0; s < num_slices; ++s) {
+        if (!repack_q4nx_16x128_to_32x256_vblocks2(
+                dst + static_cast<size_t>(2 * s) * dst_slice_bytes,
+                src_up + static_cast<size_t>(s) * src_slice_bytes,
+                slice_rows, src_cols, slice_rows, dst_cols)) {
+            return false;
+        }
+        if (!repack_q4nx_16x128_to_32x256_vblocks2(
+                dst + static_cast<size_t>(2 * s + 1) * dst_slice_bytes,
+                src_gate + static_cast<size_t>(s) * src_slice_bytes,
+                slice_rows, src_cols, slice_rows, dst_cols)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #if FLM_Q4NX_HAS_AVX512
 inline __m256i f2bf_512(__m512 v) {
     const __m512i u = _mm512_castps_si512(v);
@@ -1760,6 +1948,126 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused(uint16_t* out, const qmat& W
     matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, 0, W_up.rows / QB_ROWS);
 }
 
+inline float gelu_tanh_f32(float v) {
+    if (v <= -10.0f) return 0.0f;
+    if (v >= 10.0f) return v;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    constexpr float kCubic = 0.044715f;
+    const float inner = kSqrt2OverPi * (v + kCubic * v * v * v);
+    return 0.5f * v * (1.0f + std::tanh(inner));
+}
+
+inline void geglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
+    #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
+    for (long i = 0; i < static_cast<long>(count); i++) {
+        const uint16_t g = f2bf(gelu_tanh_f32(bf2f(gate[i])));
+        out[i] = f2bf(bf2f(g) * bf2f(up[i]));
+    }
+}
+
+/// Fused single-token GeGLU MLP projection over row blocks `[rb_begin, rb_end)`:
+/// `out[r] = bf16(bf16(gelu_tanh(bf16(W_gate[r] * x))) * bf16(W_up[r] * x))`.
+FLM_Q4NX_HIDDEN inline void matmul_vec_geglu_fused_range(uint16_t* out, const qmat& W_up, const qmat& W_gate,
+                                                         const uint16_t* x, int rb_begin, int rb_end) {
+    assert(W_up.rows == W_gate.rows && W_up.cols == W_gate.cols);
+    const int total_rbs = W_up.rows / QB_ROWS;
+    rb_begin = std::max(0, std::min(rb_begin, total_rbs));
+    rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
+    const int num_rb = rb_end - rb_begin;
+    if (num_rb <= 0) return;
+
+#if FLM_Q4NX_HAS_AVX512
+    const int K = W_up.cols;
+    const bool use_bf16 = host_has_avx512_bf16();
+    static thread_local std::vector<float> xf;
+    static thread_local std::vector<float> x_gsum;
+    if (use_bf16) {
+        if (!W_up.is_signed || !W_gate.is_signed) prep_x_gsums_bf16(x_gsum, x, K);
+    } else {
+        prep_x_f32_and_gsums(xf, x_gsum, x, K, true);
+    }
+    const float* xr = xf.data();
+    const float* gs = x_gsum.data();
+
+    auto emit_geglu_block = [](uint16_t* dst, __m512 u0, __m512 u1, __m512 g0, __m512 g1) {
+        alignas(32) uint16_t ub[32], gb[32];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ub), f2bf_512(u0));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ub + 16), f2bf_512(u1));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(gb), f2bf_512(g0));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(gb + 16), f2bf_512(g1));
+        for (int i = 0; i < 32; i++) {
+            const uint16_t gv = f2bf(gelu_tanh_f32(bf2f(gb[i])));
+            dst[i] = f2bf(bf2f(gv) * bf2f(ub[i]));
+        }
+    };
+
+    if (W_up.vblocks == 2 && W_gate.vblocks == 2 && num_rb >= 2 && (!use_bf16 || (W_up.is_signed && W_gate.is_signed))) {
+        const int n_pairs = num_rb / 2;
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int p = 0; p < n_pairs; p++) {
+            const int rb = rb_begin + p * 2;
+            __m512 u00, u01, u10, u11, g00, g01, g10, g11;
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+            if (use_bf16) {
+                matmul_vec_row_pair_bf16(W_up, rb, rb + 1, x, gs, u00, u01, u10, u11);
+                matmul_vec_row_pair_bf16(W_gate, rb, rb + 1, x, gs, g00, g01, g10, g11);
+            } else
+#endif
+            {
+                matmul_vec_row_pair_avx512(W_up, rb, rb + 1, xr, gs, u00, u01, u10, u11);
+                matmul_vec_row_pair_avx512(W_gate, rb, rb + 1, xr, gs, g00, g01, g10, g11);
+            }
+            emit_geglu_block(out + static_cast<size_t>(rb) * 32, u00, u01, g00, g01);
+            emit_geglu_block(out + static_cast<size_t>(rb + 1) * 32, u10, u11, g10, g11);
+        }
+        if (num_rb & 1) {
+            const int rb = rb_end - 1;
+            __m512 u0, u1, g0, g1;
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+            if (use_bf16) {
+                matmul_vec_row_block_bf16(W_up, rb, x, gs, u0, u1);
+                matmul_vec_row_block_bf16(W_gate, rb, x, gs, g0, g1);
+            } else
+#endif
+            {
+                matmul_vec_row_block_avx512(W_up, rb, xr, gs, u0, u1);
+                matmul_vec_row_block_avx512(W_gate, rb, xr, gs, g0, g1);
+            }
+            emit_geglu_block(out + static_cast<size_t>(rb) * 32, u0, u1, g0, g1);
+        }
+        return;
+    }
+
+    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    for (int rb = rb_begin; rb < rb_end; rb++) {
+        __m512 u0, u1, g0, g1;
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+        if (use_bf16) {
+            matmul_vec_row_block_bf16(W_up, rb, x, gs, u0, u1);
+            matmul_vec_row_block_bf16(W_gate, rb, x, gs, g0, g1);
+        } else
+#endif
+        {
+            matmul_vec_row_block_avx512(W_up, rb, xr, gs, u0, u1);
+            matmul_vec_row_block_avx512(W_gate, rb, xr, gs, g0, g1);
+        }
+        emit_geglu_block(out + static_cast<size_t>(rb) * 32, u0, u1, g0, g1);
+    }
+#else
+    std::vector<uint16_t> up_tmp(static_cast<size_t>(W_up.rows), 0);
+    std::vector<uint16_t> gate_tmp(static_cast<size_t>(W_gate.rows), 0);
+    matmul_vec_fused_range(up_tmp.data(), W_up, x, rb_begin, rb_end);
+    matmul_vec_fused_range(gate_tmp.data(), W_gate, x, rb_begin, rb_end);
+    const size_t row_off = static_cast<size_t>(rb_begin) * QB_ROWS;
+    const size_t count = static_cast<size_t>(num_rb) * QB_ROWS;
+    geglu_bf16(out + row_off, gate_tmp.data() + row_off, up_tmp.data() + row_off, count);
+#endif
+}
+
+FLM_Q4NX_HIDDEN inline void matmul_vec_geglu_fused(uint16_t* out, const qmat& W_up, const qmat& W_gate, const uint16_t* x) {
+    matmul_vec_geglu_fused_range(out, W_up, W_gate, x, 0, W_up.rows / QB_ROWS);
+}
+
 /// FP32 dot product between an FP32 vector `a` and a BF16 vector `b`.
 inline float bf16_dot_f32(const float* a, const uint16_t* b, int n) {
     float acc = 0.0f;
@@ -1862,6 +2170,15 @@ inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
     }
 }
 
+/// Add a 1D BF16 bias vector `bias[0..cols-1]` in-place to every row of `y[rows, ldy]`.
+inline void add_bias_rows_bf16(uint16_t* y, int ldy, const uint16_t* bias, int rows, int cols) {
+    if (!y || !bias || rows <= 0 || cols <= 0) return;
+    #pragma omp parallel for if(static_cast<size_t>(rows) * static_cast<size_t>(cols) >= 32768) num_threads(host_threads()) schedule(static)
+    for (int r = 0; r < rows; ++r) {
+        residual_add(y + static_cast<size_t>(r) * ldy, bias, static_cast<size_t>(cols));
+    }
+}
+
 inline void rope_head(uint16_t* h, const float* cosv, const float* sinv, int dh) {
     const int half = dh / 2;
     int i = 0;
@@ -1884,6 +2201,15 @@ inline void rope_head(uint16_t* h, const float* cosv, const float* sinv, int dh)
         const float b = bf2f(h[i + half]);
         h[i]        = f2bf(a * cosv[i] - b * sinv[i]);
         h[i + half] = f2bf(b * cosv[i] + a * sinv[i]);
+    }
+}
+
+/// Apply split-half RoPE to the leading `rotary_dim` channels of a `dh`-dim head,
+/// leaving `[rotary_dim, dh)` untouched (used by Phi-4 partial LongRoPE).
+inline void rope_head_partial(uint16_t* h, const float* cosv, const float* sinv, int dh, int rotary_dim) {
+    const int rdim = std::min(dh, rotary_dim);
+    if (rdim >= 2) {
+        rope_head(h, cosv, sinv, rdim);
     }
 }
 
@@ -2081,6 +2407,85 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
     }
 }
 
+/// Causal GQA attention on host reading K/V from a non-striped linear KV cache (global when
+/// `window_size <= 0`, or circular ring buffer of `window_size` slots indexed by `pos % window_size`).
+/// Supports arbitrary `num_kv_heads >= 1` (including `num_kv_heads = 1` MQA in Gemma3-1B and
+/// `num_kv_heads = 2` GQA in Qwen2.5-3B).
+FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
+                                                      const uint16_t* q,
+                                                      const uint16_t* k_cache,
+                                                      const uint16_t* v_cache,
+                                                      int n,
+                                                      int pos0,
+                                                      uint32_t num_heads,
+                                                      uint32_t num_kv_heads,
+                                                      uint32_t DH,
+                                                      float scale,
+                                                      int window_size = 0) {
+    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
+    const uint32_t DQ = num_heads * DH;
+    const uint32_t DK = num_kv_heads * DH;
+    const uint32_t rep = num_heads / num_kv_heads;
+    const size_t max_keys = (window_size > 0)
+        ? static_cast<size_t>(std::min(pos0 + n, window_size))
+        : static_cast<size_t>(pos0 + n);
+    const bool use_omp = (static_cast<size_t>(n) * num_heads * max_keys) >= 1024;
+    #pragma omp parallel if(use_omp) num_threads(host_threads())
+    {
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < max_keys) scores.resize(max_keys);
+        if (qf.size() < DH) qf.resize(DH);
+        if (acc.size() < DH) acc.resize(DH);
+        #pragma omp for schedule(dynamic, 4) collapse(2)
+        for (int t = 0; t < n; t++) {
+            for (uint32_t hd = 0; hd < num_heads; hd++) {
+                const int pos = pos0 + t;
+                const int j_lo = (window_size > 0) ? std::max(0, pos - window_size + 1) : 0;
+                const int count = pos - j_lo + 1;
+                const uint32_t kh = hd / rep;
+                const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                for (uint32_t d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
+
+                float mx = -3.4e38f;
+                for (int idx = 0; idx < count; ++idx) {
+                    const int j = j_lo + idx;
+                    const int slot = (window_size > 0) ? (j % window_size) : j;
+                    const uint16_t* kj = k_cache + static_cast<size_t>(slot) * DK + static_cast<size_t>(kh) * DH;
+                    const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
+                    scores[static_cast<size_t>(idx)] = sc;
+                    if (idx == 0 || sc > mx) mx = sc;
+                }
+
+                float sum = 0.0f;
+                for (int idx = 0; idx < count; ++idx) {
+                    const float e = std::exp(scores[static_cast<size_t>(idx)] - mx);
+                    scores[static_cast<size_t>(idx)] = e;
+                    sum += e;
+                }
+                const float inv_sum = 1.0f / sum;
+                std::fill_n(acc.data(), DH, 0.0f);
+                for (int idx = 0; idx < count; ++idx) {
+                    const int j = j_lo + idx;
+                    const int slot = (window_size > 0) ? (j % window_size) : j;
+                    const float p = bf2f(f2bf(scores[static_cast<size_t>(idx)] * inv_sum));
+                    const uint16_t* vj = v_cache + static_cast<size_t>(slot) * DK + static_cast<size_t>(kh) * DH;
+                    bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
+                }
+                uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; d + 16 <= DH; d += 16) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
+                }
+#endif
+                for (; d < DH; d++) oh[d] = f2bf(acc[d]);
+            }
+        }
+    }
+}
+
 #ifndef FLM_Q4NX_HOST_STANDALONE
 // ---------------------------------------------------------------------------------------------------------------
 // Host-backed KV state helpers (for flm_state_api when KV caches live in host RAM on AIE2)
@@ -2168,7 +2573,9 @@ public:
               bool enable_decode_npu = true,
               bool force_host_prefill = false,
               bool force_profile = false,
-              bool force_verify = false) {
+              bool force_verify = false,
+              int max_gemm_overlays_override = 0,
+              bool prefer_large_gemm = false) {
         engine_name_ = engine_name ? engine_name : "aie2";
         prefill_min_ = std::max(1, default_prefill_min);
         std::string prefill_mode = force_host_prefill ? "host" : "aie2";
@@ -2223,8 +2630,10 @@ public:
             auto eng = std::make_unique<flm::aie2::GemmEngine>();
             // Cap chat prefill overlays to 4 when Q4MV is active (4 + 1 = 5 <= 6) so a co-loaded
             // embedding engine can always claim the 6th hw_context slot regardless of load order.
-            const int max_gemm_overlays = (q4mv_ && q4mv_->ready()) ? 4 : 0;
-            if (eng->init(npu->get_device(), overlay_dir, profile_, max_k, max_n, max_gemm_overlays)) {
+            const int max_gemm_overlays = (max_gemm_overlays_override > 0)
+                ? max_gemm_overlays_override
+                : ((q4mv_ && q4mv_->ready()) ? 4 : 0);
+            if (eng->init(npu->get_device(), overlay_dir, profile_, max_k, max_n, max_gemm_overlays, prefer_large_gemm)) {
                 engine_ = std::move(eng);
                 header_print("FLM", engine_name_ + " prefill: AIE2 16-core BF16->FP32 GEMM ("
                              + std::to_string(engine_->overlay_count()) + " overlays, min_tokens="
@@ -2555,6 +2964,19 @@ public:
         swiglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
     }
 
+    /// GeGLU MLP up+gate projection: out = bf16(bf16(gelu_tanh(bf16(x @ W_gate^T))) * bf16(x @ W_up^T)).
+    void linear_geglu(uint16_t* out, uint16_t* up_scratch, const qmat& W_up, const qmat& W_gate,
+                      const uint16_t* x, int D, int I, int n) {
+        const bool use_npu = engine_ && engine_->ready() && n >= prefill_min_;
+        if (n == 1 && !use_npu) {
+            matmul_vec_geglu_fused(out, W_up, W_gate, x);
+            return;
+        }
+        linear(up_scratch, I, W_up, x, D, n, "ffn_up");
+        linear(out, I, W_gate, x, D, n, "ffn_gate");
+        geglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
+    }
+
     /// \brief Hybrid/NPU/CPU SwiGLU MLP projection reading interleaved `[up_slice, gate_slice]` pairs
     /// directly from a persistent `host_only` XRT BO at `upgate_off` during `L = 1` decode.
     void linear_swiglu_bo(uint16_t* out,
@@ -2568,90 +2990,23 @@ public:
                           int D,
                           int I,
                           int n) {
-        const bool use_prefill_gemm = engine_ && engine_->ready() && n >= prefill_min_;
-        if (n != 1 || use_prefill_gemm) {
-            linear_swiglu(out, up_scratch, W_up, W_gate, x, D, I, n);
-            return;
-        }
-        const int pair_rows = 2 * slice_rows;
-        bool ran_npu = false;
-        if (decode_ready() && bo.valid() && W_up.vblocks == 2 && W_gate.vblocks == 2 &&
-            W_up.is_signed == W_gate.is_signed && slice_rows > 0 && (I % slice_rows) == 0 &&
-            (slice_rows % flm::aie2::kQ4MvRowGroup) == 0 &&
-            W_up.slice_rb == slice_rows / QB_ROWS && W_gate.slice_rb == slice_rows / QB_ROWS &&
-            flm::aie2::q4mv_supports_shape(2 * I, D)) {
-            int npu_total_rows = 0;
-            if (decode_mode_ == DecodeMode::Npu) {
-                npu_total_rows = 2 * I;
-            } else if (decode_mode_ == DecodeMode::Hybrid) {
-                npu_total_rows = flm::aie2::compute_hybrid_npu_rows(
-                    2 * I, D, decode_npu_ratio_, decode_min_mb_, pair_rows);
-            }
-            if (npu_total_rows > 0 && (npu_total_rows % pair_rows) == 0) {
-                const int npu_slices = npu_total_rows / pair_rows;
-                const int npu_out_rows = npu_slices * slice_rows;
-                if (static_cast<int>(swiglu_npu_f32_.size()) < npu_total_rows) {
-                    swiglu_npu_f32_.resize(static_cast<size_t>(npu_total_rows));
-                }
-                if (npu_total_rows == 2 * I) {
-                    ran_npu = q4mv_->matvec_f32(bo, upgate_off, 2 * I, D, W_up.is_signed, x, swiglu_npu_f32_.data());
-                } else {
-                    flm::aie2::Q4MatvecEngine::AsyncOp op;
-                    if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
-                        matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, npu_out_rows / QB_ROWS, I / QB_ROWS);
-                        if (q4mv_->finish_async(op, swiglu_npu_f32_.data())) {
-                            ran_npu = true;
-                        } else {
-                            matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, 0, npu_out_rows / QB_ROWS);
-                            return;
-                        }
-                    }
-                }
-                if (ran_npu) {
-                    for (int s = 0; s < npu_slices; ++s) {
-                        const float* u_f = swiglu_npu_f32_.data() + static_cast<size_t>(2 * s) * slice_rows;
-                        const float* g_f = u_f + slice_rows;
-                        uint16_t* dst = out + static_cast<size_t>(s) * slice_rows;
-                        for (int r = 0; r < slice_rows; ++r) {
-                            const uint16_t gb = f2bf(g_f[r]);
-                            const uint16_t ub = f2bf(u_f[r]);
-                            const uint16_t sv = f2bf(siluf(bf2f(gb)));
-                            dst[r] = f2bf(bf2f(sv) * bf2f(ub));
-                        }
-                    }
-                }
-            }
-        }
-        if (!ran_npu) {
-            matmul_vec_swiglu_fused(out, W_up, W_gate, x);
-            return;
-        }
-        if (decode_verify_) {
-            std::vector<uint16_t> ref(static_cast<size_t>(I));
-            matmul_vec_swiglu_fused(ref.data(), W_up, W_gate, x);
-            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
-            int nf_y = 0, nf_ref = 0;
-            for (int i = 0; i < I; ++i) {
-                if ((out[i] & 0x7F80u) == 0x7F80u) ++nf_y;
-                if ((ref[i] & 0x7F80u) == 0x7F80u) ++nf_ref;
-                const double a = static_cast<double>(bf2f(out[i]));
-                const double b = static_cast<double>(bf2f(ref[i]));
-                dot += a * b; na += a * a; nb += b * b;
-                max_abs = std::max(max_abs, std::fabs(a - b));
-            }
-            double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
-            if (!std::isfinite(cos)) cos = -1.0;
-            decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
-            decode_verified_count_++;
-            if (!(cos >= 0.9999) || decode_profile_) {
-                std::fprintf(stderr, "[aie2-decode-verify] ffn_swiglu %dx%d: cosine=%.8f max_abs=%.6f",
-                             I, D, cos, max_abs);
-                if (nf_y || nf_ref) {
-                    std::fprintf(stderr, " (nf_y=%d nf_ref=%d)", nf_y, nf_ref);
-                }
-                std::fprintf(stderr, "\n");
-            }
-        }
+        linear_gated_bo_impl(out, up_scratch, W_up, W_gate, bo, upgate_off, slice_rows, x, D, I, n, false);
+    }
+
+    /// \brief Hybrid/NPU/CPU GeGLU MLP projection reading interleaved `[up_slice, gate_slice]` pairs
+    /// directly from a persistent `host_only` XRT BO at `upgate_off` during `L = 1` decode.
+    void linear_geglu_bo(uint16_t* out,
+                         uint16_t* up_scratch,
+                         const qmat& W_up,
+                         const qmat& W_gate,
+                         const flm::aie2::Q4MvWeightBo& bo,
+                         uint64_t upgate_off,
+                         int slice_rows,
+                         const uint16_t* x,
+                         int D,
+                         int I,
+                         int n) {
+        linear_gated_bo_impl(out, up_scratch, W_up, W_gate, bo, upgate_off, slice_rows, x, D, I, n, true);
     }
 
     /// Dense BF16 linear projection: Y[M, N] = bf16(X[M, K] @ W[N, K]^T).
@@ -2697,6 +3052,120 @@ public:
     }
 
 private:
+    void linear_gated_bo_impl(uint16_t* out,
+                              uint16_t* up_scratch,
+                              const qmat& W_up,
+                              const qmat& W_gate,
+                              const flm::aie2::Q4MvWeightBo& bo,
+                              uint64_t upgate_off,
+                              int slice_rows,
+                              const uint16_t* x,
+                              int D,
+                              int I,
+                              int n,
+                              bool is_geglu) {
+        const bool use_prefill_gemm = engine_ && engine_->ready() && n >= prefill_min_;
+        if (n != 1 || use_prefill_gemm) {
+            if (is_geglu) {
+                linear_geglu(out, up_scratch, W_up, W_gate, x, D, I, n);
+            } else {
+                linear_swiglu(out, up_scratch, W_up, W_gate, x, D, I, n);
+            }
+            return;
+        }
+        auto run_host_range = [&](int rb_lo, int rb_hi) {
+            if (is_geglu) {
+                matmul_vec_geglu_fused_range(out, W_up, W_gate, x, rb_lo, rb_hi);
+            } else {
+                matmul_vec_swiglu_fused_range(out, W_up, W_gate, x, rb_lo, rb_hi);
+            }
+        };
+        const int pair_rows = 2 * slice_rows;
+        bool ran_npu = false;
+        if (decode_ready() && bo.valid() && W_up.vblocks == 2 && W_gate.vblocks == 2 &&
+            W_up.is_signed == W_gate.is_signed && slice_rows > 0 && (I % slice_rows) == 0 &&
+            (slice_rows % flm::aie2::kQ4MvRowGroup) == 0 &&
+            W_up.slice_rb == slice_rows / QB_ROWS && W_gate.slice_rb == slice_rows / QB_ROWS &&
+            flm::aie2::q4mv_supports_shape(2 * I, D)) {
+            int npu_total_rows = 0;
+            if (decode_mode_ == DecodeMode::Npu) {
+                npu_total_rows = 2 * I;
+            } else if (decode_mode_ == DecodeMode::Hybrid) {
+                npu_total_rows = flm::aie2::compute_hybrid_npu_rows(
+                    2 * I, D, decode_npu_ratio_, decode_min_mb_, pair_rows);
+            }
+            if (npu_total_rows > 0 && (npu_total_rows % pair_rows) == 0) {
+                const int npu_slices = npu_total_rows / pair_rows;
+                const int npu_out_rows = npu_slices * slice_rows;
+                if (static_cast<int>(swiglu_npu_f32_.size()) < npu_total_rows) {
+                    swiglu_npu_f32_.resize(static_cast<size_t>(npu_total_rows));
+                }
+                if (npu_total_rows == 2 * I) {
+                    ran_npu = q4mv_->matvec_f32(bo, upgate_off, 2 * I, D, W_up.is_signed, x, swiglu_npu_f32_.data());
+                } else {
+                    flm::aie2::Q4MatvecEngine::AsyncOp op;
+                    if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
+                        run_host_range(npu_out_rows / QB_ROWS, I / QB_ROWS);
+                        if (q4mv_->finish_async(op, swiglu_npu_f32_.data())) {
+                            ran_npu = true;
+                        } else {
+                            run_host_range(0, npu_out_rows / QB_ROWS);
+                            return;
+                        }
+                    }
+                }
+                if (ran_npu) {
+                    for (int s = 0; s < npu_slices; ++s) {
+                        const float* u_f = swiglu_npu_f32_.data() + static_cast<size_t>(2 * s) * slice_rows;
+                        const float* g_f = u_f + slice_rows;
+                        uint16_t* dst = out + static_cast<size_t>(s) * slice_rows;
+                        for (int r = 0; r < slice_rows; ++r) {
+                            const uint16_t gb = f2bf(g_f[r]);
+                            const uint16_t ub = f2bf(u_f[r]);
+                            const float act = is_geglu ? gelu_tanh_f32(bf2f(gb)) : siluf(bf2f(gb));
+                            const uint16_t av = f2bf(act);
+                            dst[r] = f2bf(bf2f(av) * bf2f(ub));
+                        }
+                    }
+                }
+            }
+        }
+        if (!ran_npu) {
+            run_host_range(0, I / QB_ROWS);
+            return;
+        }
+        if (decode_verify_) {
+            std::vector<uint16_t> ref(static_cast<size_t>(I));
+            if (is_geglu) {
+                matmul_vec_geglu_fused(ref.data(), W_up, W_gate, x);
+            } else {
+                matmul_vec_swiglu_fused(ref.data(), W_up, W_gate, x);
+            }
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            int nf_y = 0, nf_ref = 0;
+            for (int i = 0; i < I; ++i) {
+                if ((out[i] & 0x7F80u) == 0x7F80u) ++nf_y;
+                if ((ref[i] & 0x7F80u) == 0x7F80u) ++nf_ref;
+                const double a = static_cast<double>(bf2f(out[i]));
+                const double b = static_cast<double>(bf2f(ref[i]));
+                dot += a * b; na += a * a; nb += b * b;
+                max_abs = std::max(max_abs, std::fabs(a - b));
+            }
+            double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
+            if (!std::isfinite(cos)) cos = -1.0;
+            decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
+            decode_verified_count_++;
+            if (!(cos >= 0.9999) || decode_profile_) {
+                std::fprintf(stderr, "[aie2-decode-verify] %s %dx%d: cosine=%.8f max_abs=%.6f",
+                             is_geglu ? "ffn_geglu" : "ffn_swiglu", I, D, cos, max_abs);
+                if (nf_y || nf_ref) {
+                    std::fprintf(stderr, " (nf_y=%d nf_ref=%d)", nf_y, nf_ref);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+
     void verify_decode_bf16(const uint16_t* y, const qmat& W, const uint16_t* x, const char* tag) {
         std::vector<uint16_t> ref(static_cast<size_t>(W.rows));
         matmul_vec_fused(ref.data(), W, x);

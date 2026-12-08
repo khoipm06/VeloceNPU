@@ -103,7 +103,9 @@ inline std::vector<OverlayShape> default_overlay_catalog() {
 /// Index 0 (`128x512x512`) is always kept. Optional overlays whose tile K exceeds max_k (when
 /// max_k > 0) or tile N exceeds max_n (when max_n > 0) beyond the base tile are skipped, conserving
 /// amdxdna hw_context slots (6 per device on AIE2) when multiple engines are co-loaded.
-inline std::vector<OverlayShape> select_overlays_for_dims(int max_k, int max_n) {
+/// When `prefer_large_first` is true, large high-throughput tiles are prioritized ahead of the
+/// base tile (`128x512x512`), which stays at the end as a fallback.
+inline std::vector<OverlayShape> select_overlays_for_dims(int max_k, int max_n, bool prefer_large_first = false) {
     const auto catalog = default_overlay_catalog();
     std::vector<OverlayShape> selected;
     if (catalog.empty()) {
@@ -118,6 +120,9 @@ inline std::vector<OverlayShape> select_overlays_for_dims(int max_k, int max_n) 
         if (k_ok && n_ok) {
             selected.push_back(s);
         }
+    }
+    if (prefer_large_first && selected.size() > 1) {
+        std::rotate(selected.begin(), selected.begin() + 1, selected.end());
     }
     return selected;
 }
@@ -368,13 +373,16 @@ public:
     /// \brief Initialize overlays from `overlay_dir` sharing an existing `xrt::device*`.
     /// Optional `max_k` / `max_n` hints skip oversized overlays and `max_overlays` caps the count
     /// loaded to conserve amdxdna hw_context slots (6 per device on AIE2).
-    /// Returns true if at least the mandatory universal base tile (`128x512x512`) loaded.
+    /// When `prefer_large_first` is false (default), index 0 (`128x512x512`) is mandatory.
+    /// When `prefer_large_first` is true, large tiles are attempted first and `init()` succeeds as
+    /// long as at least one overlay loads (falling back down to `128x512x512`).
     bool init(xrt::device* shared_device,
               const std::string& overlay_dir,
               bool verbose = false,
               int max_k = 0,
               int max_n = 0,
-              int max_overlays = 0) {
+              int max_overlays = 0,
+              bool prefer_large_first = false) {
         std::lock_guard<std::mutex> lock(mtx_);
         shapes_.clear();
         overlays_.clear();
@@ -384,7 +392,8 @@ public:
             return false;
         }
 
-        const auto catalog = select_overlays_for_dims(max_k, max_n);
+        const bool require_first = !prefer_large_first;
+        const auto catalog = select_overlays_for_dims(max_k, max_n, prefer_large_first);
         for (size_t i = 0; i < catalog.size(); ++i) {
             if (max_overlays > 0 && static_cast<int>(shapes_.size()) >= max_overlays) {
                 break;
@@ -394,7 +403,7 @@ public:
             const std::filesystem::path xclbin_p = std::filesystem::path(overlay_dir) / (stem + ".xclbin");
             const std::filesystem::path insts_p = std::filesystem::path(overlay_dir) / (stem + ".bin");
             if (!std::filesystem::exists(xclbin_p) || !std::filesystem::exists(insts_p)) {
-                if (i == 0) {
+                if (require_first && i == 0) {
                     return false;
                 }
                 continue;
@@ -403,7 +412,7 @@ public:
                 auto rt = std::make_unique<OverlayRuntime>();
                 rt->shape = shape;
                 if (!load_overlay(*rt, xclbin_p, insts_p)) {
-                    if (i == 0) {
+                    if (require_first && i == 0) {
                         shapes_.clear();
                         overlays_.clear();
                         return false;
@@ -417,7 +426,7 @@ public:
                     std::fprintf(stderr, "[aie2_gemm] skipping optional overlay %s: %s\n",
                                  stem.c_str(), e.what());
                 }
-                if (i == 0) {
+                if (require_first && i == 0) {
                     shapes_.clear();
                     overlays_.clear();
                     return false;
@@ -759,7 +768,7 @@ private:
     std::vector<float> accum_buf_;
 #else
     template <typename DeviceT>
-    bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0, int = 0) {
+    bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0, int = 0, bool = false) {
         return false;
     }
 

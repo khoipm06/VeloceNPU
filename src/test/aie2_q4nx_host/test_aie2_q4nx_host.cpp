@@ -3,6 +3,7 @@
 
 #include "modules/aie2_q4nx_host.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -700,6 +701,348 @@ void test_mapped_q4nx_and_embedding() {
     }
 }
 
+void test_repack_32x128_and_16x128() {
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> sc_dist(0.01f, 0.25f);
+    std::uniform_real_distribution<float> mn_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+
+    auto fill_raw_32x128 = [&](int rows, int cols) {
+        const int rbs = rows / QB32x128_ROWS;
+        const int cbs = cols / QB32x128_COLS;
+        std::vector<uint8_t> buf(static_cast<size_t>(rbs) * cbs * QB32x128_BYTES);
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                uint8_t* blk = buf.data() + (static_cast<size_t>(rb) * cbs + cb) * QB32x128_BYTES;
+                uint16_t* sc = reinterpret_cast<uint16_t*>(blk);
+                uint16_t* mn = sc + 4 * 32;
+                uint8_t* qs = blk + 512;
+                for (int i = 0; i < 4 * 32; ++i) {
+                    sc[i] = f2bf(sc_dist(rng));
+                    mn[i] = f2bf(mn_dist(rng));
+                }
+                for (int i = 0; i < 2048; ++i) qs[i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+        return buf;
+    };
+
+    auto dequant_raw_32x128_oracle = [](const uint8_t* src, int rows, int cols) {
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * cols, 0);
+        const int rbs = rows / QB32x128_ROWS;
+        const int cbs = cols / QB32x128_COLS;
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                const uint8_t* blk = src + (static_cast<size_t>(rb) * cbs + cb) * QB32x128_BYTES;
+                const uint16_t* sc = reinterpret_cast<const uint16_t*>(blk);
+                const uint16_t* mn = sc + 4 * 32;
+                const uint8_t* qs = blk + 512;
+                for (int g = 0; g < 4; ++g) {
+                    for (int c = g * 32; c < (g + 1) * 32; ++c) {
+                        for (int p = 0; p < 2; ++p) {
+                            const uint8_t* b8 = qs + (static_cast<size_t>(p) * 128 + c) * 8;
+                            for (int j = 0; j < 8; ++j) {
+                                const int r0 = p * 16 + 2 * j;
+                                const int r1 = r0 + 1;
+                                const int qlo = b8[j] & 0x0F;
+                                const int qhi = (b8[j] >> 4) & 0x0F;
+                                out[static_cast<size_t>(rb * 32 + r0) * cols + cb * 128 + c] =
+                                    f2bf(bf2f(sc[g * 32 + r0]) * static_cast<float>(qlo) + bf2f(mn[g * 32 + r0]));
+                                out[static_cast<size_t>(rb * 32 + r1) * cols + cb * 128 + c] =
+                                    f2bf(bf2f(sc[g * 32 + r1]) * static_cast<float>(qhi) + bf2f(mn[g * 32 + r1]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    // 1. 32x128 -> 32x256 (exact + padded odd row-block & odd col128-block)
+    for (const auto& cfg : std::vector<std::array<int, 4>>{{64, 256, 64, 256}, {96, 384, 128, 512}}) {
+        const int sr = cfg[0], sc = cfg[1], dr = cfg[2], dc = cfg[3];
+        const auto raw = fill_raw_32x128(sr, sc);
+        const auto oracle = dequant_raw_32x128_oracle(raw.data(), sr, sc);
+        std::vector<uint8_t> dst(static_cast<size_t>(dr / QB_ROWS) * (dc / QB_COLS) * QB_BYTES, 0xAA);
+        check_true(repack_q4nx_32x128_to_32x256_vblocks2(dst.data(), raw.data(), sr, sc, dr, dc),
+                   "repack_q4nx_32x128_to_32x256_vblocks2 succeeds");
+        qmat m{dst.data(), dr, dc, false, 2, 0, 0};
+        std::vector<uint16_t> got(static_cast<size_t>(dr) * dc, 0xBEEF);
+        dequant_submatrix_bf16(got.data(), m, 0, 0, dr, dc, dc);
+        bool ok = true;
+        for (int r = 0; r < dr && ok; ++r) {
+            for (int c = 0; c < dc; ++c) {
+                const uint16_t exp = (r < sr && c < sc) ? oracle[static_cast<size_t>(r) * sc + c] : 0u;
+                if (got[static_cast<size_t>(r) * dc + c] != exp) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "repack_q4nx_32x128_to_32x256_vblocks2 bit-exact + zero-padded");
+    }
+    // Invalid dimensions must fail cleanly.
+    uint8_t dummy = 0;
+    check_true(!repack_q4nx_32x128_to_32x256_vblocks2(&dummy, &dummy, 32, 256, 32, 256),
+               "repack_32x128 rejects dst_rows not multiple of 64");
+    check_true(!repack_q4nx_32x128_to_32x256_vblocks2(&dummy, &dummy, 64, 128, 64, 128),
+               "repack_32x128 rejects dst_cols not multiple of 256");
+
+    auto fill_raw_16x128 = [&](int rows, int cols) {
+        const int rbs = rows / QB16x128_ROWS;
+        const int cbs = cols / QB16x128_COLS;
+        std::vector<uint8_t> buf(static_cast<size_t>(rbs) * cbs * QB16x128_BYTES);
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                uint8_t* blk = buf.data() + (static_cast<size_t>(rb) * cbs + cb) * QB16x128_BYTES;
+                uint16_t* sc = reinterpret_cast<uint16_t*>(blk);
+                uint16_t* mn = sc + 4 * 16;
+                uint8_t* qs = blk + 256;
+                for (int i = 0; i < 4 * 16; ++i) {
+                    sc[i] = f2bf(sc_dist(rng));
+                    mn[i] = f2bf(mn_dist(rng));
+                }
+                for (int i = 0; i < 1024; ++i) qs[i] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+        return buf;
+    };
+
+    auto dequant_raw_16x128_oracle = [](const uint8_t* src, int rows, int cols) {
+        std::vector<uint16_t> out(static_cast<size_t>(rows) * cols, 0);
+        const int rbs = rows / QB16x128_ROWS;
+        const int cbs = cols / QB16x128_COLS;
+        for (int rb = 0; rb < rbs; ++rb) {
+            for (int cb = 0; cb < cbs; ++cb) {
+                const uint8_t* blk = src + (static_cast<size_t>(rb) * cbs + cb) * QB16x128_BYTES;
+                const uint16_t* sc = reinterpret_cast<const uint16_t*>(blk);
+                const uint16_t* mn = sc + 4 * 16;
+                const uint8_t* qs = blk + 256;
+                for (int g = 0; g < 4; ++g) {
+                    for (int c = g * 32; c < (g + 1) * 32; ++c) {
+                        const uint8_t* b8 = qs + static_cast<size_t>(c) * 8;
+                        for (int j = 0; j < 8; ++j) {
+                            const int r0 = 2 * j;
+                            const int r1 = r0 + 1;
+                            const int qlo = b8[j] & 0x0F;
+                            const int qhi = (b8[j] >> 4) & 0x0F;
+                            out[static_cast<size_t>(rb * 16 + r0) * cols + cb * 128 + c] =
+                                f2bf(bf2f(sc[g * 16 + r0]) * static_cast<float>(qlo) + bf2f(mn[g * 16 + r0]));
+                            out[static_cast<size_t>(rb * 16 + r1) * cols + cb * 128 + c] =
+                                f2bf(bf2f(sc[g * 16 + r1]) * static_cast<float>(qhi) + bf2f(mn[g * 16 + r1]));
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    // 2. 16x128 -> 32x256 (exact + Gemma3-style padded odd 16-row & odd 128-col blocks)
+    for (const auto& cfg : std::vector<std::array<int, 4>>{{64, 256, 64, 256}, {80, 384, 128, 512}}) {
+        const int sr = cfg[0], sc = cfg[1], dr = cfg[2], dc = cfg[3];
+        const auto raw = fill_raw_16x128(sr, sc);
+        const auto oracle = dequant_raw_16x128_oracle(raw.data(), sr, sc);
+        std::vector<uint8_t> dst(static_cast<size_t>(dr / QB_ROWS) * (dc / QB_COLS) * QB_BYTES, 0xAA);
+        check_true(repack_q4nx_16x128_to_32x256_vblocks2(dst.data(), raw.data(), sr, sc, dr, dc),
+                   "repack_q4nx_16x128_to_32x256_vblocks2 succeeds");
+        qmat m{dst.data(), dr, dc, false, 2, 0, 0};
+        std::vector<uint16_t> got(static_cast<size_t>(dr) * dc, 0xBEEF);
+        dequant_submatrix_bf16(got.data(), m, 0, 0, dr, dc, dc);
+        bool ok = true;
+        for (int r = 0; r < dr && ok; ++r) {
+            for (int c = 0; c < dc; ++c) {
+                const uint16_t exp = (r < sr && c < sc) ? oracle[static_cast<size_t>(r) * sc + c] : 0u;
+                if (got[static_cast<size_t>(r) * dc + c] != exp) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "repack_q4nx_16x128_to_32x256_vblocks2 bit-exact + zero-padded");
+    }
+
+    // 3. Interleaved 16x128 up+gate repacker (Gemma3-style slice_rows=256, odd col128 padded to 256)
+    {
+        const int rows = 512, sc = 384, dc = 512, slice_rows = 256;
+        const auto raw_up = fill_raw_16x128(rows, sc);
+        const auto raw_gt = fill_raw_16x128(rows, sc);
+        const auto ora_up = dequant_raw_16x128_oracle(raw_up.data(), rows, sc);
+        const auto ora_gt = dequant_raw_16x128_oracle(raw_gt.data(), rows, sc);
+        const size_t slice_dst_bytes = static_cast<size_t>(slice_rows / QB_ROWS) * (dc / QB_COLS) * QB_BYTES;
+        std::vector<uint8_t> dst(static_cast<size_t>(rows / slice_rows) * 2 * slice_dst_bytes, 0x55);
+        check_true(repack_q4nx_16x128_up_gate_vblocks2(dst.data(), raw_up.data(), raw_gt.data(), rows, sc, dc, slice_rows),
+                   "repack_q4nx_16x128_up_gate_vblocks2 succeeds");
+        qmat w_up{dst.data(), rows, dc, false, 2, slice_rows / QB_ROWS, 2 * slice_dst_bytes};
+        qmat w_gt{dst.data() + slice_dst_bytes, rows, dc, false, 2, slice_rows / QB_ROWS, 2 * slice_dst_bytes};
+        std::vector<uint16_t> got_up(static_cast<size_t>(rows) * dc), got_gt(static_cast<size_t>(rows) * dc);
+        dequant_submatrix_bf16(got_up.data(), w_up, 0, 0, rows, dc, dc);
+        dequant_submatrix_bf16(got_gt.data(), w_gt, 0, 0, rows, dc, dc);
+        bool ok = true;
+        for (int r = 0; r < rows && ok; ++r) {
+            for (int c = 0; c < dc; ++c) {
+                const uint16_t eu = (c < sc) ? ora_up[static_cast<size_t>(r) * sc + c] : 0u;
+                const uint16_t eg = (c < sc) ? ora_gt[static_cast<size_t>(r) * sc + c] : 0u;
+                if (got_up[static_cast<size_t>(r) * dc + c] != eu ||
+                    got_gt[static_cast<size_t>(r) * dc + c] != eg) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "repack_q4nx_16x128_up_gate_vblocks2 interleaved views bit-exact + zero-padded");
+    }
+}
+
+void test_geglu_partial_rope_bias_and_linear_gqa() {
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    // 1. gelu_tanh_f32 extreme & finite checks + geglu_bf16
+    check_true(gelu_tanh_f32(-1e20f) == 0.0f && std::isfinite(gelu_tanh_f32(-1e20f)), "gelu_tanh_f32(-1e20) == 0");
+    check_true(gelu_tanh_f32(1e20f) == 1e20f && std::isfinite(gelu_tanh_f32(1e20f)), "gelu_tanh_f32(+1e20) == x");
+    check_true(gelu_tanh_f32(0.0f) == 0.0f, "gelu_tanh_f32(0) == 0");
+    {
+        const double x = 0.75;
+        const double ref = 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979323846) * (x + 0.044715 * x * x * x)));
+        check_true(std::fabs(gelu_tanh_f32(static_cast<float>(x)) - ref) < 1e-6, "gelu_tanh_f32(0.75) accurate");
+    }
+    {
+        const int n = 128;
+        std::vector<uint16_t> gate(n), up(n), out(n);
+        for (int i = 0; i < n; ++i) {
+            gate[i] = f2bf(dist(rng));
+            up[i] = f2bf(dist(rng));
+        }
+        geglu_bf16(out.data(), gate.data(), up.data(), static_cast<size_t>(n));
+        bool ok = true;
+        for (int i = 0; i < n; ++i) {
+            const uint16_t exp = f2bf(bf2f(f2bf(gelu_tanh_f32(bf2f(gate[i])))) * bf2f(up[i]));
+            if (out[i] != exp) ok = false;
+        }
+        check_true(ok, "geglu_bf16 exact vs scalar reference");
+    }
+
+    // 2. add_bias_rows_bf16 with strided rows + canary check
+    {
+        const int rows = 5, cols = 37, ldy = 48;
+        const uint16_t kCanary = 0xBEEF;
+        std::vector<uint16_t> y(static_cast<size_t>(rows) * ldy, kCanary);
+        std::vector<uint16_t> ref = y;
+        std::vector<uint16_t> bias(cols);
+        for (int c = 0; c < cols; ++c) bias[c] = f2bf(dist(rng));
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const uint16_t v = f2bf(dist(rng));
+                y[static_cast<size_t>(r) * ldy + c] = v;
+                ref[static_cast<size_t>(r) * ldy + c] = f2bf(bf2f(v) + bf2f(bias[c]));
+            }
+        }
+        add_bias_rows_bf16(y.data(), ldy, bias.data(), rows, cols);
+        check_true(y == ref, "add_bias_rows_bf16 matches reference and preserves stride canaries");
+    }
+
+    // 3. rope_head_partial (Phi-4: dh=128, rotary_dim=96, scaled cos/sin)
+    {
+        const int dh = 128, rotary_dim = 96, half = rotary_dim / 2;
+        const float rope_scale = 1.1902380714238083f;
+        std::vector<uint16_t> h(dh), h_orig(dh);
+        std::vector<float> cosv(half), sinv(half);
+        for (int i = 0; i < dh; ++i) h[i] = h_orig[i] = f2bf(dist(rng));
+        for (int i = 0; i < half; ++i) {
+            const float ang = 0.03f * static_cast<float>(i + 1) * 7.0f;
+            cosv[i] = std::cos(ang) * rope_scale;
+            sinv[i] = std::sin(ang) * rope_scale;
+        }
+        rope_head_partial(h.data(), cosv.data(), sinv.data(), dh, rotary_dim);
+        bool ok = true;
+        for (int i = 0; i < half; ++i) {
+            const float a = bf2f(h_orig[i]);
+            const float b = bf2f(h_orig[i + half]);
+            const uint16_t e0 = f2bf(a * cosv[i] - b * sinv[i]);
+            const uint16_t e1 = f2bf(b * cosv[i] + a * sinv[i]);
+            if (h[i] != e0 || h[i + half] != e1) ok = false;
+        }
+        for (int i = rotary_dim; i < dh; ++i) {
+            if (h[i] != h_orig[i]) ok = false;
+        }
+        check_true(ok, "rope_head_partial rotates [0..96) and leaves [96..128) untouched");
+    }
+
+    // 4. gqa_attention_linear_host: global GQA (nkv=2) AND circular sliding-window MQA (nkv=1, wrap-around)
+    auto verify_linear_gqa = [&](uint32_t nh, uint32_t nkv, uint32_t dh, int total_len, int window_size, const char* label) {
+        const uint32_t dq = nh * dh;
+        const uint32_t dk = nkv * dh;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+        const int cache_cap = (window_size > 0) ? window_size : total_len;
+        std::vector<uint16_t> q_all(static_cast<size_t>(total_len) * dq);
+        std::vector<uint16_t> k_all(static_cast<size_t>(total_len) * dk);
+        std::vector<uint16_t> v_all(static_cast<size_t>(total_len) * dk);
+        for (auto& x : q_all) x = f2bf(dist(rng) * 0.5f);
+        for (auto& x : k_all) x = f2bf(dist(rng) * 0.5f);
+        for (auto& x : v_all) x = f2bf(dist(rng) * 0.5f);
+
+        std::vector<uint16_t> k_cache(static_cast<size_t>(cache_cap) * dk, 0);
+        std::vector<uint16_t> v_cache(static_cast<size_t>(cache_cap) * dk, 0);
+        std::vector<uint16_t> out(static_cast<size_t>(total_len) * dq, 0);
+
+        // Run first half as a batch prefill, then remaining tokens one-by-one (testing circular overwrite for window_size > 0).
+        const int split = std::min(total_len, std::max(1, window_size > 0 ? window_size - 1 : total_len - 2));
+        for (int p = 0; p < split; ++p) {
+            const int slot = (window_size > 0) ? (p % window_size) : p;
+            std::memcpy(k_cache.data() + static_cast<size_t>(slot) * dk, k_all.data() + static_cast<size_t>(p) * dk, dk * sizeof(uint16_t));
+            std::memcpy(v_cache.data() + static_cast<size_t>(slot) * dk, v_all.data() + static_cast<size_t>(p) * dk, dk * sizeof(uint16_t));
+        }
+        gqa_attention_linear_host(out.data(), q_all.data(), k_cache.data(), v_cache.data(), split, 0, nh, nkv, dh, scale, window_size);
+        for (int p = split; p < total_len; ++p) {
+            const int slot = (window_size > 0) ? (p % window_size) : p;
+            std::memcpy(k_cache.data() + static_cast<size_t>(slot) * dk, k_all.data() + static_cast<size_t>(p) * dk, dk * sizeof(uint16_t));
+            std::memcpy(v_cache.data() + static_cast<size_t>(slot) * dk, v_all.data() + static_cast<size_t>(p) * dk, dk * sizeof(uint16_t));
+            gqa_attention_linear_host(out.data() + static_cast<size_t>(p) * dq,
+                                      q_all.data() + static_cast<size_t>(p) * dq,
+                                      k_cache.data(), v_cache.data(), 1, p, nh, nkv, dh, scale, window_size);
+        }
+
+        // Independent FP64 causal / sliding-window oracle directly over k_all/v_all.
+        const uint32_t rep = nh / nkv;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int p = 0; p < total_len; ++p) {
+            const int j_lo = (window_size > 0) ? std::max(0, p - window_size + 1) : 0;
+            for (uint32_t hd = 0; hd < nh; ++hd) {
+                const uint32_t kh = hd / rep;
+                std::vector<double> sc(static_cast<size_t>(p - j_lo + 1), 0.0);
+                double mx = -1e300;
+                for (int j = j_lo; j <= p; ++j) {
+                    double d = 0.0;
+                    for (uint32_t c = 0; c < dh; ++c) {
+                        d += static_cast<double>(bf2f(q_all[static_cast<size_t>(p) * dq + hd * dh + c])) *
+                             static_cast<double>(bf2f(k_all[static_cast<size_t>(j) * dk + kh * dh + c]));
+                    }
+                    sc[static_cast<size_t>(j - j_lo)] = d * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(j - j_lo)]);
+                }
+                double sum = 0.0;
+                for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                for (uint32_t c = 0; c < dh; ++c) {
+                    double acc = 0.0;
+                    for (int j = j_lo; j <= p; ++j) {
+                        acc += (sc[static_cast<size_t>(j - j_lo)] / sum) *
+                               static_cast<double>(bf2f(v_all[static_cast<size_t>(j) * dk + kh * dh + c]));
+                    }
+                    const double got = static_cast<double>(bf2f(out[static_cast<size_t>(p) * dq + hd * dh + c]));
+                    dot += got * acc; na += got * got; nb += acc * acc;
+                }
+            }
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        check_true(cos >= 0.9999, std::string(label) + " cosine=" + std::to_string(cos));
+    };
+
+    verify_linear_gqa(16, 2, 64, 7, 0, "gqa_attention_linear_host global nkv=2");
+    verify_linear_gqa(4, 1, 32, 9, 4, "gqa_attention_linear_host sliding ring nkv=1 window=4");
+}
+
 } // namespace
 
 int main() {
@@ -708,6 +1051,8 @@ int main() {
     test_gqa_attention_and_striped_kv();
     test_scalar_q4nx_fallbacks();
     test_mapped_q4nx_and_embedding();
+    test_repack_32x128_and_16x128();
+    test_geglu_partial_rope_bias_and_linear_gqa();
 
     if (host_has_avx512()) {
         if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {

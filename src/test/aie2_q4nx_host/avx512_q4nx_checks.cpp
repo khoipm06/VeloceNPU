@@ -475,6 +475,22 @@ int run_aie2_q4nx_avx512_tests() {
                    tag + ": matmul_vec_row_block_avx512 matches FP32 reference");
         check_true(max_err2 < 1e-4 && dot2 / (std::sqrt(na2 * nb2) + 1e-30) >= 0.999999,
                    tag + ": matmul_vec_row_pair_avx512 matches FP32 reference");
+
+        // AVX-512 fused GeGLU full & partial range vs unfused matmul_vec_fused + geglu_bf16.
+        qmat Wg{};
+        auto storage_g = make_synthetic_q4nx(Wg, 128, 512, is_signed, 2, 0, is_signed ? 8911 : 8912);
+        std::vector<uint16_t> u_ref(128), g_ref(128), out_ref(128), out_fused(128), out_rng(128, 0xBEEFu);
+        matmul_vec_fused(u_ref.data(), W, x.data());
+        matmul_vec_fused(g_ref.data(), Wg, x.data());
+        geglu_bf16(out_ref.data(), g_ref.data(), u_ref.data(), 128);
+        matmul_vec_geglu_fused(out_fused.data(), W, Wg, x.data());
+        matmul_vec_geglu_fused_range(out_rng.data(), W, Wg, x.data(), 1, 3);
+        bool rng_ok = (out_fused == out_ref);
+        for (int i = 0; i < 128 && rng_ok; ++i) {
+            const uint16_t exp = (i >= 32 && i < 96) ? out_ref[i] : 0xBEEFu;
+            if (out_rng[i] != exp) rng_ok = false;
+        }
+        check_true(rng_ok, tag + ": AVX-512 matmul_vec_geglu_fused + range bit-exact vs unfused");
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

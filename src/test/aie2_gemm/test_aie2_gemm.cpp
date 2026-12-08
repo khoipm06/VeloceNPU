@@ -176,6 +176,22 @@ void test_tile_planner() {
         check_true(k_wide.size() == 2 && k_wide[1].K == 2048 && k_wide[1].N == 512,
                    "select_overlays_for_dims(2048, 512) selects base + 256x2048x512");
         verify_exact_coverage(575, 768, 1280, gemma_emb, "gemma_emb_budget_qkv");
+
+        // Large-first priority order for single-slot large-M encoders (e.g. Whisper M=1500).
+        const auto whisper_pref = select_overlays_for_dims(5120, 5120, true);
+        check_true(whisper_pref.size() == 5 &&
+                       whisper_pref.front().M == 256 && whisper_pref.front().K == 2048 && whisper_pref.front().N == 2048 &&
+                       whisper_pref.back().M == 128 && whisper_pref.back().K == 512 && whisper_pref.back().N == 512,
+                   "select_overlays_for_dims(5120, 5120, prefer_large_first=true) prioritizes 256x2048x2048 and keeps 128x512x512 fallback last");
+        const auto small_pref = select_overlays_for_dims(512, 512, true);
+        check_true(small_pref.size() == 1 && small_pref[0].M == 128 && small_pref[0].K == 512 && small_pref[0].N == 512,
+                   "select_overlays_for_dims(512, 512, true) keeps single base overlay");
+
+        const std::vector<OverlayShape> large_only = {whisper_pref.front()};
+        verify_exact_coverage(1500, 1280, 5120, large_only, "whisper_1slot_fc1");
+        verify_exact_coverage(1500, 5120, 1280, large_only, "whisper_1slot_fc2");
+        verify_exact_coverage(3000, 384, 1280, large_only, "whisper_1slot_conv1");
+        verify_exact_coverage(64, 1280, 1280, large_only, "whisper_1slot_short_m");
     }
 }
 
