@@ -117,9 +117,9 @@ Official LiquidAI multimodal checkpoints (`LiquidAI/LFM3-VL-2B`, `LiquidAI/LFM3-
 
 To keep VeloceNPU's AIE2 (`NPU1`) stack decoupled from upstream FastFlowLM files and minimize merge conflicts when syncing upstream releases, AIE2-specific metadata, catalog overlays, server/CLI helpers, and engine implementations live in standalone VeloceNPU-owned modules wired through thin dispatch seams:
 
-1. **Profile-Flush Traits (`src/include/AutoModel/aie2_profile_traits.hpp`)**: `EngineProfileTraits<Engine>` maps each AIE2 engine type to its `<engine>_flush_profile` export symbol and Windows module name inside `FlmBackend<Engine>`, keeping `src/common/AutoModel/builtin_backends.cpp` at **0 lines diff** vs upstream.
+1. **Profile-Flush Traits (`src/include/AutoModel/aie2_profile_traits.hpp`)**: `EngineProfileTraits<Engine>` maps all eight AIE2-flushing engine types (`llama_npu`, `qwen2_npu`, `qwen3_npu`, `gemma_text_npu`, `lfm2_npu`, `lfm3_npu`, `phi4_npu`, and `whisper_npu`) to their `<engine>_flush_profile` export symbol and Windows module name, consumed automatically by `FlmBackend<Engine>` and `ScopedEngineProfileFlush<whisper_npu>` so `src/common/AutoModel/builtin_backends.cpp` stays at **0 lines diff** and `src/common/whisper/modeling_whisper.cpp` carries a 1-line RAII guard.
 2. **Centralized Request-Boundary Flushing & Thin Server/CLI Hooks**: `AutoModel::ProfileFlushGuard` inside `AutoModel::_shared_generate()`, the five custom AIE2 `generate()` overrides, and `AutoModel::_clear_live_context()` flush AIE2 decode profile/verify summaries across both CLI and HTTP requests with zero `flush_profile()` calls in `src/server/rest_handler.cpp`. OpenAI `input_audio` extraction/validation lives in `src/server/input_audio_extract.hpp`, and CLI `SIGINT` cancellation plus `chat_format_spec` reasoning-filter wiring live in `src/include/think_filter.hpp`.
-3. **Runtime Catalog & Model-Info Overlays (`src/model_list_aie2.json`, `src/model_info_aie2.json`)**: AIE2 `"aie2"` platform tags and AIE2-only multimodal entries (`lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`) are stored in standalone overlay manifests staged and installed alongside `src/model_list.json` and `src/model_info.json`, merged at runtime via `src/include/AutoModel/aie2_catalog_overlay.hpp` so both upstream JSON files stay at **0 lines diff**.
+3. **Runtime Catalog & Model-Info Overlays (`src/model_list_aie2.json`, `src/model_info_aie2.json`)**: AIE2 `"aie2"` platform tags and AIE2-only multimodal entries (`lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`) are stored in standalone overlay manifests staged, installed, and packaged (`.deb` and Linux portable tarballs) alongside `src/model_list.json` and `src/model_info.json`, merged at runtime via `src/include/AutoModel/aie2_catalog_overlay.hpp` so both upstream JSON files stay at **0 lines diff**.
 4. **Sibling Engine Adapters (`flm-dev-kit/FLM_DLL/detail/*/*_aie2.{hpp,cpp}`)**: All nine AIE2 engines isolate their runner state, weight loaders, execution paths, KV snapshot helpers, and `<engine>_flush_profile` registries in sibling `*_aie2.{hpp,cpp}` files (`gemma_embedding_aie2.hpp` header-only to respect non-inline sequence helpers) discovered automatically by `src/cmake/devkit_engine.cmake` (`CONFIGURE_DEPENDS`) and upstream `*.cpp` globs. Upstream engine headers and sources retain only 1–2 line dispatch hooks and an opaque `std::unique_ptr<aie2_state>` member, restoring all six `*_model_def.hpp` headers (`llama`, `qwen3`, `qwen2`, `phi4`, `lfm2`, `lfm3`) to **0 lines diff** while preserving zero GNU-unique DSO symbol clashes (`devkit_symbol_clash.py`) and clean `FLM_USE_HRX=ON` builds.
 
 Measured diff churn across modified upstream files (`git diff --numstat --diff-filter=M` vs `rocm-upstream/main`):
@@ -130,12 +130,13 @@ Measured diff churn across modified upstream files (`git diff --numstat --diff-f
 | `src/model_list.json` + `src/model_info.json` | `+362 / -22` (`384`) | `0` | `100.0%` |
 | `src/server/rest_handler.cpp` | `+21 / -1` (`22`) | `+5 / -1` (`6`) | `72.7%` |
 | `src/runner/runner.cpp` | `+58 / -5` (`63`) | `+21 / -5` (`26`) | `58.7%` |
+| `src/common/whisper/modeling_whisper.cpp` | `+15 / -1` (`16`) | `+7 / -1` (`8`) | `50.0%` |
 | `llama_npu`, `qwen3_npu`, `qwen2_npu`, `phi4_npu` (each) | `497–529` | `+33 / -2` (`35`) | `93.0–93.4%` |
 | `lfm2_npu` / `gemma_text_npu` | `656` / `666` | `41` / `41` | `93.8%` |
 | `gemma_embedding` | `288` | `+13 / -0` (`13`) | `95.5%` |
 | `whisper_npu` | `+893 / -31` (`924`) | `+77 / -25` (`102`) | `89.0%` |
 | `lfm3_npu` (excl. `lfm3_cpu.hpp` AVX-512 delegation) | `+818 / -169` (`987`) | `+49 / -13` (`62`) | `93.7%` |
-| **All modified upstream files (repository total)** | **`77` files, `+6,972 / -987` (`7,959`)** | **`74` files, `+1,876 / -623` (`2,499`)** | **`68.6%` (`-5,460` lines)** |
+| **All modified upstream files (repository total)** | **`77` files, `+6,972 / -987` (`7,959`)** | **`75` files, `+1,914 / -623` (`2,537`)** | **`68.1%` (`-5,422` lines)** |
 
 ## Current Boundaries & Roadmap
 
