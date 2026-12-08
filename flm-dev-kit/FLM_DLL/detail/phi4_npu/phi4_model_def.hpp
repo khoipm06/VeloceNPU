@@ -222,7 +222,7 @@ struct phi4_desc {
             w_rope_ptr[i] = bf16(std::cos(inv_freq[i] * idx) * ROPE_SCALE);
             w_rope_ptr[i + DH / 2] = bf16(std::sin(inv_freq[i] * idx) * ROPE_SCALE);
         }
-        rope_weights.sync_to_device();
+        if (rope_weights.has_bo()) rope_weights.sync_to_device();
     }
 
     /// @brief Interleaves rows of a quantized weight in groups of `vertical_blocks`
@@ -344,8 +344,8 @@ struct phi4_desc {
             desc_post.load();
         }
 
-        proj_weights.sync_to_device();
-        rms_weights.sync_to_device();
+        if (proj_weights.has_bo()) proj_weights.sync_to_device();
+        if (rms_weights.has_bo()) rms_weights.sync_to_device();
     }
 
     /// @brief Loads the output projection and the final norm.
@@ -355,7 +355,7 @@ struct phi4_desc {
             buffer<bf16> w_rms;
             q4nx.load_weights(w_rms, final_norm.name);
             memcpy(final_rms_weight.data(), w_rms.data(), D * sizeof(bf16));
-            final_rms_weight.sync_to_device();
+            if (final_rms_weight.has_bo()) final_rms_weight.sync_to_device();
             final_norm.load();
         }
         {
@@ -363,7 +363,7 @@ struct phi4_desc {
             buffer<u8> w_lm_head;
             q4nx.load_weights(w_lm_head, lm_head.name);
             reorder_cpy(lm_head_weights.data(), w_lm_head, D, lm_head.dtype);
-            lm_head_weights.sync_to_device();
+            if (lm_head_weights.has_bo()) lm_head_weights.sync_to_device();
             lm_head.load();
         }
     }
