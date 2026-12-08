@@ -1025,6 +1025,12 @@ std::shared_ptr<decode_constraint> AutoModel::make_constraint(const chat_constra
 }
 
 std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    struct ProfileFlushGuard {
+        AutoModel* self;
+        ~ProfileFlushGuard() {
+            if (self) self->flush_profile();
+        }
+    } profile_flush_guard{this};
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){

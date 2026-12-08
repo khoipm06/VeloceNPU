@@ -1209,6 +1209,7 @@ void RestHandler::handle_generate(const json& request,
             // std::cout << "history: " << history.first << std::endl;
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
             ostream.finalize_generate(meta_info, history.second);
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
         } else {
             // Non-streaming response
@@ -1254,6 +1255,7 @@ void RestHandler::handle_generate(const json& request,
                 {"done_reason", stop_reason_to_string(meta_info.stop_reason)}
             };
             // std::cout << "history: " << history.first << std::endl;
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
             send_response(response);
         }
@@ -1340,6 +1342,7 @@ void RestHandler::handle_chat(const json& request,
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
             
             ostream.finalize_chat(meta_info);
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
             // auto history = this->chat_engine->get_history();
             // std::cout << "history: " << history.first << std::endl;
@@ -1383,6 +1386,7 @@ void RestHandler::handle_chat(const json& request,
                 {"eval_duration", meta_info.decoding_duration},
                 {"done_reason", stop_reason_to_string(meta_info.stop_reason)}
             };
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
             send_response(response);
 
@@ -1850,6 +1854,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 send_stream_error(OpenAIExceptionResponse(e));
             }
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
         }
         else {
@@ -1927,6 +1932,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 header_print("❌ ", "Generation Cancelled!");
                 this->prompt_cache.reset();
             }
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
             send_response(response);
         }
@@ -2238,6 +2244,7 @@ void RestHandler::handle_openai_completion(const json& request,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 send_stream_error(OpenAIExceptionResponse(e));
             }
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
 
             this->auto_chat_engine->clear_context();
@@ -2298,6 +2305,7 @@ void RestHandler::handle_openai_completion(const json& request,
                 }}
             };
             if (meta_info.prefix_cache.valid) response["usage"]["flm_prefix_cache"] = prefix_cache_usage_json(meta_info.prefix_cache);
+            if (this->auto_chat_engine) this->auto_chat_engine->flush_profile();
             log_request_summary(meta_info, this->auto_chat_engine->get_current_context_length(), this->auto_chat_engine->get_max_length());
             send_response(response);
         }

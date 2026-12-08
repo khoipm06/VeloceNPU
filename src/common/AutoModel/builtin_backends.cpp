@@ -57,22 +57,25 @@ namespace {
 /// \param registry the registry to populate
 /// \param family the family name, as in details.family
 template <class Engine>
-void RegisterFlm(BackendRegistry& registry, const char* family) {
+void RegisterFlm(BackendRegistry& registry,
+                 const char* family,
+                 const char* flush_symbol = nullptr,
+                 const char* windows_module = nullptr) {
     registry.register_backend(family, kFlmBackendId,
-                              flm_factory<Engine>());
+                              flm_factory<Engine>(flush_symbol, windows_module));
 }
 
 }  // namespace
 
 void register_builtin_backends(BackendRegistry& registry) {
-    RegisterFlm<llama_npu>(registry, "llama3");
-    RegisterFlm<llama_npu>(registry, "deepseek-r1");
-    RegisterFlm<qwen3_npu>(registry, "deepseek-r1-0528");
-    RegisterFlm<qwen2_npu>(registry, "qwen2");
+    RegisterFlm<llama_npu>(registry, "llama3", "llama_npu_flush_profile", "llama_npu.dll");
+    RegisterFlm<llama_npu>(registry, "deepseek-r1", "llama_npu_flush_profile", "llama_npu.dll");
+    RegisterFlm<qwen3_npu>(registry, "deepseek-r1-0528", "qwen3_npu_flush_profile", "qwen3_npu.dll");
+    RegisterFlm<qwen2_npu>(registry, "qwen2", "qwen2_npu_flush_profile", "qwen2_npu.dll");
     RegisterFlm<qwen2vl_npu>(registry, "qwen2vl");
-    RegisterFlm<qwen3_npu>(registry, "qwen3");
-    RegisterFlm<qwen3_npu>(registry, "qwen3-it");
-    RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_npu>(registry, "qwen3", "qwen3_npu_flush_profile", "qwen3_npu.dll");
+    RegisterFlm<qwen3_npu>(registry, "qwen3-it", "qwen3_npu_flush_profile", "qwen3_npu.dll");
+    RegisterFlm<qwen3_npu>(registry, "qwen3-tk", "qwen3_npu_flush_profile", "qwen3_npu.dll");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
@@ -84,7 +87,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
     RegisterFlm<gemma_npu>(registry, "gemma3");
-    RegisterFlm<gemma_text_npu>(registry, "gemma3-text");
+    RegisterFlm<gemma_text_npu>(registry, "gemma3-text", "gemma_text_npu_flush_profile", "gemma_text_npu.dll");
     RegisterFlm<gemma4e_npu>(registry, "gemma4e");
     RegisterFlm<gemma4e_flash>(registry, "gemma4e-flash");
     RegisterFlm<gemma4e_dflash>(registry, "gemma4e-dflash");
@@ -93,11 +96,11 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
     RegisterFlm<gpt_oss_npu>(registry, "gpt-oss");
-    RegisterFlm<lfm2_npu>(registry, "lfm2");
-    RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk");
-    RegisterFlm<lfm3_npu>(registry, "lfm3");
+    RegisterFlm<lfm2_npu>(registry, "lfm2", "lfm2_npu_flush_profile", "lfm2_npu.dll");
+    RegisterFlm<lfm2_npu>(registry, "lfm2.5-tk", "lfm2_npu_flush_profile", "lfm2_npu.dll");
+    RegisterFlm<lfm3_npu>(registry, "lfm3", "lfm3_npu_flush_profile", "lfm3_npu.dll");
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
-    RegisterFlm<phi4_npu>(registry, "phi4");
+    RegisterFlm<phi4_npu>(registry, "phi4", "phi4_npu_flush_profile", "phi4_npu.dll");
 
 #if defined(FLM_ENABLE_CORE)
     registry.register_backend("gemma4e", flm::backend::kCoreBackendId,

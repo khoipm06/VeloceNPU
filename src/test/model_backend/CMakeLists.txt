@@ -16,6 +16,9 @@ target_include_directories(test_model_backend PRIVATE
 if(WIN32)
     target_compile_definitions(test_model_backend PRIVATE
         WIN32_LEAN_AND_MEAN NOMINMAX)
+else()
+    target_link_libraries(test_model_backend PRIVATE ${CMAKE_DL_LIBS})
+    target_link_options(test_model_backend PRIVATE -rdynamic)
 endif()
 
 enable_testing()

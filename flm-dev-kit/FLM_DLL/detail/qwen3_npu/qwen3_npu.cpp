@@ -775,12 +775,23 @@ qwen3_npu::Impl::~Impl(){
     this->lm_head.reset();
 }
 */
+namespace {
+std::mutex g_qwen3_live_mtx;
+std::unordered_map<const void*, std::function<void()>> g_qwen3_live_flushers;
+}
+
 // ===============================================
 // Externals for qwen3_npu
 // ===============================================
 qwen3_npu::qwen3_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
 {
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    std::lock_guard<std::mutex> lock(g_qwen3_live_mtx);
+    g_qwen3_live_flushers[this] = [impl = this->_impl]() {
+        if (impl && impl->aie2_runner) {
+            impl->aie2_runner->flush_profile();
+        }
+    };
 }
 
 buffer<bf16> qwen3_npu::forward(int ids)
@@ -870,7 +881,21 @@ extern "C" const flm_state_api* qwen3_npu_state_api(void* engine)
     return hybrid_state_api<qwen3_npu>(engine);
 }
 
+extern "C" FLM_AIE2_EXPORT void qwen3_npu_flush_profile(void* engine)
+{
+    if (!engine) return;
+    std::lock_guard<std::mutex> lock(g_qwen3_live_mtx);
+    auto it = g_qwen3_live_flushers.find(engine);
+    if (it != g_qwen3_live_flushers.end() && it->second) {
+        it->second();
+    }
+}
+
 qwen3_npu::~qwen3_npu()
 {
+    {
+        std::lock_guard<std::mutex> lock(g_qwen3_live_mtx);
+        g_qwen3_live_flushers.erase(this);
+    }
     delete this->_impl;
 }

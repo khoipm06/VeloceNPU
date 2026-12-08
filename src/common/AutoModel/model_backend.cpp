@@ -9,6 +9,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace flm::backend {
 namespace {
@@ -35,6 +46,41 @@ std::string EnvBackend() {
 }
 
 }  // namespace
+
+bool flush_optional_engine_profile(const char* symbol,
+                                   void* engine,
+                                   const char* windows_module) noexcept {
+    if (!symbol || !*symbol || !engine) {
+        return false;
+    }
+    using FlushFn = void (*)(void*);
+    FlushFn fn = nullptr;
+#ifdef _WIN32
+    HMODULE mod = (windows_module && *windows_module)
+        ? ::GetModuleHandleA(windows_module)
+        : nullptr;
+    if (mod) {
+        fn = reinterpret_cast<FlushFn>(::GetProcAddress(mod, symbol));
+    }
+    if (!fn) {
+        if (HMODULE self = ::GetModuleHandleA(nullptr)) {
+            fn = reinterpret_cast<FlushFn>(::GetProcAddress(self, symbol));
+        }
+    }
+#else
+    (void)windows_module;
+    fn = reinterpret_cast<FlushFn>(::dlsym(RTLD_DEFAULT, symbol));
+#endif
+    if (!fn) {
+        return false;
+    }
+    try {
+        fn(engine);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
 
 BackendRegistry& BackendRegistry::instance() {
     static BackendRegistry registry;

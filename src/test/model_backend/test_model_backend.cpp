@@ -21,6 +21,7 @@ using flm::backend::BackendTraits;
 using flm::backend::kFlmBackendId;
 using flm::backend::kCoreBackendId;
 using flm::backend::ModelBackend;
+using flm::backend::flush_optional_engine_profile;
 using flm::backend::resolve_backend_selection;
 
 /// \brief the builtin set, emptied
@@ -30,6 +31,18 @@ using flm::backend::resolve_backend_selection;
 namespace flm::backend {
 void register_builtin_backends(BackendRegistry&) {}
 }  // namespace flm::backend
+
+#if defined(_WIN32)
+#define FLM_TEST_EXPORT __declspec(dllexport)
+#else
+#define FLM_TEST_EXPORT __attribute__((visibility("default")))
+#endif
+
+extern "C" FLM_TEST_EXPORT void flm_test_optional_profile_flush_hook(void* engine) {
+    if (engine) {
+        *static_cast<int*>(engine) += 1;
+    }
+}
 
 namespace {
 
@@ -404,6 +417,20 @@ void test_resolution_rejects_with_a_readable_message() {
     RequireContains(no_family, "(none)");
 }
 
+void test_optional_engine_profile_flush() {
+    int calls = 0;
+    TEST_REQUIRE(!flush_optional_engine_profile(nullptr, &calls));
+    TEST_REQUIRE(!flush_optional_engine_profile("", &calls));
+    TEST_REQUIRE(!flush_optional_engine_profile("flm_test_optional_profile_flush_hook", nullptr));
+    TEST_REQUIRE(!flush_optional_engine_profile("flm_definitely_missing_profile_flush_sym", &calls));
+    TEST_REQUIRE(calls == 0);
+
+    TEST_REQUIRE(flush_optional_engine_profile("flm_test_optional_profile_flush_hook", &calls));
+    TEST_REQUIRE(calls == 1);
+    TEST_REQUIRE(flush_optional_engine_profile("flm_test_optional_profile_flush_hook", &calls));
+    TEST_REQUIRE(calls == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -425,6 +452,8 @@ int main() {
             "adding core leaves the flm families alone");
     RunTest(test_resolution_rejects_with_a_readable_message,
             "resolution rejects with a readable message");
+    RunTest(test_optional_engine_profile_flush,
+            "optional engine profile flush hook resolves dynamically and fails safely");
     std::cout << "All model backend tests passed\n";
     return 0;
 }

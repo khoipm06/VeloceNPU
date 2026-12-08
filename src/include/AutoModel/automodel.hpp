@@ -549,6 +549,13 @@ public:
 	/// \brief Verbose
 	void verbose();
 
+	/// \brief Flush any buffered backend per-generation profile/verify summaries.
+	void flush_profile() {
+		if (this->backend_) {
+			this->backend_->flush_profile();
+		}
+	}
+
 	/// \brief total time held by one profiler slot, in ms
 	/// \param slot index into profiler_list, see profiler_type
 	float get_profiler_ms(int slot){

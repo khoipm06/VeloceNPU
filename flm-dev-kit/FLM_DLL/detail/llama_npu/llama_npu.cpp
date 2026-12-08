@@ -703,11 +703,22 @@ void llama_npu::Impl::update_max_length(uint32_t MAX_L){
 ///@brief destructor of llama_npu
 llama_npu::Impl::~Impl() = default;
 
+namespace {
+std::mutex g_llama_live_mtx;
+std::unordered_map<const void*, std::function<void()>> g_llama_live_flushers;
+}
+
 // ===============================================
 // Externals for llama_npu
 // ===============================================
 llama_npu::llama_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    std::lock_guard<std::mutex> lock(g_llama_live_mtx);
+    g_llama_live_flushers[this] = [impl = this->_impl]() {
+        if (impl && impl->aie2_runner) {
+            impl->aie2_runner->flush_profile();
+        }
+    };
 }
 
 buffer<bf16> llama_npu::forward(int ids){
@@ -778,9 +789,22 @@ int llama_npu::write_state_kv(const hybrid_engine_state& state){
 }
 
 llama_npu::~llama_npu(){
+    {
+        std::lock_guard<std::mutex> lock(g_llama_live_mtx);
+        g_llama_live_flushers.erase(this);
+    }
     delete this->_impl;
 }
 
 extern "C" const flm_state_api* llama_npu_state_api(void* engine){
     return hybrid_state_api<llama_npu>(engine);
+}
+
+extern "C" FLM_AIE2_EXPORT void llama_npu_flush_profile(void* engine){
+    if (!engine) return;
+    std::lock_guard<std::mutex> lock(g_llama_live_mtx);
+    auto it = g_llama_live_flushers.find(engine);
+    if (it != g_llama_live_flushers.end() && it->second) {
+        it->second();
+    }
 }

@@ -18,6 +18,8 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -411,6 +413,14 @@ inline uint16_t f2bf(float f) {
 #ifndef FLM_Q4NX_HOST_STANDALONE
 inline uint16_t* u16p(bf16* p) { return reinterpret_cast<uint16_t*>(p); }
 inline const uint16_t* u16p(const bf16* p) { return reinterpret_cast<const uint16_t*>(p); }
+#endif
+
+#if defined(_WIN32)
+#define FLM_AIE2_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FLM_AIE2_EXPORT __attribute__((visibility("default")))
+#else
+#define FLM_AIE2_EXPORT
 #endif
 
 #if defined(__GNUC__) && !defined(_WIN32)
@@ -2273,9 +2283,14 @@ public:
         }
     }
 
+    void flush_profile() {
+        flush_decode_profile(engine_name_.c_str());
+    }
+
     void flush_decode_profile(const char* engine_name) {
         if (!q4mv_ || !q4mv_->ready()) return;
         const auto st = q4mv_->stats();
+        bool emitted = false;
         if (decode_verify_ && decode_verified_count_ > 0) {
             std::fprintf(stderr, "[%s-aie2-decode-verify] projections=%llu worst_cosine=%.8f\n",
                          engine_name,
@@ -2283,6 +2298,7 @@ public:
                          decode_worst_cosine_);
             decode_verified_count_ = 0;
             decode_worst_cosine_ = 1.0;
+            emitted = true;
         }
         if (decode_profile_ && st.calls > 0) {
             const double mb = static_cast<double>(st.total_bytes) / (1024.0 * 1024.0);
@@ -2312,17 +2328,23 @@ public:
                              mb, st.total_ms, st.wait_ms, gbps);
             }
             q4mv_->reset_stats();
+            emitted = true;
+        }
+        if (emitted) {
+            std::fflush(stderr);
         }
     }
 
     void end_prefill(int total_tokens, const char* engine_name) {
         if (!engine_ || !engine_->ready()) return;
         const auto st = engine_->stats_snapshot();
+        bool emitted = false;
         if (verify_ && verified_count_ > 0) {
             std::fprintf(stderr, "[%s-aie2-verify] summary: projections=%llu worst_cosine=%.8f\n",
                          engine_name,
                          static_cast<unsigned long long>(verified_count_),
                          worst_cosine_);
+            emitted = true;
         }
         if (profile_ && st.calls > 0) {
             const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -2335,6 +2357,10 @@ public:
                          static_cast<unsigned long long>(st.calls),
                          static_cast<unsigned long long>(st.dispatches),
                          st.total_ms, st.wait_ms, st.prep_ms, gflops);
+            emitted = true;
+        }
+        if (emitted) {
+            std::fflush(stderr);
         }
     }
 

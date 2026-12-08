@@ -24,7 +24,10 @@ namespace flm::backend {
 template <class Engine>
 class FlmBackend final : public ModelBackend {
 public:
-    explicit FlmBackend(const BackendContext& context) {
+    explicit FlmBackend(const BackendContext& context,
+                        const char* flush_symbol = nullptr,
+                        const char* windows_module = nullptr)
+        : flush_symbol_(flush_symbol), windows_module_(windows_module) {
         if (!context.config) {
             throw std::runtime_error("flm backend needs an LM_Config");
         }
@@ -47,17 +50,24 @@ public:
 
     std::string id() const override { return kFlmBackendId; }
 
+    void flush_profile() override {
+        flush_optional_engine_profile(flush_symbol_, engine_.get(), windows_module_);
+    }
+
 private:
     std::unique_ptr<Engine> engine_;
+    const char* flush_symbol_ = nullptr;
+    const char* windows_module_ = nullptr;
 };
 
 /// \brief a factory building FlmBackend<Engine>
 /// \tparam Engine the concrete engine type
 /// \return a factory suitable for BackendRegistry::register_backend
 template <class Engine>
-BackendFactory flm_factory() {
-    return [](const BackendContext& context) -> std::unique_ptr<ModelBackend> {
-        return std::make_unique<FlmBackend<Engine>>(context);
+BackendFactory flm_factory(const char* flush_symbol = nullptr,
+                           const char* windows_module = nullptr) {
+    return [flush_symbol, windows_module](const BackendContext& context) -> std::unique_ptr<ModelBackend> {
+        return std::make_unique<FlmBackend<Engine>>(context, flush_symbol, windows_module);
     };
 }
 

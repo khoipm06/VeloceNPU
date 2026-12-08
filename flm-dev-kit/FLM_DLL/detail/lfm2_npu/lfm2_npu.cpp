@@ -882,11 +882,22 @@ int lfm2_npu::Impl::write_state(const hybrid_engine_state& state){
 ///@brief destructor of lfm2_npu
 lfm2_npu::Impl::~Impl() = default;
 
+namespace {
+std::mutex g_lfm2_live_mtx;
+std::unordered_map<const void*, std::function<void()>> g_lfm2_live_flushers;
+}
+
 // ===============================================
 // Externals for lfm2_npu
 // ===============================================
 lfm2_npu::lfm2_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    std::lock_guard<std::mutex> lock(g_lfm2_live_mtx);
+    g_lfm2_live_flushers[this] = [impl = this->_impl]() {
+        if (impl && impl->aie2_runner) {
+            impl->aie2_runner->flush_profile();
+        }
+    };
 }
 
 buffer<bf16> lfm2_npu::forward(int ids){
@@ -960,6 +971,19 @@ extern "C" const flm_state_api* lfm2_npu_state_api(void* engine){
     return hybrid_state_api<lfm2_npu>(engine);
 }
 
+extern "C" FLM_AIE2_EXPORT void lfm2_npu_flush_profile(void* engine){
+    if (!engine) return;
+    std::lock_guard<std::mutex> lock(g_lfm2_live_mtx);
+    auto it = g_lfm2_live_flushers.find(engine);
+    if (it != g_lfm2_live_flushers.end() && it->second) {
+        it->second();
+    }
+}
+
 lfm2_npu::~lfm2_npu(){
+    {
+        std::lock_guard<std::mutex> lock(g_lfm2_live_mtx);
+        g_lfm2_live_flushers.erase(this);
+    }
     delete this->_impl;
 }

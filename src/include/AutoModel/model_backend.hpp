@@ -148,7 +148,19 @@ public:
     ///       packages (Gemma 4) omit. Whether the package has a BOS at all is
     ///       still the file's statement.
     virtual std::optional<int> forced_bos_id() const { return std::nullopt; }
+
+    /// \brief Flush any buffered per-generation profiling/verification summaries.
+    /// \note Called at generation/request boundaries; safe no-op for backends
+    ///       without buffered telemetry or prebuilt libraries without the hook.
+    virtual void flush_profile() {}
 };
+
+/// \brief Invoke an optional `extern "C" void sym(void* engine)` profile-flush
+///        hook exported by an engine shared library, without creating a link-time
+///        dependency on prebuilt AIE2P libraries that do not export it.
+bool flush_optional_engine_profile(const char* symbol,
+                                   void* engine,
+                                   const char* windows_module = nullptr) noexcept;
 
 using BackendFactory =
     std::function<std::unique_ptr<ModelBackend>(const BackendContext&)>;
