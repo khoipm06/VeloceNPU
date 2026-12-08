@@ -4,13 +4,14 @@
 #include "lm_config.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "npu_utils/npu_utils.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 
 struct WhisperLMHead {
 public:
     WhisperLMHead(){}
-    WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu);
+    WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu, flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr);
     ~WhisperLMHead();
-    void load_weights(Q4NX& q4nx);
+    void load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped = nullptr);
     void sync_from_device();
     void execute();
     buffer<bf16> wait();
@@ -48,17 +49,35 @@ public:
     uint32_t chunk_size;
     buffer<bf16> logits;
 
+    // ---- AIE2 (NPU1) lm_head path ----
+    bool is_aie2 = false;
+    flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr;
+    uint32_t aie2_vocab_padded = 0;
+    flm::aie2::Q4MvWeightBo aie2_lm_bo;
+    std::vector<uint8_t> aie2_lm_storage;
+    flm::q4nx::qmat aie2_lm_w{};
+    std::vector<uint16_t> aie2_logits_padded;
+
     void _generate_seq();
 };
 
-WhisperLMHead::WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu) : config(config), npu(npu){
+WhisperLMHead::WhisperLMHead(Whisper_Config config, npu_xclbin_manager *npu, flm::q4nx::Aie2LinearRunner* aie2_runner)
+    : config(config), npu(npu), aie2_runner(aie2_runner){
     vocab_size = config.get("vocab_size");
     hidden_size = config.get("hidden_size");
-    vocab_size_padded = (vocab_size + padding_size - 1) / padding_size * padding_size;
-    chunk_size = vocab_size_padded / split_apps;
     if (hidden_size % 128 != 0){
         hidden_size = (hidden_size / 128 + 1) * 128;
     }
+    is_aie2 = (npu == nullptr || npu->get_device_gen() == npu_device::device_npu1);
+    if (is_aie2) {
+        aie2_vocab_padded = (vocab_size + 63u) / 64u * 64u;
+        lm_head_x = buffer<bf16>(hidden_size);
+        logits = buffer<bf16>(vocab_size);
+        aie2_logits_padded.assign(aie2_vocab_padded, 0);
+        return;
+    }
+    vocab_size_padded = (vocab_size + padding_size - 1) / padding_size * padding_size;
+    chunk_size = vocab_size_padded / split_apps;
     blocks_per_row = hidden_size / 128;
     assert(blocks_per_row <= 64);
     // assert(a_block_size * blocks_per_row <= 1024);
@@ -156,7 +175,44 @@ void WhisperLMHead::_generate_seq(){
     seq.cmds2seq();
 }
 
-void WhisperLMHead::load_weights(Q4NX& q4nx){
+void WhisperLMHead::load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped){
+    if (is_aie2) {
+        const size_t raw_bytes = static_cast<size_t>(vocab_size) * static_cast<size_t>(hidden_size) * 5 / 8;
+        const size_t dst_bytes = static_cast<size_t>(aie2_vocab_padded) * static_cast<size_t>(hidden_size) * 5 / 8;
+        const uint8_t* raw_ptr = nullptr;
+        buffer<u8> tmp;
+        if (mapped) {
+            if (const auto* s = mapped->view("lm_head.weight"); s && s->byte_size == raw_bytes) {
+                raw_ptr = s->data;
+            }
+        }
+        if (!raw_ptr) {
+            q4nx.load_weights(tmp, "lm_head.weight");
+            raw_ptr = tmp.data();
+        }
+        if (aie2_runner && aie2_runner->decode_ready()) {
+            aie2_lm_bo = aie2_runner->alloc_weight_bo(dst_bytes);
+        }
+        uint8_t* dst_ptr = nullptr;
+        if (aie2_lm_bo.valid()) {
+            dst_ptr = aie2_lm_bo.ptr;
+        } else {
+            aie2_lm_storage.resize(dst_bytes);
+            flm::q4nx::advise_hugepage(aie2_lm_storage.data(), aie2_lm_storage.size());
+            dst_ptr = aie2_lm_storage.data();
+        }
+        if (!flm::q4nx::repack_q4nx_32x128_to_32x256_vblocks2(
+                dst_ptr, raw_ptr, static_cast<int>(vocab_size), static_cast<int>(hidden_size),
+                static_cast<int>(aie2_vocab_padded), static_cast<int>(hidden_size))) {
+            throw std::runtime_error("whisper_npu: failed to repack lm_head.weight");
+        }
+        aie2_lm_w = flm::q4nx::qmat{dst_ptr, static_cast<int>(aie2_vocab_padded), static_cast<int>(hidden_size), false, 2, 0, 0};
+        aie2_lm_w.is_signed = flm::q4nx::detect_q4_signed(aie2_lm_w, false);
+        if (aie2_lm_bo.valid()) {
+            aie2_lm_bo.sync_to_device();
+        }
+        return;
+    }
     buffer<u8> w_lm_head_w;
     q4nx.load_weights(w_lm_head_w, "lm_head.weight");
     memcpy(lm_head_weights.data(), w_lm_head_w.data(), w_lm_head_w.size());
@@ -165,6 +221,16 @@ void WhisperLMHead::load_weights(Q4NX& q4nx){
 }
 
 void WhisperLMHead::execute(){
+    if (is_aie2) {
+        if (aie2_runner) {
+            aie2_runner->linear_vec_bo(aie2_logits_padded.data(), aie2_lm_w, aie2_lm_bo, 0,
+                                       flm::q4nx::u16p(lm_head_x.data()), "lm_head");
+        } else {
+            flm::q4nx::matmul_vec_fused(aie2_logits_padded.data(), aie2_lm_w, flm::q4nx::u16p(lm_head_x.data()));
+        }
+        std::memcpy(flm::q4nx::u16p(logits.data()), aie2_logits_padded.data(), static_cast<size_t>(vocab_size) * sizeof(uint16_t));
+        return;
+    }
     lm_head_weights.sync_to_device();
     app(lm_head_y, lm_head_weights, lm_head_x);
     this->lm_head_y.sync_from_device();

@@ -7,15 +7,48 @@ whisper_npu::Impl::Impl(Whisper_Config config, npu_xclbin_manager *npu_instance,
     : config(config), npu(npu_instance){
     current_context_length = 0;
     this->MAX_L = 448;
-    this->encoder = std::make_unique<WhisperEncoder>(config, npu_instance);
-    this->decoder = std::make_unique<WhisperDecoder>(config, npu_instance);
-    this->lm_head = std::make_unique<WhisperLMHead>(config, npu_instance);
+    this->is_aie2 = (npu_instance == nullptr || npu_instance->get_device_gen() == npu_device::device_npu1);
+    if (this->is_aie2) {
+        const char* wd = std::getenv("FLM_AIE2_WHISPER_DECODE");
+        const bool enable_decode_npu = (wd && std::atoi(wd) != 0);
+        this->aie2_runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+        this->aie2_runner->init(
+            npu_instance, config.exec_path, "whisper",
+            /*default_prefill_min=*/128, /*max_k=*/5120, /*max_n=*/5120,
+            "decoder: AIE2 (NPU1) using fused AVX-512 Q4NX host decode (set FLM_AIE2_WHISPER_DECODE=1 for NPU decode)",
+            enable_decode_npu, /*force_host_prefill=*/false, /*force_profile=*/false, /*force_verify=*/false,
+            /*max_gemm_overlays_override=*/1, /*prefer_large_gemm=*/true);
+    }
+    this->encoder = std::make_unique<WhisperEncoder>(config, npu_instance, this->aie2_runner.get());
+    this->decoder = std::make_unique<WhisperDecoder>(config, npu_instance, this->aie2_runner.get());
+    this->lm_head = std::make_unique<WhisperLMHead>(config, npu_instance, this->aie2_runner.get());
 
     this->final_layer_norm_weights = buffer<bf16>(WHISPER_D);
     this->final_layer_norm_biases = buffer<bf16>(WHISPER_D);
 }
 
 void whisper_npu::Impl::load_weights(Q4NX& q4nx){
+    if (this->is_aie2) {
+        flm::q4nx::MappedQ4nxReader reader;
+        const bool use_mmap = reader.open(utils::path_join(config.model_path, "model.q4nx"));
+        const flm::q4nx::MappedQ4nxReader* mapped = use_mmap ? &reader : nullptr;
+        this->encoder->load_weights(q4nx, mapped);
+        this->decoder->load_weights(q4nx, mapped);
+        this->lm_head->load_weights(q4nx, mapped);
+        auto load_bf16 = [&](buffer<bf16>& dst, const std::string& name) {
+            if (mapped) {
+                if (const auto* s = mapped->view(name); s && s->byte_size == dst.size() * sizeof(bf16)) {
+                    std::memcpy(dst.data(), s->data, s->byte_size);
+                    return;
+                }
+            }
+            q4nx.load_weights(dst, name);
+        };
+        load_bf16(this->final_layer_norm_weights, "model.decoder.layer_norm.weight");
+        load_bf16(this->final_layer_norm_biases, "model.decoder.layer_norm.bias");
+        this->clear_context();
+        return;
+    }
     this->encoder->load_weights(q4nx);
     this->decoder->load_weights(q4nx);
     this->lm_head->load_weights(q4nx);
@@ -43,7 +76,9 @@ buffer<bf16> whisper_npu::Impl::decode_audio(int ids){
     buffer<bf16> output = this->decoder->forward(ids);
 
     this->decoder->final_layernorm(this->lm_head->lm_head_x, this->final_layer_norm_weights, this->final_layer_norm_biases);
-    this->lm_head->lm_head_x.sync_to_device();
+    if (!this->is_aie2) {
+        this->lm_head->lm_head_x.sync_to_device();
+    }
 
     this->lm_head->execute();
 
@@ -86,11 +121,22 @@ whisper_npu::Impl::~Impl(){
     this->lm_head.reset();
 }
 */
+namespace {
+std::mutex g_whisper_live_mtx;
+std::unordered_map<const void*, std::function<void()>> g_whisper_live_flushers;
+}
+
 // ===============================================
 // Externals for whisper_npu
 // ===============================================
 whisper_npu::whisper_npu(Whisper_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    std::lock_guard<std::mutex> lock(g_whisper_live_mtx);
+    g_whisper_live_flushers[this] = [impl = this->_impl]() {
+        if (impl && impl->aie2_runner) {
+            impl->aie2_runner->flush_profile();
+        }
+    };
 }
 
 buffer<bf16> whisper_npu::encode_audio(buffer<bf16>& mel_feature){
@@ -113,6 +159,19 @@ int whisper_npu::get_current_context_length(){
     return this->_impl->get_current_context_length();
 }
 
+extern "C" FLM_AIE2_EXPORT void whisper_npu_flush_profile(void* engine){
+    if (!engine) return;
+    std::lock_guard<std::mutex> lock(g_whisper_live_mtx);
+    auto it = g_whisper_live_flushers.find(engine);
+    if (it != g_whisper_live_flushers.end() && it->second) {
+        it->second();
+    }
+}
+
 whisper_npu::~whisper_npu(){
+    {
+        std::lock_guard<std::mutex> lock(g_whisper_live_mtx);
+        g_whisper_live_flushers.erase(this);
+    }
     delete this->_impl;
 }

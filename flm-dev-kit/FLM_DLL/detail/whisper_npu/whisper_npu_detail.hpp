@@ -36,6 +36,9 @@ struct whisper_npu::Impl{
     std::unique_ptr<WhisperDecoder> decoder;
     std::unique_ptr<WhisperEncoder> encoder;
 
+    bool is_aie2 = false;
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner;
+
     buffer<bf16> final_layer_norm_weights;
     buffer<bf16> final_layer_norm_biases;
 };

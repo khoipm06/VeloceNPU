@@ -5,6 +5,7 @@
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include "whisper_params.hpp"
 #include "tensor_2d.hpp"
 
@@ -53,13 +54,17 @@ private:
 
     /**
     * @brief Converts a vector of 16 floats (__m512) to 16 bfloat16s (__m256i).
-    * Uses the dedicated AVX512_BF16 instruction for efficient conversion.
+    * Uses AVX512_BF16 when enabled at compile time, otherwise AVX-512F RNE conversion.
     */
     inline __m256i fp32_to_bf16_avx512(__m512 v_fp32) {
+#if defined(__AVX512BF16__)
         __m256bh v_bf16 = _mm512_cvtneps_pbh(v_fp32);
         __m256i result;
         std::memcpy(&result, &v_bf16, sizeof(result));
         return result;
+#else
+        return flm::q4nx::f2bf_512(v_fp32);
+#endif
     }
 
     inline float hsum256(__m256 v) {
@@ -91,19 +96,11 @@ private:
         _mm256_storeu_si256((__m256i*)dst, (__m256i)v);
     }
     #else
-    // Portable fallback (software narrowing); still AVX-512F for rest
+    // Portable fallback (AVX-512F RNE narrowing)
     using bf16pack = __m256i;
 
     static inline bf16pack pack_ps_to_bf16x16(__m512 f) {
-        alignas(64) float tmp[16];
-        alignas(32) bf16  out[16];
-        _mm512_store_ps(tmp, f);
-        for (int i = 0; i < 16; ++i) {
-            uint32_t u; std::memcpy(&u, &tmp[i], 4);
-            u += 0x8000u;               // RN
-            out[i] = bf16(int((u >> 16)));
-        }
-        return _mm256_load_si256((const __m256i*)out);
+        return flm::q4nx::f2bf_512(f);
     }
     static inline void storeu_bf16x16(bf16* dst, bf16pack v) {
         _mm256_storeu_si256((__m256i*)dst, v);
@@ -1070,12 +1067,31 @@ private:
     void pack_conv_weights();
     void conv_front_end(const buffer<bf16>& mel);
 
+    // ---- AIE2 (NPU1) 16-core BF16->FP32 GEMM path ----
+    struct Aie2EncLayer {
+        std::vector<uint8_t> storage;
+        flm::q4nx::qmat w_q, w_k, w_v, w_o, w_fc1, w_fc2;
+    };
+    struct Aie2XAttnLayer {
+        std::vector<uint8_t> storage;
+        flm::q4nx::qmat w_k, w_v;
+    };
+    bool is_aie2 = false;
+    flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr;
+    std::vector<Aie2EncLayer> aie2_layers;
+    std::vector<Aie2XAttnLayer> aie2_xattn;
+    std::vector<uint16_t> aie2_conv1_w; // [1280, 384] dense BF16
+    std::vector<uint16_t> aie2_conv2_w; // [1280, 3840] dense BF16
+    void load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
+    void conv_front_end_aie2(const buffer<bf16>& mel);
+    buffer<bf16> forward_aie2(buffer<bf16>& mel_feature);
+
 public:
 
-    WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu);
+    WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu, flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr);
     ~WhisperEncoder();
 
-    void load_weights(Q4NX& q4nx);
+    void load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped = nullptr);
 
     buffer<bf16> forward(buffer<bf16>& mel_feature);
 };

@@ -5,6 +5,8 @@
 /// \version 0.9.24
 /// \note This is a source file for the modeling_whisper class
 #include "whisper/modeling_whisper.hpp"
+#include "AutoModel/model_backend.hpp"
+#include "utils/npu_platform.hpp"
 
 
 Whisper::Whisper(flm_rt::device* npu_device_inst){
@@ -24,7 +26,10 @@ Whisper::Whisper(flm_rt::device* npu_device_inst){
 
 void Whisper::load_model(std::string model_path, nlohmann::ordered_json model_info, bool enable_preemption) {
     header_print("FLM", "Loading model: " << model_path);
-    this->npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, this->device, enable_preemption);
+    const npu_device dev_gen = utils::is_aie2_host()
+        ? npu_device::device_npu1
+        : npu_device::device_npu2;
+    this->npu = std::make_unique<npu_xclbin_manager>(dev_gen, this->device, enable_preemption);
     this->enable_preemption = enable_preemption;
     this->model_path = model_path;
     this->enable_preemption = enable_preemption;
@@ -110,6 +115,15 @@ bool Whisper::load_audio(std::vector<uint8_t>& audio_data) {
 
 std::pair<std::string, std::string> Whisper::generate(whisper_task_type_t task, bool enable_time_stamp, bool return_time_stamp, std::ostream& os,
                                                       const std::string& language, const std::string& prompt) {
+    struct WhisperProfileFlushGuard {
+        whisper_npu* engine;
+        ~WhisperProfileFlushGuard() {
+            if (engine) {
+                flm::backend::flush_optional_engine_profile(
+                    "whisper_npu_flush_profile", engine, "whisper_npu.dll");
+            }
+        }
+    } profile_flush_guard{this->whisper_engine.get()};
     int length = this->audio_buffer.size();
     int current_idx = 0;
     int overlapping_samples = 5 * FS; // 

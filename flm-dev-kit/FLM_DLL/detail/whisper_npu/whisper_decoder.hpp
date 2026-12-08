@@ -5,6 +5,7 @@
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include "whisper_params.hpp"
 #include "tensor_2d.hpp"
 #include "modules/embedding.hpp"
@@ -82,10 +83,14 @@ private:
     * Uses the dedicated AVX512_BF16 instruction for efficient conversion.
     */
     inline __m256i fp32_to_bf16_avx512(__m512 v_fp32) {
+#if defined(__AVX512BF16__)
         __m256bh v_bf16 = _mm512_cvtneps_pbh(v_fp32);
         __m256i result;
         std::memcpy(&result, &v_bf16, sizeof(result));
         return result;
+#else
+        return flm::q4nx::f2bf_512(v_fp32);
+#endif
     }
 
     inline float hsum256(__m256 v) {
@@ -140,10 +145,14 @@ private:
     #endif
 
     inline void fp32_to_bf16_store(uint16_t* dst, __m512 val) {
+#if defined(__AVX512BF16__)
         __m256bh bf16_val = _mm512_cvtneps_pbh(val); // round to nearest even
         __m256i result;
         std::memcpy(&result, &bf16_val, sizeof(result));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), result);
+#else
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), flm::q4nx::f2bf_512(val));
+#endif
     }
 
     static inline __m256 _mm256_exp_ps(__m256 x) {
@@ -673,11 +682,26 @@ private:
 
     tensor_2d<bf16> positional_embedding_tensor;
 
+    // ---- AIE2 (NPU1) decoder path (fused AVX-512 host + opt-in Q4MatvecEngine BOs) ----
+    struct Aie2DecLayer {
+        flm::aie2::Q4MvWeightBo bo;
+        std::vector<uint8_t> storage;
+        uint64_t off_sq = 0, off_sk = 0, off_sv = 0, off_so = 0;
+        uint64_t off_cq = 0, off_co = 0, off_fc1 = 0, off_fc2 = 0;
+        flm::q4nx::qmat w_sq, w_sk, w_sv, w_so, w_cq, w_co, w_fc1, w_fc2;
+    };
+    bool is_aie2 = false;
+    flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr;
+    flm::q4nx::MappedEmbedding mapped_embedding;
+    std::vector<Aie2DecLayer> aie2_layers;
+    void load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
+    buffer<bf16> forward_aie2(int ids);
+
 public:
-    WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu);
+    WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu, flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr);
     ~WhisperDecoder();
 
-    void load_weights(Q4NX& q4nx);
+    void load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped = nullptr);
     void load_cross_attn_kv_cache(buffer<bf16>& kv_cache);
     buffer<bf16> forward(int ids);
 
