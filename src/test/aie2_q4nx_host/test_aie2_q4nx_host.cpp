@@ -1041,6 +1041,78 @@ void test_geglu_partial_rope_bias_and_linear_gqa() {
 
     verify_linear_gqa(16, 2, 64, 7, 0, "gqa_attention_linear_host global nkv=2");
     verify_linear_gqa(4, 1, 32, 9, 4, "gqa_attention_linear_host sliding ring nkv=1 window=4");
+
+    // 5. gqa_attention_sliding_prefill_host: multi-token chunks crossing window_size & 2*window_size
+    {
+        const uint32_t nh = 4, nkv = 1, dh = 32;
+        const uint32_t dq = nh * dh, dk = nkv * dh;
+        const int window_size = 4;
+        const int total_len = 15; // chunks {3, 6, 4, 2}: crosses W=4, >W single chunk, 2W, 3W
+        const std::vector<int> chunks = {3, 6, 4, 2};
+        const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+        std::vector<uint16_t> q_all(static_cast<size_t>(total_len) * dq);
+        std::vector<uint16_t> k_all(static_cast<size_t>(total_len) * dk);
+        std::vector<uint16_t> v_all(static_cast<size_t>(total_len) * dk);
+        for (auto& x : q_all) x = f2bf(dist(rng) * 0.5f);
+        for (auto& x : k_all) x = f2bf(dist(rng) * 0.5f);
+        for (auto& x : v_all) x = f2bf(dist(rng) * 0.5f);
+
+        std::vector<uint16_t> ring_k(static_cast<size_t>(window_size) * dk, 0);
+        std::vector<uint16_t> ring_v(static_cast<size_t>(window_size) * dk, 0);
+        std::vector<uint16_t> out(static_cast<size_t>(total_len) * dq, 0);
+
+        int pos0 = 0;
+        for (int n : chunks) {
+            gqa_attention_sliding_prefill_host(
+                out.data() + static_cast<size_t>(pos0) * dq,
+                q_all.data() + static_cast<size_t>(pos0) * dq,
+                ring_k.data(), ring_v.data(),
+                k_all.data() + static_cast<size_t>(pos0) * dk,
+                v_all.data() + static_cast<size_t>(pos0) * dk,
+                n, pos0, nh, nkv, dh, scale, window_size);
+            for (int t = 0; t < n; ++t) {
+                const int slot = (pos0 + t) % window_size;
+                std::memcpy(ring_k.data() + static_cast<size_t>(slot) * dk,
+                            k_all.data() + static_cast<size_t>(pos0 + t) * dk, dk * sizeof(uint16_t));
+                std::memcpy(ring_v.data() + static_cast<size_t>(slot) * dk,
+                            v_all.data() + static_cast<size_t>(pos0 + t) * dk, dk * sizeof(uint16_t));
+            }
+            pos0 += n;
+        }
+
+        const uint32_t rep = nh / nkv;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int p = 0; p < total_len; ++p) {
+            const int j_lo = std::max(0, p - window_size + 1);
+            for (uint32_t hd = 0; hd < nh; ++hd) {
+                const uint32_t kh = hd / rep;
+                std::vector<double> sc(static_cast<size_t>(p - j_lo + 1), 0.0);
+                double mx = -1e300;
+                for (int j = j_lo; j <= p; ++j) {
+                    double d = 0.0;
+                    for (uint32_t c = 0; c < dh; ++c) {
+                        d += static_cast<double>(bf2f(q_all[static_cast<size_t>(p) * dq + hd * dh + c])) *
+                             static_cast<double>(bf2f(k_all[static_cast<size_t>(j) * dk + kh * dh + c]));
+                    }
+                    sc[static_cast<size_t>(j - j_lo)] = d * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(j - j_lo)]);
+                }
+                double sum = 0.0;
+                for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                for (uint32_t c = 0; c < dh; ++c) {
+                    double acc = 0.0;
+                    for (int j = j_lo; j <= p; ++j) {
+                        acc += (sc[static_cast<size_t>(j - j_lo)] / sum) *
+                               static_cast<double>(bf2f(v_all[static_cast<size_t>(j) * dk + kh * dh + c]));
+                    }
+                    const double got = static_cast<double>(bf2f(out[static_cast<size_t>(p) * dq + hd * dh + c]));
+                    dot += got * acc; na += got * got; nb += acc * acc;
+                }
+            }
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        check_true(cos >= 0.9999, "gqa_attention_sliding_prefill_host multi-chunk wrap cosine=" + std::to_string(cos));
+    }
 }
 
 } // namespace

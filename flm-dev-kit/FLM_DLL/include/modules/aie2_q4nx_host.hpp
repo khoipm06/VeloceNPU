@@ -2409,6 +2409,9 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
 
 /// Causal GQA attention on host reading K/V from a non-striped linear KV cache (global when
 /// `window_size <= 0`, or circular ring buffer of `window_size` slots indexed by `pos % window_size`).
+/// When `window_size > 0`, callers must pass `n == 1` or `pos0 + n <= window_size` so new K/V writes
+/// do not overwrite older ring slots still needed by earlier tokens in the batch; for multi-token
+/// sliding-window prefill that may wrap the ring, use `gqa_attention_sliding_prefill_host()`.
 /// Supports arbitrary `num_kv_heads >= 1` (including `num_kv_heads = 1` MQA in Gemma3-1B and
 /// `num_kv_heads = 2` GQA in Qwen2.5-3B).
 FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
@@ -2471,6 +2474,87 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
                     const int slot = (window_size > 0) ? (j % window_size) : j;
                     const float p = bf2f(f2bf(scores[static_cast<size_t>(idx)] * inv_sum));
                     const uint16_t* vj = v_cache + static_cast<size_t>(slot) * DK + static_cast<size_t>(kh) * DH;
+                    bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
+                }
+                uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; d + 16 <= DH; d += 16) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
+                }
+#endif
+                for (; d < DH; d++) oh[d] = f2bf(acc[d]);
+            }
+        }
+    }
+}
+
+/// Wrap-safe multi-token sliding-window GQA attention on host.
+/// Reads history positions `j < pos0` from untouched circular ring buffers (`ring_k`/`ring_v` of
+/// `window_size` slots) and in-flight chunk positions `j >= pos0` from contiguous `[n, DK]` buffers
+/// (`new_k`/`new_v`), avoiding circular-ring overwrite before earlier queries in the chunk attend.
+FLM_Q4NX_HIDDEN inline void gqa_attention_sliding_prefill_host(uint16_t* out,
+                                                               const uint16_t* q,
+                                                               const uint16_t* ring_k,
+                                                               const uint16_t* ring_v,
+                                                               const uint16_t* new_k,
+                                                               const uint16_t* new_v,
+                                                               int n,
+                                                               int pos0,
+                                                               uint32_t num_heads,
+                                                               uint32_t num_kv_heads,
+                                                               uint32_t DH,
+                                                               float scale,
+                                                               int window_size) {
+    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0 || window_size <= 0) return;
+    const uint32_t DQ = num_heads * DH;
+    const uint32_t DK = num_kv_heads * DH;
+    const uint32_t rep = num_heads / num_kv_heads;
+    const size_t max_keys = static_cast<size_t>(std::min(pos0 + n, window_size));
+    const bool use_omp = (static_cast<size_t>(n) * num_heads * max_keys) >= 1024;
+    #pragma omp parallel if(use_omp) num_threads(host_threads())
+    {
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < max_keys) scores.resize(max_keys);
+        if (qf.size() < DH) qf.resize(DH);
+        if (acc.size() < DH) acc.resize(DH);
+        #pragma omp for schedule(dynamic, 4) collapse(2)
+        for (int t = 0; t < n; t++) {
+            for (uint32_t hd = 0; hd < num_heads; hd++) {
+                const int pos = pos0 + t;
+                const int j_lo = std::max(0, pos - window_size + 1);
+                const int count = pos - j_lo + 1;
+                const uint32_t kh = hd / rep;
+                const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                for (uint32_t d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
+
+                float mx = -3.4e38f;
+                for (int idx = 0; idx < count; ++idx) {
+                    const int j = j_lo + idx;
+                    const uint16_t* kj = (j < pos0)
+                        ? (ring_k + static_cast<size_t>(j % window_size) * DK + static_cast<size_t>(kh) * DH)
+                        : (new_k + static_cast<size_t>(j - pos0) * DK + static_cast<size_t>(kh) * DH);
+                    const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
+                    scores[static_cast<size_t>(idx)] = sc;
+                    if (idx == 0 || sc > mx) mx = sc;
+                }
+
+                float sum = 0.0f;
+                for (int idx = 0; idx < count; ++idx) {
+                    const float e = std::exp(scores[static_cast<size_t>(idx)] - mx);
+                    scores[static_cast<size_t>(idx)] = e;
+                    sum += e;
+                }
+                const float inv_sum = 1.0f / sum;
+                std::fill_n(acc.data(), DH, 0.0f);
+                for (int idx = 0; idx < count; ++idx) {
+                    const int j = j_lo + idx;
+                    const float p = bf2f(f2bf(scores[static_cast<size_t>(idx)] * inv_sum));
+                    const uint16_t* vj = (j < pos0)
+                        ? (ring_v + static_cast<size_t>(j % window_size) * DK + static_cast<size_t>(kh) * DH)
+                        : (new_v + static_cast<size_t>(j - pos0) * DK + static_cast<size_t>(kh) * DH);
                     bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
                 }
                 uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;

@@ -215,86 +215,6 @@ gemma_text_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, i
     this->dequant->generate_seq(this->dequant_3.seq(), INTERMEDIATE_SIZE, PADDED_D, ((D * (DQ + DK + DV) + DQ * PADDED_D) + D * INTERMEDIATE_SIZE * 2) * 5 / 8);
 }
 
-namespace {
-void gqa_attention_sliding_prefill_host(uint16_t* out,
-                                        const uint16_t* q,
-                                        const uint16_t* ring_k,
-                                        const uint16_t* ring_v,
-                                        const uint16_t* new_k,
-                                        const uint16_t* new_v,
-                                        int n,
-                                        int pos0,
-                                        uint32_t num_heads,
-                                        uint32_t num_kv_heads,
-                                        uint32_t DH,
-                                        float scale,
-                                        int window_size) {
-    using namespace flm::q4nx;
-    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0 || window_size <= 0) return;
-    const uint32_t DQ = num_heads * DH;
-    const uint32_t DK = num_kv_heads * DH;
-    const uint32_t rep = num_heads / num_kv_heads;
-    const size_t max_keys = static_cast<size_t>(std::min(pos0 + n, window_size));
-    const bool use_omp = (static_cast<size_t>(n) * num_heads * max_keys) >= 1024;
-    #pragma omp parallel if(use_omp) num_threads(host_threads())
-    {
-        static thread_local std::vector<float> scores;
-        static thread_local std::vector<float> qf;
-        static thread_local std::vector<float> acc;
-        if (scores.size() < max_keys) scores.resize(max_keys);
-        if (qf.size() < DH) qf.resize(DH);
-        if (acc.size() < DH) acc.resize(DH);
-        #pragma omp for schedule(dynamic, 4) collapse(2)
-        for (int t = 0; t < n; t++) {
-            for (uint32_t hd = 0; hd < num_heads; hd++) {
-                const int pos = pos0 + t;
-                const int j_lo = std::max(0, pos - window_size + 1);
-                const int count = pos - j_lo + 1;
-                const uint32_t kh = hd / rep;
-                const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
-                for (uint32_t d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
-
-                float mx = -3.4e38f;
-                for (int idx = 0; idx < count; ++idx) {
-                    const int j = j_lo + idx;
-                    const uint16_t* kj = (j < pos0)
-                        ? (ring_k + static_cast<size_t>(j % window_size) * DK + static_cast<size_t>(kh) * DH)
-                        : (new_k + static_cast<size_t>(j - pos0) * DK + static_cast<size_t>(kh) * DH);
-                    const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
-                    scores[static_cast<size_t>(idx)] = sc;
-                    if (idx == 0 || sc > mx) mx = sc;
-                }
-
-                float sum = 0.0f;
-                for (int idx = 0; idx < count; ++idx) {
-                    const float e = std::exp(scores[static_cast<size_t>(idx)] - mx);
-                    scores[static_cast<size_t>(idx)] = e;
-                    sum += e;
-                }
-                const float inv_sum = 1.0f / sum;
-                std::fill_n(acc.data(), DH, 0.0f);
-                for (int idx = 0; idx < count; ++idx) {
-                    const int j = j_lo + idx;
-                    const float p = bf2f(f2bf(scores[static_cast<size_t>(idx)] * inv_sum));
-                    const uint16_t* vj = (j < pos0)
-                        ? (ring_v + static_cast<size_t>(j % window_size) * DK + static_cast<size_t>(kh) * DH)
-                        : (new_v + static_cast<size_t>(j - pos0) * DK + static_cast<size_t>(kh) * DH);
-                    bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
-                }
-                uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
-                uint32_t d = 0;
-#if FLM_Q4NX_HAS_AVX512
-                for (; d + 16 <= DH; d += 16) {
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
-                }
-#endif
-                for (; d < DH; d++) oh[d] = f2bf(acc[d]);
-            }
-        }
-    }
-}
-} // namespace
-
 void gemma_text_npu::Impl::_aie2_build_views() {
     using namespace flm::q4nx;
     aie2_layers.resize(num_hidden_layers);
@@ -1190,7 +1110,7 @@ buffer<bf16> gemma_text_npu::Impl::get_v_cache(int layer_idx, int idx){
     else{
         if (!this->is_aie2) this->kv_caches[layer_idx].sync_from_device();
         bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
-        uint32_t offset = idx * DH;
+        size_t offset = static_cast<size_t>(idx) * DV;
         memcpy(static_cast<void*>(v_cache.data()), static_cast<void*>(v_cache_ptr + offset + V_offset), DV * sizeof(bf16));
     }
     return v_cache;
@@ -1635,17 +1555,25 @@ void gemma_text_npu::Impl::update_max_length(uint32_t MAX_L){
     this->MAX_L = MAX_L;
     size_t kv_cache_size = (size_t)MAX_L * DK * 2;   // DK == num_key_value_heads * head_dim
     if (this->is_aie2) {
+        const size_t old_v_off = this->V_offset;
         this->K_offset = 0;
         this->V_offset = static_cast<size_t>(MAX_L) * DK;
         for (uint32_t i = 0; i < num_hidden_layers; i++){
             if (is_sliding_window(static_cast<int>(i))) continue;
-            this->kv_caches[i] = buffer<bf16>(kv_cache_size);
-            this->kv_caches[i].memset((bf16)0);
+            buffer<bf16> next(kv_cache_size);
+            next.memset((bf16)0);
+            const size_t copy_elems = std::min(old_v_off, this->kv_caches[i].size() / 2);
+            if (copy_elems > 0) {
+                std::memcpy(static_cast<void*>(next.data()),
+                            static_cast<const void*>(this->kv_caches[i].data()),
+                            copy_elems * sizeof(bf16));
+                std::memcpy(static_cast<void*>(next.data() + this->V_offset),
+                            static_cast<const void*>(this->kv_caches[i].data() + old_v_off),
+                            copy_elems * sizeof(bf16));
+            }
+            this->kv_caches[i] = std::move(next);
         }
-        this->temp_dirty = false;
-        this->dirty_rows = 0;
-        this->set_context_length(0);
-        is_checkpoint_valid = false;
+        this->set_context_length(this->current_context_length);
         return;
     }
     buffer<bf16> kv_cache_temp(this->kv_caches[0].size());
