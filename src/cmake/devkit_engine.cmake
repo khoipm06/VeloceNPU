@@ -9,7 +9,7 @@ function(flm_add_devkit_engine target_name)
     set(_devkit_root "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL")
     set(_engine_dir "${_devkit_root}/detail/${target_name}")
 
-    file(GLOB _engine_sources "${_engine_dir}/*.cpp")
+    file(GLOB _engine_sources CONFIGURE_DEPENDS "${_engine_dir}/*.cpp")
     add_library("${target_name}" SHARED ${_engine_sources})
 
     if(MSVC)
