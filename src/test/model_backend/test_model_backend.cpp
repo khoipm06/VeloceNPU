@@ -7,6 +7,7 @@
 /// \note  A backend id names an execution/artifact contract such as "flm" or
 ///        "core". A provider names one implementation of that contract. Neither
 ///        is a platform id; these rules do not choose which silicon to run on.
+#include "AutoModel/aie2_profile_traits.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "../phi4_core/test_support.hpp"
 
@@ -417,6 +418,28 @@ void test_resolution_rejects_with_a_readable_message() {
     RequireContains(no_family, "(none)");
 }
 
+void test_engine_profile_traits() {
+    using flm::backend::EngineProfileTraits;
+    struct NonAie2Engine {};
+    TEST_REQUIRE(EngineProfileTraits<NonAie2Engine>::flush_symbol == nullptr);
+    TEST_REQUIRE(EngineProfileTraits<NonAie2Engine>::windows_module == nullptr);
+
+    TEST_REQUIRE(std::string(EngineProfileTraits<llama_npu>::flush_symbol) == "llama_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<llama_npu>::windows_module) == "llama_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen2_npu>::flush_symbol) == "qwen2_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen2_npu>::windows_module) == "qwen2_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_npu>::flush_symbol) == "qwen3_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_npu>::windows_module) == "qwen3_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::flush_symbol) == "gemma_text_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::windows_module) == "gemma_text_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<lfm2_npu>::flush_symbol) == "lfm2_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<lfm2_npu>::windows_module) == "lfm2_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<lfm3_npu>::flush_symbol) == "lfm3_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<lfm3_npu>::windows_module) == "lfm3_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::flush_symbol) == "phi4_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::windows_module) == "phi4_npu.dll");
+}
+
 void test_optional_engine_profile_flush() {
     int calls = 0;
     TEST_REQUIRE(!flush_optional_engine_profile(nullptr, &calls));
@@ -452,6 +475,8 @@ int main() {
             "adding core leaves the flm families alone");
     RunTest(test_resolution_rejects_with_a_readable_message,
             "resolution rejects with a readable message");
+    RunTest(test_engine_profile_traits,
+            "AIE2 engine profile flush traits map all AIE2 chat engines and default others to null");
     RunTest(test_optional_engine_profile_flush,
             "optional engine profile flush hook resolves dynamically and fails safely");
     std::cout << "All model backend tests passed\n";

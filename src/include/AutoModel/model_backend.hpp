@@ -157,7 +157,7 @@ public:
     /// \brief Flush any buffered per-generation profiling/verification summaries.
     /// \note Called at generation/request boundaries; safe no-op for backends
     ///       without buffered telemetry or prebuilt libraries without the hook.
-    virtual void flush_profile() {}
+    virtual void flush_profile() const {}
 };
 
 /// \brief Invoke an optional `extern "C" void sym(void* engine)` profile-flush

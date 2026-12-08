@@ -556,7 +556,7 @@ public:
 	void verbose();
 
 	/// \brief Flush any buffered backend per-generation profile/verify summaries.
-	void flush_profile() {
+	void flush_profile() const {
 		if (this->backend_) {
 			this->backend_->flush_profile();
 		}
