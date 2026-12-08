@@ -1,8 +1,11 @@
 /// \file aie2_profile_traits.hpp
-/// \brief Compile-time profile-flush hook metadata for AIE2-accelerated engines.
+/// \brief Compile-time profile-flush hook metadata and RAII guard for AIE2-accelerated engines.
 /// \note Keeps engine-specific flush symbol mappings out of builtin_backends.cpp
-///       so FlmBackend<Engine> resolves optional telemetry hooks automatically.
+///       and modeling_whisper.cpp so FlmBackend<Engine> and standalone engines
+///       resolve optional telemetry hooks automatically.
 #pragma once
+
+#include "AutoModel/model_backend.hpp"
 
 class gemma_text_npu;
 class lfm2_npu;
@@ -11,6 +14,7 @@ class llama_npu;
 class phi4_npu;
 class qwen2_npu;
 class qwen3_npu;
+class whisper_npu;
 
 namespace flm::backend {
 
@@ -60,6 +64,25 @@ template <>
 struct EngineProfileTraits<phi4_npu> {
     static constexpr const char* flush_symbol = "phi4_npu_flush_profile";
     static constexpr const char* windows_module = "phi4_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<whisper_npu> {
+    static constexpr const char* flush_symbol = "whisper_npu_flush_profile";
+    static constexpr const char* windows_module = "whisper_npu.dll";
+};
+
+/// \brief RAII guard flushing buffered telemetry for any engine via EngineProfileTraits<Engine>.
+template <class Engine>
+struct ScopedEngineProfileFlush {
+    Engine* engine = nullptr;
+    ~ScopedEngineProfileFlush() noexcept {
+        if (engine) {
+            flush_optional_engine_profile(EngineProfileTraits<Engine>::flush_symbol,
+                                          engine,
+                                          EngineProfileTraits<Engine>::windows_module);
+        }
+    }
 };
 
 }  // namespace flm::backend

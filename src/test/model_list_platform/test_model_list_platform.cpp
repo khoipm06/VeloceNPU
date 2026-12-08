@@ -1060,6 +1060,15 @@ void test_aie2_overlay_manifests_and_edge_cases() {
     TEST_REQUIRE(existing_entry.at("supported_platforms") == nlohmann::json::array({"aie2p", "aie2"}));
     TEST_REQUIRE(synthetic["models"]["aie2-only"]["2b"].at("name") == "AIE2-Only");
 
+    // Non-object family slot in base catalog must be replaced safely rather than throwing type_error.
+    nlohmann::json non_obj_family = {
+        {"model_path", "models"},
+        {"models", {{"aie2-only", nullptr}}}
+    };
+    TEST_REQUIRE(flm::aie2_catalog::apply_aie2_catalog_overlay_doc(non_obj_family, patch_doc));
+    TEST_REQUIRE(non_obj_family["models"]["aie2-only"].is_object());
+    TEST_REQUIRE(non_obj_family["models"]["aie2-only"]["2b"].at("name") == "AIE2-Only");
+
     // Temp-dir sibling file loading for both model_list_aie2.json and model_info_aie2.json.
     const auto tmp_dir = std::filesystem::temp_directory_path() / "flm_test_aie2_overlay_dir";
     std::filesystem::create_directories(tmp_dir);
