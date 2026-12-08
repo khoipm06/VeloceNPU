@@ -35,6 +35,12 @@ function(flm_add_devkit_engine target_name)
             endif()
         endif()
     endif()
+    if(NOT WIN32)
+        find_path(_flm_devkit_libdrm_inc NAMES libdrm/drm.h)
+        if(_flm_devkit_libdrm_inc)
+            target_include_directories("${target_name}" PRIVATE "${_flm_devkit_libdrm_inc}")
+        endif()
+    endif()
 
     target_compile_features("${target_name}" PRIVATE cxx_std_20)
     target_compile_definitions("${target_name}" PRIVATE

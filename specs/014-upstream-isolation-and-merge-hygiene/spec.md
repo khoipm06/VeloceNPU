@@ -1,7 +1,7 @@
 # Feature Specification: Upstream Merge-Surface Minimization & Adapter Isolation
 
 **Spec ID**: `014-upstream-isolation-and-merge-hygiene`
-**Status**: In Progress
+**Status**: Completed
 
 ## Problem Statement
 
@@ -39,7 +39,7 @@ All local VeloceNPU capabilities MUST remain first-class with 100% behavioral, n
 
 5. **Adapter-Isolated AIE2 Engines (`flm-dev-kit/FLM_DLL/detail/*/`)**:
    - Inline AIE2 implementations across all nine engines (`llama_npu`, `qwen3_npu`, `qwen2_npu`, `phi4_npu`, `lfm2_npu`, `gemma_text_npu`, `gemma_embedding`, `whisper_npu`, `lfm3_npu`) are extracted into VeloceNPU-owned sibling `*_aie2.{hpp,cpp}` files compiled automatically via `src/cmake/devkit_engine.cmake` (with `CONFIGURE_DEPENDS`) and upstream `Makefile`/`CMakeLists.txt` `*.cpp` globs.
-   - `llama_model_def.hpp`, `qwen3_model_def.hpp`, `qwen2_model_def.hpp`, `phi4_model_def.hpp`, and `lfm2_model_def.hpp` return to 0 lines diff vs `rocm-upstream/main`.
+   - `llama_model_def.hpp`, `qwen3_model_def.hpp`, `qwen2_model_def.hpp`, `phi4_model_def.hpp`, `lfm2_model_def.hpp`, and `lfm3_model_def.hpp` return to 0 lines diff vs `rocm-upstream/main`.
    - Zero GNU-unique DSO symbol clashes (`devkit_symbol_clash.py`), clean `-DFLM_USE_HRX=1` buildability across all nine engines, and 100% live `/dev/accel/accel0` silicon parity (`gemma3:1b`, `whisper-v3:turbo`, `qwen2.5-it:3b`, `lfm3-vl:2b`, `qwen3:0.6b`, plus single-request HTTP profile flush).
 
 6. **Documentation, Hygiene & CI**:
