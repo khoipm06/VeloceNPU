@@ -682,20 +682,12 @@ private:
 
     tensor_2d<bf16> positional_embedding_tensor;
 
-    // ---- AIE2 (NPU1) decoder path (fused AVX-512 host + opt-in Q4MatvecEngine BOs) ----
-    struct Aie2DecLayer {
-        flm::aie2::Q4MvWeightBo bo;
-        std::vector<uint8_t> storage;
-        uint64_t off_sq = 0, off_sk = 0, off_sv = 0, off_so = 0;
-        uint64_t off_cq = 0, off_co = 0, off_fc1 = 0, off_fc2 = 0;
-        flm::q4nx::qmat w_sq, w_sk, w_sv, w_so, w_cq, w_co, w_fc1, w_fc2;
-    };
-    bool is_aie2 = false;
-    flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr;
-    flm::q4nx::MappedEmbedding mapped_embedding;
-    std::vector<Aie2DecLayer> aie2_layers;
-    void load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
-    buffer<bf16> forward_aie2(int ids);
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance, flm::q4nx::Aie2LinearRunner* runner);
+    void _aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
+    void _aie2_load_cross_attn_kv_cache(buffer<bf16>& kv_cache);
+    buffer<bf16> _aie2_forward(int ids);
 
 public:
     WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu, flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr);

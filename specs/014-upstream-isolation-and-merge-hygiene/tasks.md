@@ -10,6 +10,6 @@
 - [x] **T006**: Extract inline AIE2 implementations from `qwen2_npu` and `phi4_npu` into sibling `*_aie2.{hpp,cpp}` files, restoring `qwen2_model_def.hpp` and `phi4_model_def.hpp` to 0 lines diff.
 - [x] **T007**: Extract inline AIE2 implementation from `lfm2_npu` into sibling `lfm2_npu_aie2.{hpp,cpp}`, restoring `lfm2_model_def.hpp` to 0 lines diff.
 - [x] **T008**: Extract inline AIE2 implementations from `gemma_text_npu` and `gemma_embedding` into sibling `*_aie2.{hpp,cpp}` files.
-- [ ] **T009**: Extract inline AIE2 implementations from `whisper_npu` (`whisper_npu.cpp`, `whisper_encoder.cpp`, `whisper_decoder.cpp`, `whisper_lm_head.hpp`) into sibling `whisper_npu_aie2.{hpp,cpp}`.
+- [x] **T009**: Extract inline AIE2 implementations from `whisper_npu` (`whisper_npu.cpp`, `whisper_encoder.cpp`, `whisper_decoder.cpp`, `whisper_lm_head.hpp`) into sibling `whisper_npu_aie2.{hpp,cpp}`.
 - [ ] **T010**: Extract inline AIE2 and multimodal wiring from `lfm3_npu` (`lfm3_npu.cpp`, `lfm3_npu_detail.hpp`) into sibling `lfm3_npu_aie2.{hpp,cpp}`.
 - [ ] **T011**: Run full CTest, Python CI (619+ tests), static hygiene, symbol-clash, HRX (`FLM_USE_HRX=1`), and live `/dev/accel/accel0` verification (`gemma3:1b`, `whisper-v3:turbo`, `qwen2.5-it:3b`, `lfm3-vl:2b`, `qwen3:0.6b` + single-request HTTP profile flush), document the minimal-seam architecture and measured diff reduction in `docs/aie2-architecture.md`, finalize Spec 014 status, push `origin/main`, and verify all 3 GitHub Actions workflows green.

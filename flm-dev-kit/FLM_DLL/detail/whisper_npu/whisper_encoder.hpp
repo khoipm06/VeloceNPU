@@ -54,7 +54,7 @@ private:
 
     /**
     * @brief Converts a vector of 16 floats (__m512) to 16 bfloat16s (__m256i).
-    * Uses AVX512_BF16 when enabled at compile time, otherwise AVX-512F RNE conversion.
+    * Uses the dedicated AVX512_BF16 instruction for efficient conversion.
     */
     inline __m256i fp32_to_bf16_avx512(__m512 v_fp32) {
 #if defined(__AVX512BF16__)
@@ -96,7 +96,7 @@ private:
         _mm256_storeu_si256((__m256i*)dst, (__m256i)v);
     }
     #else
-    // Portable fallback (AVX-512F RNE narrowing)
+    // Portable fallback (software narrowing); still AVX-512F for rest
     using bf16pack = __m256i;
 
     static inline bf16pack pack_ps_to_bf16x16(__m512 f) {
@@ -1067,24 +1067,12 @@ private:
     void pack_conv_weights();
     void conv_front_end(const buffer<bf16>& mel);
 
-    // ---- AIE2 (NPU1) 16-core BF16->FP32 GEMM path ----
-    struct Aie2EncLayer {
-        std::vector<uint8_t> storage;
-        flm::q4nx::qmat w_q, w_k, w_v, w_o, w_fc1, w_fc2;
-    };
-    struct Aie2XAttnLayer {
-        std::vector<uint8_t> storage;
-        flm::q4nx::qmat w_k, w_v;
-    };
-    bool is_aie2 = false;
-    flm::q4nx::Aie2LinearRunner* aie2_runner = nullptr;
-    std::vector<Aie2EncLayer> aie2_layers;
-    std::vector<Aie2XAttnLayer> aie2_xattn;
-    std::vector<uint16_t> aie2_conv1_w; // [1280, 384] dense BF16
-    std::vector<uint16_t> aie2_conv2_w; // [1280, 3840] dense BF16
-    void load_weights_aie2(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
-    void conv_front_end_aie2(const buffer<bf16>& mel);
-    buffer<bf16> forward_aie2(buffer<bf16>& mel_feature);
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance, flm::q4nx::Aie2LinearRunner* runner);
+    void _aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxReader* mapped);
+    void _aie2_conv_front_end(const buffer<bf16>& mel);
+    buffer<bf16> _aie2_forward(buffer<bf16>& mel_feature);
 
 public:
 
