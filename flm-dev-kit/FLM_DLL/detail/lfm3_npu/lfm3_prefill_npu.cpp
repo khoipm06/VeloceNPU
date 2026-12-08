@@ -68,9 +68,9 @@ buffer<bf16> lfm3_npu::Impl::prefill_npu_pass(const int* ids, int n, bool want_l
     P.o.sync_to_device();
     std::fill(P.residual.begin(), P.residual.end(), 0);
 
-    prefetch_embed_tokens(ids, static_cast<size_t>(n));
+    _aie2_prefetch_embed_tokens(ids, static_cast<size_t>(n));
     for (int t = 0; t < n; t++) {
-        copy_embed_row(ids[t], &P.residual[(size_t)(r0 + t) * D]);
+        _aie2_copy_embed_row(ids[t], &P.residual[(size_t)(r0 + t) * D]);
     }
     uint16_t* res = &P.residual[(size_t)r0 * D];                 // residual rows of the new tokens
 

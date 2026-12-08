@@ -4,13 +4,9 @@
 #ifndef __LFM3_NPU_DETAIL_HPP__
 #define __LFM3_NPU_DETAIL_HPP__
 #include "models/lfm3/lfm3_npu.hpp"
-#include "models/lfm3/lfm3_multimodal_payload.hpp"
 #include "lfm3_model_def.hpp"
-#include "lfm3_vision.hpp"
-#include "lfm3_audio.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
-#include "modules/aie2_gemm.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -48,8 +44,6 @@ struct lfm3_npu::Impl {
     /// \brief Runs `n` tokens through the model starting at position `ctx` and advances the context.
     /// \return logits of the last token when `want_logits`, else an empty buffer
     buffer<bf16> run(const int* ids, int n, bool want_logits);
-    /// \brief Runs `n` precomputed `[n, D]` BF16 input embeddings starting at position `ctx` and advances the context.
-    buffer<bf16> run_embeds(const uint16_t* embeds, int n, bool want_logits);
 
     // one block of the model for a chunk of `n` tokens
     void conv_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n);
@@ -60,18 +54,8 @@ struct lfm3_npu::Impl {
     void attention_block(int layer, const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n, int pos0);
     void ffn_block(const lfm3_layer_weights& w, const uint16_t* h, uint16_t* out, int n);
 
-    // ---- NPU prefill & AIE2 decode stages ----
+    // ---- NPU prefill stages ----
     std::unique_ptr<lfm3_prefill_ctx> pctx;  ///< null: everything runs on the host
-    std::unique_ptr<flm::q4nx::Aie2LinearRunner> aie2_runner; ///< non-null on AIE2 (NPU1): GEMM prefill + Q4NX L=1 decode
-    void linear_proj(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n, const char* tag);
-    void linear_proj_min(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const uint16_t* x, int ldx, int n,
-                         const char* tag, int min_tokens);
-    void linear_proj_bo(uint16_t* y, int ldy, const lfm3_cpu::qmat& W, const flm::aie2::Q4MvWeightBo& bo, uint64_t w_off,
-                        const uint16_t* x, int ldx, int n, const char* tag);
-    void dense_bf16_proj(uint16_t* y, int ldy, const uint16_t* W, int out_dim, int in_dim,
-                         const uint16_t* x, int ldx, int n, const char* tag, int min_tokens);
-    flm::lfm3::Lfm3VisionEncoder vision_encoder;
-    flm::lfm3::Lfm3AudioEncoder audio_encoder;
     bool stage_attn_full = false;            ///< full-attention layers on attn.xclbin
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)
@@ -146,33 +130,11 @@ struct lfm3_npu::Impl {
     bool dump_done = false;                 ///< LFM3_DUMP_DIR: only the first call is dumped
 
     std::vector<lfm3_layer_weights> layers;
-    Embedding embedding;                     ///< fallback heap embedding when mmap fails
-    flm::q4nx::MappedEmbedding mapped_embedding; ///< zero-copy read-only mmap of model.token_embd.weight
+    Embedding embedding;
     buffer<bf16> final_norm;                ///< model.embedding_norm
-    bytes lm_head_blob;                     ///< tied embedding as a Q4_1 matrix (plain q4nx block order when not in lm_head_bo)
-    flm::aie2::Q4MvWeightBo lm_head_bo;     ///< persistent vblocks=2 Q4_1 BO on AIE2 for zero-copy L=1 lm_head
-    lfm3_cpu::qmat lm_head;                 ///< view of lm_head_bo or lm_head_blob
+    bytes lm_head_blob;                     ///< tied embedding as a Q4_1 matrix, plain q4nx block order
+    lfm3_cpu::qmat lm_head;                 ///< view of lm_head_blob
     bool weights_loaded = false;
-
-    inline void copy_embed_row(int id, uint16_t* dst) const {
-        if (mapped_embedding.valid()) {
-            if (!mapped_embedding.lookup(id, dst)) {
-                throw std::runtime_error("lfm3_npu: token id out of range");
-            }
-            return;
-        }
-        if (id < 0 || static_cast<uint32_t>(id) >= desc.vocab_size) {
-            throw std::runtime_error("lfm3_npu: token id out of range");
-        }
-        std::memcpy(dst, lfm3_cpu::u16p(embedding.w.data()) + static_cast<size_t>(id) * desc.D,
-                    static_cast<size_t>(desc.D) * sizeof(uint16_t));
-    }
-
-    inline void prefetch_embed_tokens(const int* ids, size_t n) const {
-        if (mapped_embedding.valid()) {
-            mapped_embedding.prefetch_tokens(ids, n);
-        }
-    }
 
     // per-layer state: attention layers hold K and V rows (post-RoPE) in the four-band device layout
     // [K heads 0..h/2-1 | K heads h/2..h-1 | V first half | V second half], each MAX_L rows; conv layers the last K-1 conv inputs
@@ -184,15 +146,24 @@ struct lfm3_npu::Impl {
     int ckpt_ctx = 0;
     std::vector<buffer<bf16>> conv_ckpt;
 
-    // Reusable per-pass host scratch buffers to avoid per-token heap allocations during decode.
-    struct HostScratch {
-        std::vector<uint16_t> emb_x, x, h, mix, last;
-        std::vector<uint16_t> ffn_a, ffn_b;
-        std::vector<uint16_t> conv_bcx, conv_y, conv_all;
-        std::vector<uint16_t> attn_q, attn_k, attn_v, attn_g, attn_o;
-    } scratch;
-
     static constexpr int CHUNK = 256;       ///< tokens per host pass
+
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    void _aie2_build_desc(const LM_Config& cfg);
+    bool _aie2_init(npu_xclbin_manager* npu_instance);
+    bool _aie2_is_active() const;
+    void _aie2_copy_embed_row(int id, uint16_t* dst) const;
+    void _aie2_prefetch_embed_tokens(const int* ids, size_t n) const;
+    void _aie2_load_weights(Q4NX& q4nx);
+    buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids, void* payload);
+    void _aie2_host_kv_zero(size_t from, size_t to);
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_register(const void* owner);
+    static void _aie2_unregister(const void* owner);
 };
 
 #endif
