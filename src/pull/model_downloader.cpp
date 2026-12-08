@@ -4,6 +4,7 @@
 /// \date 2025-06-24
 /// \version 0.9.24
 /// \note This class is used to download models from the huggingface
+#include "AutoModel/aie2_catalog_overlay.hpp"
 #include "model_downloader.hpp"
 #include "utils/utils.hpp"
 #include "download_model.hpp"
@@ -53,11 +54,13 @@ nlohmann::json load_model_file_records(const nlohmann::json& model_info,
                                        const std::string& model_tag) {
     if (model_info.contains("file_records")) return model_info.at("file_records");
     const std::string key = model_info.value("model_info_key", model_tag);
-    std::ifstream stream(utils::find_model_info());
+    const std::string info_path = utils::find_model_info();
+    std::ifstream stream(info_path);
     if (!stream.is_open()) {
         throw std::runtime_error("model_info.json could not be opened");
     }
-    const auto metadata = nlohmann::json::parse(stream);
+    auto metadata = nlohmann::json::parse(stream);
+    flm::aie2_catalog::apply_aie2_model_info_overlay(metadata, info_path);
     if (!metadata.contains(key))
         throw std::runtime_error("No download metadata for " + model_tag +
             ": provide file_records in its catalog entry or model_info_key naming installed metadata");

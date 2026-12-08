@@ -7,6 +7,7 @@
 #pragma once
 #include <mutex>
 #include <thread>
+#include "AutoModel/aie2_catalog_overlay.hpp"
 #include "AutoModel/backend_contract.hpp"
 #include "AutoModel/context_length.hpp"
 #include "AutoModel/model_catalog_overlay.hpp"
@@ -76,6 +77,7 @@ class model_list {
                 exit(1);
             }
             this->config = nlohmann::json::parse(config_file);
+            flm::aie2_catalog::apply_aie2_catalog_overlay(this->config, this->list_path);
             if (!overlays.empty()) {
                 this->builtin_tags_ = flm::catalog::model_catalog_tags(
                     this->config, this->list_path);

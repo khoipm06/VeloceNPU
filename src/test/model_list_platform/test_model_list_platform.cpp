@@ -981,6 +981,129 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));
 }
 
+void test_aie2_overlay_manifests_and_edge_cases() {
+    const std::filesystem::path catalog_dir = std::filesystem::path(kCatalogPath).parent_path();
+    const std::filesystem::path list_overlay_path = catalog_dir / "model_list_aie2.json";
+    const std::filesystem::path info_overlay_path = catalog_dir / "model_info_aie2.json";
+    TEST_REQUIRE(std::filesystem::is_regular_file(list_overlay_path));
+    TEST_REQUIRE(std::filesystem::is_regular_file(info_overlay_path));
+
+    const auto base_catalog = read_json(kCatalogPath);
+    const auto list_overlay = read_json(list_overlay_path.string().c_str());
+    const auto info_overlay = read_json(info_overlay_path.string().c_str());
+
+    TEST_REQUIRE(list_overlay.at("schema_version") == 1);
+
+    // Every tag admitted to aie2 must exist in upstream model_list.json.
+    for (const auto& tag_val : list_overlay.at("admit_platforms").at("aie2")) {
+        const std::string tag = tag_val.get<std::string>();
+        const auto colon = tag.find(':');
+        TEST_REQUIRE(colon != std::string::npos);
+        const std::string fam = tag.substr(0, colon);
+        const std::string sz = tag.substr(colon + 1);
+        TEST_REQUIRE(base_catalog.at("models").contains(fam));
+        TEST_REQUIRE(base_catalog.at("models").at(fam).contains(sz));
+    }
+
+    // Every AIE2-only added model must be well-formed and have matching model_info_aie2.json records.
+    for (const auto& [fam, sizes] : list_overlay.at("models").items()) {
+        for (const auto& [sz, entry] : sizes.items()) {
+            const std::string tag = fam + ":" + sz;
+            const auto record = model_list::capabilities_of(entry);
+            TEST_REQUIRE(record.completion);
+            TEST_REQUIRE(record.vision == entry.value("vlm", false));
+            TEST_REQUIRE(record.audio == entry.value("asr", false));
+            TEST_REQUIRE(record.tools == entry.value("tools", false));
+            TEST_REQUIRE(entry.at("supported_platforms") == nlohmann::json::array({"aie2"}));
+            TEST_REQUIRE(info_overlay.contains(tag));
+            const auto& file_records = info_overlay.at(tag);
+            TEST_REQUIRE(file_records.is_array());
+            for (const auto& file_val : entry.at("files")) {
+                const std::string fname = file_val.get<std::string>();
+                bool matched = false;
+                for (const auto& rec : file_records) {
+                    if (rec.at("path") == fname) {
+                        matched = true;
+                        break;
+                    }
+                }
+                TEST_REQUIRE(matched);
+            }
+        }
+    }
+
+    // Reserved tags for --model-extension must include overlaid AIE2 entries.
+    const auto reserved = flm::catalog::load_model_catalog_tags(kCatalogPath);
+    TEST_REQUIRE(reserved.count("lfm3-vl:2b") == 1);
+    TEST_REQUIRE(reserved.count("lfm3-audio:2b") == 1);
+    TEST_REQUIRE(reserved.count("lfm3-omni:2b") == 1);
+
+    // Edge cases: idempotency, missing upstream targets skipped, upstream wins on collision, missing sibling no-op.
+    nlohmann::json synthetic = {
+        {"model_path", "models"},
+        {"models", {
+            {"existing", {{"1b", {{"name", "Upstream-Existing"}, {"supported_platforms", {"aie2p"}}}}}}
+        }}
+    };
+    const nlohmann::json patch_doc = {
+        {"schema_version", 1},
+        {"admit_platforms", {{"aie2", {"existing:1b", "nonexistent:9b"}}}},
+        {"models", {
+            {"existing", {{"1b", {{"name", "Overlay-Should-Not-Override"}}}}},
+            {"aie2-only", {{"2b", {{"name", "AIE2-Only"}, {"supported_platforms", {"aie2"}}}}}}
+        }}
+    };
+    TEST_REQUIRE(flm::aie2_catalog::apply_aie2_catalog_overlay_doc(synthetic, patch_doc));
+    TEST_REQUIRE(flm::aie2_catalog::apply_aie2_catalog_overlay_doc(synthetic, patch_doc));
+    const auto& existing_entry = synthetic["models"]["existing"]["1b"];
+    TEST_REQUIRE(existing_entry.at("name") == "Upstream-Existing");
+    TEST_REQUIRE(existing_entry.at("supported_platforms") == nlohmann::json::array({"aie2p", "aie2"}));
+    TEST_REQUIRE(synthetic["models"]["aie2-only"]["2b"].at("name") == "AIE2-Only");
+
+    // Temp-dir sibling file loading for both model_list_aie2.json and model_info_aie2.json.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "flm_test_aie2_overlay_dir";
+    std::filesystem::create_directories(tmp_dir);
+    const auto tmp_list = tmp_dir / "model_list.json";
+    const auto tmp_list_ov = tmp_dir / "model_list_aie2.json";
+    const auto tmp_info = tmp_dir / "model_info.json";
+    const auto tmp_info_ov = tmp_dir / "model_info_aie2.json";
+    std::filesystem::remove(tmp_list_ov);
+    std::filesystem::remove(tmp_info_ov);
+
+    nlohmann::json no_ov_meta = {{"upstream:1b", nlohmann::json::array({{{"path", "a.bin"}}})}};
+    TEST_REQUIRE(!flm::aie2_catalog::apply_aie2_model_info_overlay(no_ov_meta, tmp_info.string()));
+
+    {
+        std::ofstream out(tmp_info_ov);
+        out << nlohmann::json({
+            {"upstream:1b", nlohmann::json::array({{{"path", "override-ignored.bin"}}})},
+            {"aie2-only:2b", nlohmann::json::array({{{"path", "model.safetensors"}}})}
+        }).dump(2);
+    }
+    TEST_REQUIRE(flm::aie2_catalog::apply_aie2_model_info_overlay(no_ov_meta, tmp_info.string()));
+    TEST_REQUIRE(no_ov_meta.at("upstream:1b").at(0).at("path") == "a.bin");
+    TEST_REQUIRE(no_ov_meta.at("aie2-only:2b").at(0).at("path") == "model.safetensors");
+
+    {
+        std::ofstream out(tmp_list);
+        out << nlohmann::json({
+            {"model_path", "models"},
+            {"models", {{"existing", {{"1b", {{"name", "Existing"}, {"supported_platforms", {"aie2p"}}}}}}}}
+        }).dump(2);
+    }
+    {
+        std::ofstream out(tmp_list_ov);
+        out << patch_doc.dump(2);
+    }
+    std::string tmp_list_str = tmp_list.string();
+    std::string exe_dir = ".";
+    model_list merged_models(tmp_list_str, exe_dir, "aie2", {"flm"});
+    TEST_REQUIRE(merged_models.is_model_supported("existing:1b"));
+    TEST_REQUIRE(merged_models.is_model_supported("aie2-only:2b"));
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 void test_platform_helpers() {
     TEST_REQUIRE(utils::parse_platform("aie2") == utils::npu_platform::aie2);
     TEST_REQUIRE(utils::parse_platform("aie2p") == utils::npu_platform::aie2p);
@@ -1360,6 +1483,8 @@ int main() {
             "provider inventory preserves all implicit built-in models");
     RunTest(test_aie2_catalog_only_admits_explicit_aie2_models,
             "aie2 catalog only admits explicit aie2 models");
+    RunTest(test_aie2_overlay_manifests_and_edge_cases,
+            "aie2 overlay manifests merge cleanly and preserve upstream precedence");
     RunTest(test_platform_helpers, "platform helpers");
     RunTest(test_shipped_catalog_is_well_formed,
             "shipped catalog is well formed");

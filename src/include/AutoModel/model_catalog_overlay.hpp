@@ -2,6 +2,7 @@
 /// \brief Parsed, versioned model-catalog contributions from extensions
 #pragma once
 
+#include "AutoModel/aie2_catalog_overlay.hpp"
 #include "AutoModel/backend_contract.hpp"
 #include "nlohmann/json.hpp"
 
@@ -563,8 +564,9 @@ inline std::unordered_set<std::string> load_model_catalog_tags(
             "Cannot open model catalog: " + catalog_path);
     }
     try {
-        return model_catalog_tags(
-            nlohmann::json::parse(input), catalog_path);
+        auto doc = nlohmann::json::parse(input);
+        flm::aie2_catalog::apply_aie2_catalog_overlay(doc, catalog_path);
+        return model_catalog_tags(doc, catalog_path);
     } catch (const nlohmann::json::exception& error) {
         throw std::runtime_error(
             "Cannot parse model catalog '" + catalog_path +

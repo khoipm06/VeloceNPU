@@ -893,6 +893,12 @@ if(NOT CMAKE_BINARY_DIR STREQUAL CMAKE_SOURCE_DIR)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/model_info.json"
             "$<TARGET_FILE_DIR:flm>/model_info.json"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/model_list_aie2.json"
+            "$<TARGET_FILE_DIR:flm>/model_list_aie2.json"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/model_info_aie2.json"
+            "$<TARGET_FILE_DIR:flm>/model_info_aie2.json"
     )
     if(EXISTS "${CMAKE_SOURCE_DIR}/xclbins_aie2")
         list(APPEND _flm_stage_cmds
@@ -1220,6 +1226,8 @@ endif()
 
 install(FILES model_list.json DESTINATION "${FLM_SHARE_DESTINATION}")
 install(FILES model_info.json DESTINATION "${FLM_SHARE_DESTINATION}")
+install(FILES model_list_aie2.json DESTINATION "${FLM_SHARE_DESTINATION}")
+install(FILES model_info_aie2.json DESTINATION "${FLM_SHARE_DESTINATION}")
 # The SDK keeps one layout in every package (deb, portable tarball, Windows
 # zip and MSI), unlike the runtime files, which follow FLM_SHARE_DESTINATION.
 set(FLM_MODEL_EXTENSION_SCHEMA_DESTINATION "share/flm/schemas")
