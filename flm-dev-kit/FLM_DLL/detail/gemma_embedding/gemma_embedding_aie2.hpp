@@ -28,12 +28,7 @@ struct gemma_embedding::Impl::aie2_state {
     int rope_cached_L = 0;
 
     static inline bf16 gelu_tanh_bf16_clamped(bf16 x_bf16) {
-        const float x = static_cast<float>(x_bf16);
-        if (x <= -10.0f) return bf16(0.0f);
-        if (x >= 10.0f) return x_bf16;
-        constexpr float kSqrt2OverPi = 0.7978845608f;
-        const float inner = kSqrt2OverPi * (x + 0.044715f * x * x * x);
-        return bf16(0.5f * x * (1.0f + std::tanh(inner)));
+        return bf16(flm::q4nx::gelu_tanh_f32(static_cast<float>(x_bf16)));
     }
 };
 

@@ -907,6 +907,18 @@ void test_geglu_partial_rope_bias_and_linear_gqa() {
         const double x = 0.75;
         const double ref = 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979323846) * (x + 0.044715 * x * x * x)));
         check_true(std::fabs(gelu_tanh_f32(static_cast<float>(x)) - ref) < 1e-6, "gelu_tanh_f32(0.75) accurate");
+        // Negative tail where (1 + tanh(u)) suffers catastrophic cancellation in FP32.
+        for (double nx : {-4.375, -5.03125, -5.53125, -8.0}) {
+            const double u = std::sqrt(2.0 / 3.14159265358979323846) * (nx + 0.044715 * nx * nx * nx);
+            const double nref = nx / (1.0 + std::exp(-2.0 * u));
+            const float got = gelu_tanh_f32(static_cast<float>(nx));
+            const double rel = std::fabs(static_cast<double>(got) - nref) / std::fabs(nref);
+            check_true(std::isfinite(got) && rel < 1e-4,
+                       "gelu_tanh_f32 negative-tail relative accuracy at x=" + std::to_string(nx));
+        }
+        // Just inside clamping bounds must remain finite (no exp overflow).
+        check_true(std::isfinite(gelu_tanh_f32(-9.9999f)) && std::isfinite(gelu_tanh_f32(9.9999f)),
+                   "gelu_tanh_f32 near clamp bounds remains finite");
     }
     {
         const int n = 128;

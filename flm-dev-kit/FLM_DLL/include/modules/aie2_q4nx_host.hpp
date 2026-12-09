@@ -1983,7 +1983,9 @@ inline float gelu_tanh_f32(float v) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
     constexpr float kCubic = 0.044715f;
     const float inner = kSqrt2OverPi * (v + kCubic * v * v * v);
-    return 0.5f * v * (1.0f + std::tanh(inner));
+    // 0.5 * (1 + tanh(u)) == 1 / (1 + exp(-2u)): avoids catastrophic cancellation in
+    // (1 + tanh(u)) and -ffast-math distributive reassociation on negative inputs.
+    return v / (1.0f + std::exp(-2.0f * inner));
 }
 
 inline void geglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
