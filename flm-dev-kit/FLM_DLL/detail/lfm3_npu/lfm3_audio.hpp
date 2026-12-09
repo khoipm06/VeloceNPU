@@ -85,17 +85,24 @@ public:
     FlexWeight proj_linear_2;                             // [text_D, text_D]
     std::vector<uint16_t> proj_linear_2_bias;             // [text_D]
 
-#ifndef FLM_Q4NX_HOST_STANDALONE
     static int compute_lfm2_ffn_dim(const nlohmann::json& lfm_cfg) {
         int raw = lfm_cfg.value("intermediate_size", 2560);
         if (lfm_cfg.value("block_auto_adjust_ff_dim", false)) {
             const double mult = lfm_cfg.value("block_ffn_dim_multiplier", 1.0);
             const int multiple_of = lfm_cfg.value("block_multiple_of", 256);
-            if (raw <= 0 || multiple_of <= 0 || !(mult > 0.0)) {
+            if (raw <= 0 || multiple_of <= 0 || !flm::q4nx::host_is_finite_f64(mult) || !(mult > 0.0)) {
                 throw std::runtime_error("lfm3_audio: invalid FFN auto-adjust parameters");
             }
-            int64_t ff = (2ll * raw) / 3ll;
-            ff = static_cast<int64_t>(mult * static_cast<double>(ff));
+            const int64_t base_ff = (2ll * raw) / 3ll;
+            const double scaled = mult * static_cast<double>(base_ff);
+            if (!flm::q4nx::host_is_finite_f64(scaled) || scaled <= 0.0 ||
+                scaled > static_cast<double>(std::numeric_limits<int>::max())) {
+                throw std::runtime_error("lfm3_audio: computed FFN dimension out of range");
+            }
+            int64_t ff = static_cast<int64_t>(scaled);
+            if (ff > std::numeric_limits<int64_t>::max() - (multiple_of - 1)) {
+                throw std::runtime_error("lfm3_audio: computed FFN dimension out of range");
+            }
             ff = static_cast<int64_t>(multiple_of) * ((ff + multiple_of - 1) / multiple_of);
             if (ff <= 0 || ff > std::numeric_limits<int>::max()) {
                 throw std::runtime_error("lfm3_audio: computed FFN dimension out of range");
@@ -145,9 +152,25 @@ public:
             cfg.is_attention_layer.clear();
             if (lfm->contains("layer_types") && (*lfm)["layer_types"].is_array()) {
                 for (const auto& lt : (*lfm)["layer_types"]) {
+                    if (!lt.is_string()) {
+                        throw std::runtime_error("lfm3_audio: layer_types entries must be strings");
+                    }
                     cfg.is_attention_layer.push_back(lt.get<std::string>() != "conv");
                 }
             }
+        }
+
+        if (cfg.text_hidden_size <= 0 || cfg.num_mel_bins <= 0 || (cfg.num_mel_bins % 8) != 0 ||
+            cfg.conv_channels <= 0 || cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
+            cfg.num_hidden_layers <= 0 || cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+            cfg.num_attention_heads < cfg.num_key_value_heads ||
+            (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+            (cfg.hidden_size % cfg.num_attention_heads) != 0 ||
+            cfg.head_dim() < 2 || (cfg.head_dim() % 2) != 0 ||
+            cfg.conv_kernel_size <= 0 || cfg.sliding_window <= 0 ||
+            !flm::q4nx::host_is_finite_f64(cfg.rope_theta) || !(cfg.rope_theta > 0.0) ||
+            !flm::q4nx::host_is_finite_f64(static_cast<double>(cfg.norm_eps)) || !(cfg.norm_eps > 0.0f)) {
+            throw std::runtime_error("lfm3_audio: invalid audio encoder configuration");
         }
 
         if (static_cast<int>(cfg.is_attention_layer.size()) != cfg.num_hidden_layers) {
@@ -158,6 +181,7 @@ public:
         }
     }
 
+#ifndef FLM_Q4NX_HOST_STANDALONE
     bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size,
                   const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
         loaded = false;
@@ -267,8 +291,11 @@ public:
         std::vector<float> mel_bf(static_cast<size_t>(M0) * T0);
         for (size_t i = 0; i < mel_bf.size(); ++i) mel_bf[i] = bf2f(f2bf(mel[i]));
 
+        if (static_cast<int64_t>(M1) * static_cast<int64_t>(T1) > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("lfm3_audio: downsampler spatial-temporal dimensions overflow");
+        }
         std::vector<uint16_t> s1(static_cast<size_t>(M1) * T1 * C);
-        #pragma omp parallel for collapse(2) if (M1 * T1 >= 32) num_threads(host_threads()) schedule(static)
+        #pragma omp parallel for collapse(2) if (static_cast<int64_t>(M1) * T1 >= 32) num_threads(host_threads()) schedule(static)
         for (int m = 0; m < M1; ++m) {
             for (int t = 0; t < T1; ++t) {
                 uint16_t* dst = &s1[(static_cast<size_t>(m) * T1 + t) * C];
@@ -296,8 +323,12 @@ public:
                               const std::vector<uint16_t>& dw_w, const std::vector<uint16_t>& dw_b,
                               const std::vector<uint16_t>& pw_w, const std::vector<uint16_t>& pw_b,
                               const char* tag) {
-            std::vector<uint16_t> dw_out(static_cast<size_t>(Mo) * To * C);
-            #pragma omp parallel for collapse(2) if (Mo * To >= 16) num_threads(host_threads()) schedule(static)
+            const int64_t N_pos64 = static_cast<int64_t>(Mo) * static_cast<int64_t>(To);
+            if (N_pos64 <= 0 || N_pos64 > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("lfm3_audio: downsampler stage position count overflow");
+            }
+            std::vector<uint16_t> dw_out(static_cast<size_t>(N_pos64) * C);
+            #pragma omp parallel for collapse(2) if (N_pos64 >= 16) num_threads(host_threads()) schedule(static)
             for (int m = 0; m < Mo; ++m) {
                 for (int t = 0; t < To; ++t) {
                     uint16_t* dst = &dw_out[(static_cast<size_t>(m) * To + t) * C];
@@ -318,7 +349,7 @@ public:
                     }
                 }
             }
-            const int N_pos = Mo * To;
+            const int N_pos = static_cast<int>(N_pos64);
             std::vector<uint16_t> pw_out(static_cast<size_t>(N_pos) * C);
             bf16_fn(pw_out.data(), C, pw_w.data(), C, C, dw_out.data(), C, N_pos, tag);
             #pragma omp parallel for if (N_pos >= 16) num_threads(host_threads()) schedule(static)
@@ -423,7 +454,10 @@ public:
             cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
             cfg.num_attention_heads < cfg.num_key_value_heads ||
             (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
-            (cfg.hidden_size % cfg.num_attention_heads) != 0) {
+            (cfg.hidden_size % cfg.num_attention_heads) != 0 ||
+            cfg.head_dim() < 2 || (cfg.head_dim() % 2) != 0 ||
+            cfg.conv_kernel_size <= 0 || cfg.sliding_window <= 0 ||
+            cfg.text_hidden_size <= 0) {
             throw std::runtime_error("lfm3_audio: invalid audio encoder head/dimension config");
         }
 

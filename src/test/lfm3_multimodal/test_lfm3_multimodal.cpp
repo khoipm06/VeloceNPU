@@ -1545,6 +1545,59 @@ void test_multimodal_encoder_bounds_and_safety() {
         REQUIRE(threw);
     }
 
+    // 4. Audio/vision config parsers and compute_lfm2_ffn_dim must reject zero heads,
+    //    negative layer counts, non-string layer_types, and huge/non-finite FFN multipliers without UB.
+    {
+        for (double bad_mult : {1e30, std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN(), -1.0}) {
+            nlohmann::json lc = {
+                {"intermediate_size", 2560},
+                {"block_auto_adjust_ff_dim", true},
+                {"block_ffn_dim_multiplier", bad_mult},
+                {"block_multiple_of", 256},
+            };
+            bool threw = false;
+            try {
+                (void)Lfm3AudioEncoder::compute_lfm2_ffn_dim(lc);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            REQUIRE(threw);
+        }
+
+        Lfm3VisionEncoder vis;
+        for (const nlohmann::json& bad_vis : {
+                 nlohmann::json{{"vision_config", {{"hidden_size", 512}, {"num_attention_heads", 0}}}},
+                 nlohmann::json{{"vision_config", {{"num_hidden_layers", -1}}}},
+                 nlohmann::json{{"vision_config", {{"layer_types", {123}}}}},
+                 nlohmann::json{{"vision_config", {{"conv_kernel_size", 0}}}},
+             }) {
+            bool threw = false;
+            try {
+                vis.parse_config(bad_vis, 2048);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            REQUIRE(threw);
+        }
+
+        Lfm3AudioEncoder aud;
+        for (const nlohmann::json& bad_aud : {
+                 nlohmann::json{{"audio_encoder_config", {{"num_mel_bins", 10}}}},
+                 nlohmann::json{{"audio_encoder_config", {{"text_config", {{"num_attention_heads", 0}}}}}},
+                 nlohmann::json{{"audio_encoder_config", {{"text_config", {{"num_hidden_layers", -2}}}}}},
+                 nlohmann::json{{"audio_encoder_config", {{"text_config", {{"layer_types", {42}}}}}}},
+             }) {
+            bool threw = false;
+            try {
+                aud.parse_config(bad_aud, 2048);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            REQUIRE(threw);
+        }
+    }
+
     std::cout << "  multimodal encoder bounds & strong exception safety ok\n";
 }
 
