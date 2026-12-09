@@ -573,6 +573,25 @@ int main() {
             check_true(last.k0 + last.k_valid == std::numeric_limits<int>::max(),
                        "plan_gemm_tiles K=INT_MAX covers exact final column");
         }
+
+        // Custom OverlayShape near INT_MAX must not overflow signed addition, and non-finite/non-positive est_ms must be ignored.
+        const std::vector<OverlayShape> huge_ov = {
+            OverlayShape{std::numeric_limits<int>::max(), 64, 64, 1.0},
+            OverlayShape{64, 64, 64, std::numeric_limits<double>::quiet_NaN()},
+            OverlayShape{64, 64, 64, -1.0},
+        };
+        const auto hjobs = plan_gemm_tiles(128, 128, 128, huge_ov);
+        check_true(hjobs.size() == 4, "plan_gemm_tiles handles ov.M=INT_MAX and skips invalid est_ms");
+        for (const auto& j : hjobs) {
+            check_true(j.overlay_idx == 0, "plan_gemm_tiles selects only valid positive finite est_ms overlay");
+        }
+        const std::vector<OverlayShape> bad_only = {
+            OverlayShape{64, 64, 64, std::numeric_limits<double>::quiet_NaN()},
+            OverlayShape{64, 64, 64, 0.0},
+            OverlayShape{64, 64, 64, std::numeric_limits<double>::infinity()},
+        };
+        check_true(plan_gemm_tiles(64, 64, 64, bad_only).empty(),
+                   "plan_gemm_tiles returns empty when all overlays have non-finite or non-positive est_ms");
     }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();

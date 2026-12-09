@@ -484,10 +484,29 @@ struct qmat {
     }
 
     bool valid() const noexcept {
-        return base != nullptr &&
-               rows >= QB_ROWS && cols >= QB_COLS &&
-               (rows % QB_ROWS) == 0 && (cols % QB_COLS) == 0 &&
-               vblocks > 0 && slice_rb >= 0;
+        if (base == nullptr ||
+            rows < QB_ROWS || cols < QB_COLS ||
+            (rows % QB_ROWS) != 0 || (cols % QB_COLS) != 0 ||
+            vblocks <= 0 || slice_rb < 0) {
+            return false;
+        }
+        const int rbs = row_blocks();
+        const int cbs = col_blocks();
+        const int per_slice = slice_rb ? slice_rb : rbs;
+        if (per_slice < vblocks || (per_slice % vblocks) != 0) {
+            return false;
+        }
+        if (slice_rb > 0) {
+            if ((rbs % slice_rb) != 0) {
+                return false;
+            }
+            const size_t min_stride =
+                static_cast<size_t>(slice_rb) * static_cast<size_t>(cbs) * QB_BYTES;
+            if (slice_stride < min_stride) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -2252,7 +2271,7 @@ inline void rope_head_partial(uint16_t* h, const float* cosv, const float* sinv,
 /// Used as the short-sequence fallback and FP32 verification oracle for dense BF16 encoders.
 FLM_Q4NX_HIDDEN inline void dense_bf16_matmul(uint16_t* y, int ldy, const uint16_t* w, int ldw,
                                               const uint16_t* x, int ldx, int M, int K, int N) {
-    if (M <= 0 || K <= 0 || N <= 0) return;
+    if (!y || !w || !x || M <= 0 || K <= 0 || N <= 0 || ldy < N || ldw < K || ldx < K) return;
     static thread_local std::vector<float> xf;
     const size_t x_need = static_cast<size_t>(M) * static_cast<size_t>(K);
     if (xf.size() < x_need) xf.resize(x_need);
@@ -2389,14 +2408,16 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
                                                size_t K47_off,
                                                size_t V03_off,
                                                size_t V47_off) {
-    if (!out || !q || !kv || n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads < 2 ||
+    if (!out || !q || !kv || n <= 0 || pos0 < 0 ||
+        static_cast<int64_t>(pos0) + static_cast<int64_t>(n) > std::numeric_limits<int>::max() ||
+        num_heads == 0 || num_kv_heads < 2 ||
         (num_kv_heads % 2) != 0 || DH == 0 || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
         return;
     }
     const uint32_t DQ = num_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
-    const size_t score_cap = static_cast<size_t>(pos0 + n);
+    const size_t score_cap = static_cast<size_t>(static_cast<int64_t>(pos0) + static_cast<int64_t>(n));
     const bool use_omp = (static_cast<size_t>(n) * num_heads * score_cap) >= 1024;
     #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
@@ -2468,16 +2489,19 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
                                                       uint32_t DH,
                                                       float scale,
                                                       int window_size = 0) {
-    if (!out || !q || !k_cache || !v_cache || n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 ||
+    if (!out || !q || !k_cache || !v_cache || n <= 0 || pos0 < 0 ||
+        static_cast<int64_t>(pos0) + static_cast<int64_t>(n) > std::numeric_limits<int>::max() ||
+        num_heads == 0 || num_kv_heads == 0 ||
         DH == 0 || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
         return;
     }
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
+    const int64_t total_len = static_cast<int64_t>(pos0) + static_cast<int64_t>(n);
     const size_t max_keys = (window_size > 0)
-        ? static_cast<size_t>(std::min(pos0 + n, window_size))
-        : static_cast<size_t>(pos0 + n);
+        ? static_cast<size_t>(std::min<int64_t>(total_len, window_size))
+        : static_cast<size_t>(total_len);
     const bool use_omp = (static_cast<size_t>(n) * num_heads * max_keys) >= 1024;
     #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
@@ -2553,6 +2577,7 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_sliding_prefill_host(uint16_t* out,
                                                                float scale,
                                                                int window_size) {
     if (!out || !q || !ring_k || !ring_v || !new_k || !new_v || n <= 0 || pos0 < 0 ||
+        static_cast<int64_t>(pos0) + static_cast<int64_t>(n) > std::numeric_limits<int>::max() ||
         num_heads == 0 || num_kv_heads == 0 || DH == 0 || window_size <= 0 ||
         num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
         return;
@@ -2560,7 +2585,8 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_sliding_prefill_host(uint16_t* out,
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
-    const size_t max_keys = static_cast<size_t>(std::min(pos0 + n, window_size));
+    const int64_t total_len = static_cast<int64_t>(pos0) + static_cast<int64_t>(n);
+    const size_t max_keys = static_cast<size_t>(std::min<int64_t>(total_len, window_size));
     const bool use_omp = (static_cast<size_t>(n) * num_heads * max_keys) >= 1024;
     #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
@@ -2627,7 +2653,7 @@ inline bool host_is_finite_f64(double x) noexcept {
     return ((bits >> 52) & 0x7FFull) != 0x7FFull;
 }
 
-/// \brief Compute maximum valid row capacity of a host-backed KV layer buffer.
+/// \brief Compute maximum valid row capacity of a host-backed KV layer buffer without plane overlap.
 inline size_t host_kv_layer_max_rows(size_t buf_elems,
                                      bool striped,
                                      size_t DK,
@@ -2640,15 +2666,17 @@ inline size_t host_kv_layer_max_rows(size_t buf_elems,
     if (striped) {
         if (DK != DV || (DK % 2) != 0) return 0;
         const size_t stride = DK / 2;
-        size_t cap = buf_elems / stride;
-        for (size_t plane : {k47, v03, v47}) {
-            if (plane > buf_elems) return 0;
-            cap = std::min(cap, (buf_elems - plane) / stride);
+        if (k47 > buf_elems || v03 > buf_elems || v47 > buf_elems) return 0;
+        size_t planes[4] = {0, k47, v03, v47};
+        std::sort(planes, planes + 4);
+        size_t cap = (buf_elems - planes[3]) / stride;
+        for (int p = 0; p < 3; ++p) {
+            cap = std::min(cap, (planes[p + 1] - planes[p]) / stride);
         }
         return cap;
     }
     if (v_offset > buf_elems) return 0;
-    return std::min(buf_elems / DK, (buf_elems - v_offset) / DV);
+    return std::min(v_offset / DK, (buf_elems - v_offset) / DV);
 }
 
 /// \brief Return true if a host-backed KV layer buffer can safely address rows `[0, end_row)`.
@@ -3023,10 +3051,11 @@ public:
                         }
                     }
                     const double denom = std::sqrt(na) * std::sqrt(nb) + 1e-30;
-                    const double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
+                    double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
+                    if (!host_is_finite_f64(cos)) cos = -1.0;
                     worst_cosine_ = std::min(worst_cosine_, cos);
                     verified_count_++;
-                    if (cos < 0.9999 || profile_) {
+                    if (!(cos >= 0.9999) || profile_) {
                         std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f",
                                      tag, n, W.cols, W.rows, cos, max_abs);
                         if (nf_x || nf_y || nf_ref || !(cos >= 0.9999)) {
@@ -3125,13 +3154,13 @@ public:
             int nf_y = 0, nf_ref = 0;
             for (int i = 0; i < W.rows; ++i) {
                 const double a = y_f32[i], b = ref[i];
-                if (!std::isfinite(a)) ++nf_y;
-                if (!std::isfinite(b)) ++nf_ref;
+                if (!host_is_finite_f64(a)) ++nf_y;
+                if (!host_is_finite_f64(b)) ++nf_ref;
                 dot += a * b; na += a * a; nb += b * b;
                 max_abs = std::max(max_abs, std::fabs(a - b));
             }
             double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
-            if (!std::isfinite(cos)) cos = -1.0;
+            if (!host_is_finite_f64(cos)) cos = -1.0;
             decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
             decode_verified_count_++;
             if (!(cos >= 0.9999) || decode_profile_) {
@@ -3251,10 +3280,11 @@ public:
                         }
                     }
                     const double denom = std::sqrt(na) * std::sqrt(nb) + 1e-30;
-                    const double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
+                    double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
+                    if (!host_is_finite_f64(cos)) cos = -1.0;
                     worst_cosine_ = std::min(worst_cosine_, cos);
                     verified_count_++;
-                    if (cos < 0.9999 || profile_) {
+                    if (!(cos >= 0.9999) || profile_) {
                         std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f\n",
                                      tag, M, K, N, cos, max_abs);
                     }
@@ -3366,7 +3396,7 @@ private:
                 max_abs = std::max(max_abs, std::fabs(a - b));
             }
             double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
-            if (!std::isfinite(cos)) cos = -1.0;
+            if (!host_is_finite_f64(cos)) cos = -1.0;
             decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
             decode_verified_count_++;
             if (!(cos >= 0.9999) || decode_profile_) {
@@ -3394,7 +3424,7 @@ private:
             max_abs = std::max(max_abs, std::fabs(a - b));
         }
         double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30));
-        if (!std::isfinite(cos)) cos = -1.0;
+        if (!host_is_finite_f64(cos)) cos = -1.0;
         decode_worst_cosine_ = std::min(decode_worst_cosine_, cos);
         decode_verified_count_++;
         if (!(cos >= 0.9999) || decode_profile_) {
