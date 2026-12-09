@@ -58,7 +58,9 @@ class ScopedSigintCancel {
 public:
     ScopedSigintCancel() : prev_(install_handler()) {}
     ~ScopedSigintCancel() {
-        std::signal(SIGINT, prev_);
+        if (prev_ != SIG_ERR) {
+            std::signal(SIGINT, prev_);
+        }
         g_sigint_cancelled = 0;
     }
     ScopedSigintCancel(const ScopedSigintCancel&) = delete;
@@ -100,6 +102,9 @@ private:
     std::string pending_;
 
     static size_t longest_prefix_suffix(const std::string& buf, const std::string& target) {
+        if (buf.size() <= 1 || target.empty()) {
+            return 0;
+        }
         const size_t max_len = buf.size() - 1;
         for (size_t len = max_len; len > 0; --len) {
             if (len <= target.size() &&
@@ -237,7 +242,10 @@ public:
         : think_streambuf(os, "<think>", "</think>", start_in_think, use_ansi) {}
 
     ~think_streambuf() override {
-        finish();
+        try {
+            finish();
+        } catch (...) {
+        }
     }
 
     void finish() {
@@ -265,9 +273,10 @@ public:
 
 protected:
     int_type overflow(int_type ch) override {
-        if (ch != traits_type::eof()) {
-            process_char(traits_type::to_char_type(ch));
+        if (ch == traits_type::eof()) {
+            return traits_type::not_eof(ch);
         }
+        process_char(traits_type::to_char_type(ch));
         return ch;
     }
 
@@ -284,33 +293,51 @@ protected:
     }
 };
 
-class cli_think_filter : public std::ostream {
-private:
+namespace flm::cli::detail {
+
+struct think_streambuf_holder {
     think_streambuf buf_;
 
+    think_streambuf_holder(std::ostream& os,
+                           std::string start_tag,
+                           std::string end_tag,
+                           bool start_in_think,
+                           bool use_ansi)
+        : buf_(os, std::move(start_tag), std::move(end_tag), start_in_think, use_ansi) {}
+
+    think_streambuf_holder(std::ostream& os, bool start_in_think, bool use_ansi)
+        : buf_(os, start_in_think, use_ansi) {}
+};
+
+}  // namespace flm::cli::detail
+
+class cli_think_filter : private flm::cli::detail::think_streambuf_holder, public std::ostream {
 public:
     cli_think_filter(std::ostream& os,
                      std::string start_tag,
                      std::string end_tag,
                      bool start_in_think = false,
                      bool use_ansi = true)
-        : std::ostream(&buf_),
-          buf_(os, std::move(start_tag), std::move(end_tag), start_in_think, use_ansi) {}
+        : flm::cli::detail::think_streambuf_holder(
+              os, std::move(start_tag), std::move(end_tag), start_in_think, use_ansi),
+          std::ostream(&buf_) {}
 
     explicit cli_think_filter(std::ostream& os, bool start_in_think = true, bool use_ansi = true)
-        : std::ostream(&buf_), buf_(os, start_in_think, use_ansi) {}
+        : flm::cli::detail::think_streambuf_holder(os, start_in_think, use_ansi),
+          std::ostream(&buf_) {}
 
     cli_think_filter(std::ostream& os,
                      const chat_format_spec& chat_fmt,
                      const std::string& prompt_tail,
                      bool continue_final_message,
                      bool use_ansi = cli_stdout_supports_ansi())
-        : std::ostream(&buf_),
-          buf_(os,
-               chat_fmt.reasoning_start,
-               chat_fmt.reasoning_end,
-               starts_in_think(chat_fmt, prompt_tail, continue_final_message),
-               use_ansi) {}
+        : flm::cli::detail::think_streambuf_holder(
+              os,
+              chat_fmt.reasoning_start,
+              chat_fmt.reasoning_end,
+              starts_in_think(chat_fmt, prompt_tail, continue_final_message),
+              use_ansi),
+          std::ostream(&buf_) {}
 
     static bool starts_in_think(const chat_format_spec& chat_fmt,
                                 const std::string& prompt_tail,

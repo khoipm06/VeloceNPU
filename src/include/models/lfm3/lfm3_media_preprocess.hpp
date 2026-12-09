@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,6 +29,12 @@ inline uint16_t media_f2bf(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+inline bool media_is_finite_f32(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return ((u >> 23) & 0xFFu) != 0xFFu;
+}
+
 /// \brief Exact port of `image_processing_lfm3_vl.py::smart_resize`.
 /// \return `{resized_height, resized_width}` both positive multiples of `factor`.
 inline std::pair<int, int> lfm3_smart_resize(int height, int width,
@@ -43,21 +50,26 @@ inline std::pair<int, int> lfm3_smart_resize(int height, int width,
         throw std::invalid_argument("lfm3_smart_resize: aspect ratio exceeds 200");
     }
 
-    int h_bar = std::max(factor, static_cast<int>(std::llround(static_cast<double>(height) / factor)) * factor);
-    int w_bar = std::max(factor, static_cast<int>(std::llround(static_cast<double>(width) / factor)) * factor);
-    const int64_t area = static_cast<int64_t>(h_bar) * static_cast<int64_t>(w_bar);
-    if (area > static_cast<int64_t>(max_pixels)) {
+    const int64_t f64 = static_cast<int64_t>(factor);
+    int64_t h_bar = std::max(f64, static_cast<int64_t>(std::llround(static_cast<double>(height) / factor)) * f64);
+    int64_t w_bar = std::max(f64, static_cast<int64_t>(std::llround(static_cast<double>(width) / factor)) * f64);
+    const double area_d = static_cast<double>(h_bar) * static_cast<double>(w_bar);
+    if (area_d > static_cast<double>(max_pixels)) {
         const double beta = std::sqrt((static_cast<double>(height) * static_cast<double>(width)) /
                                       static_cast<double>(max_pixels));
-        h_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(height) / beta / factor)) * factor);
-        w_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(width) / beta / factor)) * factor);
-    } else if (area < static_cast<int64_t>(min_pixels)) {
+        h_bar = std::max(f64, static_cast<int64_t>(std::floor(static_cast<double>(height) / beta / factor)) * f64);
+        w_bar = std::max(f64, static_cast<int64_t>(std::floor(static_cast<double>(width) / beta / factor)) * f64);
+    } else if (area_d < static_cast<double>(min_pixels)) {
         const double beta = std::sqrt(static_cast<double>(min_pixels) /
                                       (static_cast<double>(height) * static_cast<double>(width)));
-        h_bar = std::max(factor, static_cast<int>(std::ceil(static_cast<double>(height) * beta / factor)) * factor);
-        w_bar = std::max(factor, static_cast<int>(std::ceil(static_cast<double>(width) * beta / factor)) * factor);
+        h_bar = std::max(f64, static_cast<int64_t>(std::ceil(static_cast<double>(height) * beta / factor)) * f64);
+        w_bar = std::max(f64, static_cast<int64_t>(std::ceil(static_cast<double>(width) * beta / factor)) * f64);
     }
-    return {h_bar, w_bar};
+    if (h_bar <= 0 || w_bar <= 0 ||
+        h_bar > std::numeric_limits<int>::max() || w_bar > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("lfm3_smart_resize: resized dimensions exceed int range");
+    }
+    return {static_cast<int>(h_bar), static_cast<int>(w_bar)};
 }
 
 /// \brief Exact port of `Lfm3VlImageProcessor::patchify` for a single still image.
@@ -76,9 +88,13 @@ inline void lfm3_patchify_chw(const float* norm_chw,
                               int& grid_h,
                               int& grid_w,
                               int& num_soft_tokens) {
-    const int factor = patch_size * merge_size;
     if (!norm_chw || height <= 0 || width <= 0 || patch_size <= 0 || merge_size <= 0 ||
-        temporal_patch_size <= 0 || (height % factor) != 0 || (width % factor) != 0) {
+        temporal_patch_size <= 0) {
+        throw std::invalid_argument("lfm3_patchify_chw: invalid image or patch geometry");
+    }
+    const int64_t factor = static_cast<int64_t>(patch_size) * static_cast<int64_t>(merge_size);
+    if (factor <= 0 || (static_cast<int64_t>(height) % factor) != 0 ||
+        (static_cast<int64_t>(width) % factor) != 0) {
         throw std::invalid_argument("lfm3_patchify_chw: invalid image or patch geometry");
     }
     grid_h = height / patch_size;
@@ -127,10 +143,19 @@ inline void lfm3_patchify_chw(const float* norm_chw,
 
 /// \brief Exact port of `Lfm3OmniFeatureExtractor::pad_length`.
 inline int lfm3_audio_pad_length(int num_samples, int n_fft = 400, int hop_length = 160) {
+    if (n_fft <= 0 || hop_length <= 0) {
+        throw std::invalid_argument("lfm3_audio_pad_length: n_fft and hop_length must be positive");
+    }
     if (num_samples <= 0) return n_fft;
     if (num_samples < n_fft) return n_fft;
-    const int rem = (num_samples - n_fft) % hop_length;
-    return rem == 0 ? num_samples : (num_samples + (hop_length - rem));
+    const int64_t rem = static_cast<int64_t>(num_samples - n_fft) % static_cast<int64_t>(hop_length);
+    const int64_t padded = (rem == 0)
+        ? static_cast<int64_t>(num_samples)
+        : (static_cast<int64_t>(num_samples) + (static_cast<int64_t>(hop_length) - rem));
+    if (padded > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("lfm3_audio_pad_length: padded length exceeds int range");
+    }
+    return static_cast<int>(padded);
 }
 
 /// \brief Exact port of `Lfm3OmniFeatureExtractor::num_frames`.
@@ -142,7 +167,7 @@ inline int lfm3_audio_num_frames(int num_samples, int n_fft = 400, int hop_lengt
 /// \brief Exact port of `Lfm3OmniFeatureExtractor::num_encoder_tokens` (`ceil(num_frames / stride)`).
 inline int lfm3_audio_num_tokens(int num_frames, int encoder_stride = 8) {
     if (num_frames <= 0 || encoder_stride <= 0) return 0;
-    return (num_frames + encoder_stride - 1) / encoder_stride;
+    return 1 + (num_frames - 1) / encoder_stride;
 }
 
 /// \brief Convert time-major power mel `[num_frames, num_mel_bins]` into mel-major normalized log10 mel `[num_mel_bins, num_frames]`.
@@ -153,7 +178,8 @@ inline void lfm3_finalize_log_mel_transposed(const float* mel_t_major,
                                              float norm_offset,
                                              float norm_divisor,
                                              std::vector<float>& out_mel_major) {
-    if (!mel_t_major || num_frames <= 0 || num_mel_bins <= 0 || norm_divisor == 0.0f) {
+    if (!mel_t_major || num_frames <= 0 || num_mel_bins <= 0 ||
+        !media_is_finite_f32(norm_divisor) || norm_divisor == 0.0f) {
         throw std::invalid_argument("lfm3_finalize_log_mel_transposed: invalid arguments");
     }
     out_mel_major.resize(static_cast<size_t>(num_mel_bins) * static_cast<size_t>(num_frames));
@@ -232,6 +258,9 @@ inline uint64_t lfm3_media_content_hash(uint64_t domain_seed,
     for (int i = 0; i < 8; ++i) {
         h ^= (dims >> (i * 8)) & 0xFFu;
         h *= kFnvPrime;
+    }
+    if (bytes > 0 && data == nullptr) {
+        throw std::invalid_argument("lfm3_media_content_hash: null data with non-zero byte count");
     }
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < bytes; ++i) {

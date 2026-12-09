@@ -48,7 +48,7 @@ jobs:
   # the XRT packages passed: there is nothing to publish otherwise.
   sign-windows:
     needs: build-and-test
-    if: ${{ !cancelled() && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.xrt-passed == 'true' }}
+    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.xrt-passed == 'true' }}
     runs-on: [self-hosted, sign]
     environment: signing
     timeout-minutes: 120
@@ -178,7 +178,7 @@ jobs:
   # one's. HRX has no MSI.
   sign-windows-hrx:
     needs: build-and-test
-    if: ${{ !cancelled() && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.hrx-passed == 'true' }}
+    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.hrx-passed == 'true' }}
     runs-on: [self-hosted, sign]
     environment: signing
     timeout-minutes: 120

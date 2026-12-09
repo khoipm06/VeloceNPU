@@ -259,6 +259,9 @@ void WhisperEncoder::_aie2_conv_front_end(const buffer<bf16>& mel)
     auto& st = *this->aie2;
     constexpr int MEL = 128, MEL_FRAMES = 3000, C = 1280;
     constexpr int n_out = MEL_FRAMES / 2;
+    if (mel.size() < static_cast<size_t>(MEL) * static_cast<size_t>(MEL_FRAMES)) {
+        throw std::runtime_error("whisper_npu: mel input buffer smaller than 128x3000");
+    }
 
     std::vector<uint16_t> mel_pad(static_cast<size_t>(MEL_FRAMES + 2) * MEL, 0);
     const uint16_t* mel_u16 = flm::q4nx::u16p(mel.data());
@@ -626,6 +629,11 @@ void WhisperDecoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
 
 void WhisperDecoder::_aie2_load_cross_attn_kv_cache(buffer<bf16>& kv_cache)
 {
+    constexpr size_t kSliceElems = 1536ull * 1280ull;
+    const size_t need_elems = static_cast<size_t>(2 * num_hidden_layers) * kSliceElems;
+    if (kv_cache.size() < need_elems) {
+        throw std::runtime_error("whisper_npu: cross-attention KV cache buffer too small");
+    }
     tensor_2d<bf16> kv_cache_tensor(kv_cache, 1536 * 1280);
     const size_t copy_bytes = static_cast<size_t>(WHISPER_AUDIO_FRAMES) * DK * sizeof(bf16);
     for (int i = 0; i < num_hidden_layers; i++) {
@@ -637,8 +645,8 @@ void WhisperDecoder::_aie2_load_cross_attn_kv_cache(buffer<bf16>& kv_cache)
 buffer<bf16> WhisperDecoder::_aie2_forward(int ids)
 {
     auto& st = *this->aie2;
-    if (this->context_length >= SELF_ATTN_L) {
-        throw std::runtime_error("whisper_npu: decoder context length exceeded " + std::to_string(SELF_ATTN_L));
+    if (this->context_length < 0 || this->context_length >= SELF_ATTN_L) {
+        throw std::runtime_error("whisper_npu: decoder context length out of range [0, " + std::to_string(SELF_ATTN_L) + ")");
     }
     if (st.mapped_embedding.valid()) {
         if (!st.mapped_embedding.lookup(ids, flm::q4nx::u16p(this->residual_buffer.data()))) {

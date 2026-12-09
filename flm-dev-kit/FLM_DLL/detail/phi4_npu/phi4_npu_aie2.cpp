@@ -257,13 +257,13 @@ void phi4_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
             auto load_q = [&](weight_desc_t& w, int cols) -> bool {
                 const auto* sv = reader.view(w.format_name(li));
                 const size_t want = w.get_size();
-                if (!sv || sv->byte_size != want || w.offset + want > proj_cap) return false;
+                if (!sv || sv->byte_size != want || want > proj_cap || w.offset > proj_cap - want) return false;
                 return flm::q4nx::reorder_q4nx_vblocks2(proj_base + w.offset, sv->data, want, cols);
             };
             auto load_bf16 = [&](weight_desc_t& w) -> bool {
                 const auto* sv = reader.view(w.format_name(li));
                 const size_t want = w.get_size();
-                if (!sv || sv->dtype != "BF16" || sv->byte_size != want || w.offset + want > rms_cap) return false;
+                if (!sv || sv->dtype != "BF16" || sv->byte_size != want || want > rms_cap || w.offset > rms_cap - want) return false;
                 std::memcpy(rms_base + w.offset, sv->data, want);
                 return true;
             };
@@ -510,6 +510,7 @@ int phi4_npu::Impl::_aie2_write_state(const hybrid_engine_state& state)
 
 void phi4_npu::Impl::_aie2_update_max_length(uint32_t MAX_L)
 {
+    if (MAX_L <= this->MAX_L || this->kv_caches.empty()) return;
     this->MAX_L = MAX_L;
     const size_t kv_cache_size = desc.get_kv_cache_size(MAX_L);
     const size_t old_quarter = this->kv_caches[0].size() / 4;

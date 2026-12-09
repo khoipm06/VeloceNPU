@@ -103,6 +103,9 @@ public:
             return false;
         }
         const size_t bytes = rows * cols * sizeof(uint16_t);
+        if (file_offset > static_cast<size_t>(-1) - bytes) {
+            return false;
+        }
         if (!map_.open(path, file_offset, bytes)) {
             return false;
         }
@@ -345,7 +348,7 @@ inline bool reorder_q4nx_vblocks2(uint8_t* dst,
     const size_t row_pairs = src_bytes / pair_bytes;
     (void)nthreads;
     #pragma omp parallel for if(nthreads > 1 && row_pairs >= 16) num_threads(nthreads) schedule(static)
-    for (long rp_i = 0; rp_i < static_cast<long>(row_pairs); ++rp_i) {
+    for (int64_t rp_i = 0; rp_i < static_cast<int64_t>(row_pairs); ++rp_i) {
         const size_t rp = static_cast<size_t>(rp_i);
         const size_t r = rp * 2;
         uint8_t* dst_pair = dst + rp * pair_bytes;
@@ -479,13 +482,20 @@ struct qmat {
     size_t bytes() const {
         return static_cast<size_t>(row_blocks()) * static_cast<size_t>(col_blocks()) * QB_BYTES;
     }
+
+    bool valid() const noexcept {
+        return base != nullptr &&
+               rows >= QB_ROWS && cols >= QB_COLS &&
+               (rows % QB_ROWS) == 0 && (cols % QB_COLS) == 0 &&
+               vblocks > 0 && slice_rb >= 0;
+    }
 };
 
 /// \brief Infer whether a loaded Q4NX matrix uses signed Q4_0 or unsigned Q4_1 nibbles.
 /// Q4_1 stores non-zero min planes and non-negative scales; legacy Q4_0-in-Q4_1 stores an
 /// all-zero min plane and signed scales.
 inline bool detect_q4_signed(const qmat& m, bool fallback_signed) {
-    if (!m.base || m.rows < QB_ROWS || m.cols < QB_COLS) {
+    if (!m.valid()) {
         return fallback_signed;
     }
     const int rbs = m.row_blocks();
@@ -959,10 +969,16 @@ inline void dequant_block_to_tile_avx512(uint16_t (&tile)[QB_ROWS][QB_COLS], con
 }
 
 inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile, int dst_stride = -1) {
-    assert(n0 % QB_ROWS == 0 && n_tile % QB_ROWS == 0);
-    assert(k0 % QB_COLS == 0 && k_tile % QB_COLS == 0);
+    if (!dst || !m.valid() || n0 < 0 || k0 < 0 || n_tile <= 0 || k_tile <= 0 ||
+        n0 > m.rows - n_tile || k0 > m.cols - k_tile ||
+        (n0 % QB_ROWS) != 0 || (n_tile % QB_ROWS) != 0 ||
+        (k0 % QB_COLS) != 0 || (k_tile % QB_COLS) != 0) {
+        return;
+    }
     const size_t row_stride = static_cast<size_t>(dst_stride > 0 ? dst_stride : k_tile);
-    assert(row_stride >= static_cast<size_t>(k_tile));
+    if (row_stride < static_cast<size_t>(k_tile)) {
+        return;
+    }
     const int rb0 = n0 / QB_ROWS;
     const int rb_cnt = n_tile / QB_ROWS;
     const int cb0 = k0 / QB_COLS;
@@ -1424,6 +1440,7 @@ inline void matmul_vec_row_pair_avx512(const qmat& W, int rb0, int rb1, const fl
 
 FLM_Q4NX_HIDDEN inline void matmul_vec_fused_range(uint16_t* y, const qmat& W, const uint16_t* x,
                                                    int rb_begin, int rb_end) {
+    if (!y || !x || !W.valid()) return;
     const int total_rbs = W.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -1498,6 +1515,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused_range(uint16_t* y, const qmat& W, c
 
 FLM_Q4NX_HIDDEN inline void matmul_vec_fused_f32_range(float* y_f32, const qmat& W, const uint16_t* x,
                                                        int rb_begin, int rb_end) {
+    if (!y_f32 || !x || !W.valid()) return;
     const int total_rbs = W.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -1575,7 +1593,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const u
 }
 
 FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
-    if (L <= 0 || W.rows < QB_ROWS || W.cols < QB_COLS) {
+    if (!y || !x || L <= 0 || !W.valid()) {
         return;
     }
     if (L == 1) {
@@ -1702,10 +1720,16 @@ inline void dequant_block_row(float* dst, const qmat& m, int rb) {
 }
 
 inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile, int dst_stride = -1) {
-    assert(n0 % QB_ROWS == 0 && n_tile % QB_ROWS == 0);
-    assert(k0 % QB_COLS == 0 && k_tile % QB_COLS == 0);
+    if (!dst || !m.valid() || n0 < 0 || k0 < 0 || n_tile <= 0 || k_tile <= 0 ||
+        n0 > m.rows - n_tile || k0 > m.cols - k_tile ||
+        (n0 % QB_ROWS) != 0 || (n_tile % QB_ROWS) != 0 ||
+        (k0 % QB_COLS) != 0 || (k_tile % QB_COLS) != 0) {
+        return;
+    }
     const size_t row_stride = static_cast<size_t>(dst_stride > 0 ? dst_stride : k_tile);
-    assert(row_stride >= static_cast<size_t>(k_tile));
+    if (row_stride < static_cast<size_t>(k_tile)) {
+        return;
+    }
     const int rb0 = n0 / QB_ROWS;
     const int rb_cnt = n_tile / QB_ROWS;
     const int cb0 = k0 / QB_COLS;
@@ -1751,6 +1775,7 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
 
 FLM_Q4NX_HIDDEN inline void matmul_vec_fused_range(uint16_t* y, const qmat& W, const uint16_t* x,
                                                    int rb_begin, int rb_end) {
+    if (!y || !x || !W.valid()) return;
     const int total_rbs = W.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -1771,6 +1796,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused_range(uint16_t* y, const qmat& W, c
 
 FLM_Q4NX_HIDDEN inline void matmul_vec_fused_f32_range(float* y_f32, const qmat& W, const uint16_t* x,
                                                        int rb_begin, int rb_end) {
+    if (!y_f32 || !x || !W.valid()) return;
     const int total_rbs = W.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -1794,7 +1820,7 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_fused(uint16_t* y, const qmat& W, const u
 }
 
 FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int L) {
-    if (L <= 0 || W.rows < QB_ROWS || W.cols < QB_COLS) {
+    if (!y || !x || L <= 0 || !W.valid()) {
         return;
     }
     if (L == 1) {
@@ -1836,7 +1862,7 @@ inline float siluf(float v) {
 
 inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
-    for (long i = 0; i < static_cast<long>(count); i++) {
+    for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
         const uint16_t s = f2bf(siluf(bf2f(gate[i])));
         out[i] = f2bf(bf2f(s) * bf2f(up[i]));
     }
@@ -1846,7 +1872,10 @@ inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up,
 /// `out[r] = bf16(bf16(silu(bf16(W_gate[r] * x))) * bf16(W_up[r] * x))`.
 FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused_range(uint16_t* out, const qmat& W_up, const qmat& W_gate,
                                                           const uint16_t* x, int rb_begin, int rb_end) {
-    assert(W_up.rows == W_gate.rows && W_up.cols == W_gate.cols);
+    if (!out || !x || !W_up.valid() || !W_gate.valid() ||
+        W_up.rows != W_gate.rows || W_up.cols != W_gate.cols) {
+        return;
+    }
     const int total_rbs = W_up.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -1954,12 +1983,14 @@ inline float gelu_tanh_f32(float v) {
     constexpr float kSqrt2OverPi = 0.7978845608028654f;
     constexpr float kCubic = 0.044715f;
     const float inner = kSqrt2OverPi * (v + kCubic * v * v * v);
-    return 0.5f * v * (1.0f + std::tanh(inner));
+    // 0.5 * (1 + tanh(u)) == 1 / (1 + exp(-2u)): avoids catastrophic cancellation in
+    // (1 + tanh(u)) and -ffast-math distributive reassociation on negative inputs.
+    return v / (1.0f + std::exp(-2.0f * inner));
 }
 
 inline void geglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
-    for (long i = 0; i < static_cast<long>(count); i++) {
+    for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
         const uint16_t g = f2bf(gelu_tanh_f32(bf2f(gate[i])));
         out[i] = f2bf(bf2f(g) * bf2f(up[i]));
     }
@@ -1969,7 +2000,10 @@ inline void geglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, 
 /// `out[r] = bf16(bf16(gelu_tanh(bf16(W_gate[r] * x))) * bf16(W_up[r] * x))`.
 FLM_Q4NX_HIDDEN inline void matmul_vec_geglu_fused_range(uint16_t* out, const qmat& W_up, const qmat& W_gate,
                                                          const uint16_t* x, int rb_begin, int rb_end) {
-    assert(W_up.rows == W_gate.rows && W_up.cols == W_gate.cols);
+    if (!out || !x || !W_up.valid() || !W_gate.valid() ||
+        W_up.rows != W_gate.rows || W_up.cols != W_gate.cols) {
+        return;
+    }
     const int total_rbs = W_up.rows / QB_ROWS;
     rb_begin = std::max(0, std::min(rb_begin, total_rbs));
     rb_end = std::max(rb_begin, std::min(rb_end, total_rbs));
@@ -2121,6 +2155,7 @@ inline void bf16_axpy_f32(float* acc, float p, const uint16_t* v, int n) {
 }
 
 inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int n, float eps) {
+    if (!y || !x || !w || n <= 0) return;
     float ss = 0.0f;
     int i = 0;
 #if FLM_Q4NX_HAS_AVX512
@@ -2259,7 +2294,10 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                                                              uint32_t DH,
                                                              float scale,
                                                              int window_radius) {
-    if (L <= 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
+    if (!out || !q || !k || !v || L <= 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0 ||
+        num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
+        return;
+    }
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
@@ -2326,7 +2364,9 @@ inline size_t striped_kv_index(bool is_v,
                                size_t K47_off,
                                size_t V03_off,
                                size_t V47_off) {
-    assert(num_kv_heads >= 2 && (num_kv_heads % 2) == 0);
+    if (num_kv_heads < 2 || (num_kv_heads % 2) != 0) {
+        return 0;
+    }
     const uint32_t per_band = num_kv_heads / 2;
     const uint32_t band = kh / per_band;
     const size_t base = is_v ? (band ? V47_off : V03_off) : (band ? K47_off : K03_off);
@@ -2349,7 +2389,10 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
                                                size_t K47_off,
                                                size_t V03_off,
                                                size_t V47_off) {
-    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
+    if (!out || !q || !kv || n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads < 2 ||
+        (num_kv_heads % 2) != 0 || DH == 0 || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
+        return;
+    }
     const uint32_t DQ = num_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
@@ -2425,7 +2468,10 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
                                                       uint32_t DH,
                                                       float scale,
                                                       int window_size = 0) {
-    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0) return;
+    if (!out || !q || !k_cache || !v_cache || n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 ||
+        DH == 0 || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
+        return;
+    }
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
@@ -2506,7 +2552,11 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_sliding_prefill_host(uint16_t* out,
                                                                uint32_t DH,
                                                                float scale,
                                                                int window_size) {
-    if (n <= 0 || pos0 < 0 || num_heads == 0 || num_kv_heads == 0 || DH == 0 || window_size <= 0) return;
+    if (!out || !q || !ring_k || !ring_v || !new_k || !new_v || n <= 0 || pos0 < 0 ||
+        num_heads == 0 || num_kv_heads == 0 || DH == 0 || window_size <= 0 ||
+        num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
+        return;
+    }
     const uint32_t DQ = num_heads * DH;
     const uint32_t DK = num_kv_heads * DH;
     const uint32_t rep = num_heads / num_kv_heads;
@@ -2570,6 +2620,50 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_sliding_prefill_host(uint16_t* out,
     }
 }
 
+/// \brief Bitwise IEEE-754 finiteness check immune to `-ffast-math` / `-ffinite-math-only`.
+inline bool host_is_finite_f64(double x) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return ((bits >> 52) & 0x7FFull) != 0x7FFull;
+}
+
+/// \brief Compute maximum valid row capacity of a host-backed KV layer buffer.
+inline size_t host_kv_layer_max_rows(size_t buf_elems,
+                                     bool striped,
+                                     size_t DK,
+                                     size_t DV,
+                                     size_t k47,
+                                     size_t v03,
+                                     size_t v47,
+                                     size_t v_offset) noexcept {
+    if (DK == 0 || DV == 0) return 0;
+    if (striped) {
+        if (DK != DV || (DK % 2) != 0) return 0;
+        const size_t stride = DK / 2;
+        size_t cap = buf_elems / stride;
+        for (size_t plane : {k47, v03, v47}) {
+            if (plane > buf_elems) return 0;
+            cap = std::min(cap, (buf_elems - plane) / stride);
+        }
+        return cap;
+    }
+    if (v_offset > buf_elems) return 0;
+    return std::min(buf_elems / DK, (buf_elems - v_offset) / DV);
+}
+
+/// \brief Return true if a host-backed KV layer buffer can safely address rows `[0, end_row)`.
+inline bool host_kv_layer_fits(size_t buf_elems,
+                               bool striped,
+                               size_t DK,
+                               size_t DV,
+                               size_t k47,
+                               size_t v03,
+                               size_t v47,
+                               size_t v_offset,
+                               size_t end_row) noexcept {
+    return end_row <= host_kv_layer_max_rows(buf_elems, striped, DK, DV, k47, v03, v47, v_offset);
+}
+
 #ifndef FLM_Q4NX_HOST_STANDALONE
 // ---------------------------------------------------------------------------------------------------------------
 // Host-backed KV state helpers (for flm_state_api when KV caches live in host RAM on AIE2)
@@ -2579,9 +2673,13 @@ template <class Caches>
 inline void host_kv_zero(Caches& kv_caches, const kv_row_layout& l, size_t from, size_t to,
                          const std::vector<bool>* attn = nullptr) {
     if (!l.valid() || to <= from) return;
-    const size_t rows = to - from;
     for (size_t i = 0; i < kv_caches.size(); i++) {
         if (!kv_rows_layer(attn, i)) continue;
+        const size_t max_rows = host_kv_layer_max_rows(
+            kv_caches[i].size(), l.striped, l.DK, l.DV, l.k47, l.v03, l.v47, l.v_offset);
+        const size_t layer_to = std::min(to, max_rows);
+        if (layer_to <= from) continue;
+        const size_t rows = layer_to - from;
         bf16* kv = kv_caches[i].data();
         if (l.striped) {
             const size_t stride = l.stride();
@@ -2598,10 +2696,19 @@ inline void host_kv_zero(Caches& kv_caches, const kv_row_layout& l, size_t from,
 template <class Caches>
 inline int host_kv_read(hybrid_engine_state& st, Caches& kv_caches, const kv_row_layout& l, int length, int kv_from,
                         int general_token_idx = -1, const std::vector<bool>* attn = nullptr) {
-    if (!l.valid()) return -1;
+    if (!l.valid() || length < 0) return -1;
     kv_from = std::clamp(kv_from, 0, length);
     const size_t rows = static_cast<size_t>(length - kv_from);
     const size_t layers = kv_caches.size();
+    if (rows > 0) {
+        for (size_t i = 0; i < layers; i++) {
+            if (!kv_rows_layer(attn, i)) continue;
+            if (!host_kv_layer_fits(kv_caches[i].size(), l.striped, l.DK, l.DV,
+                                    l.k47, l.v03, l.v47, l.v_offset, static_cast<size_t>(length))) {
+                return -1;
+            }
+        }
+    }
     st.state.assign(layers, buffer<bf16>());
     st.kv_k.resize(layers);
     st.kv_v.resize(layers);
@@ -2626,9 +2733,17 @@ inline int host_kv_read(hybrid_engine_state& st, Caches& kv_caches, const kv_row
 template <class Caches>
 inline int host_kv_write(const hybrid_engine_state& st, Caches& kv_caches, const kv_row_layout& l, size_t max_length,
                          const std::vector<bool>* attn = nullptr) {
+    if (st.kv_from < 0 || st.context_length < 0 || st.kv_from > st.context_length) return -1;
     if (!kv_rows_fits(st, kv_caches, l, max_length, attn)) return -1;
     const size_t rows = static_cast<size_t>(st.context_length - st.kv_from);
     if (rows == 0) return st.context_length;
+    for (size_t i = 0; i < kv_caches.size(); i++) {
+        if (!kv_rows_layer(attn, i)) continue;
+        if (!host_kv_layer_fits(kv_caches[i].size(), l.striped, l.DK, l.DV,
+                                l.k47, l.v03, l.v47, l.v_offset, static_cast<size_t>(st.context_length))) {
+            return -1;
+        }
+    }
     for (size_t i = 0; i < kv_caches.size(); i++) {
         if (!kv_rows_layer(attn, i)) continue;
         kv_rows_copy(kv_caches[i].data(), l, static_cast<size_t>(st.kv_from), rows,
@@ -2660,6 +2775,15 @@ public:
               bool force_verify = false,
               int max_gemm_overlays_override = 0,
               bool prefer_large_gemm = false) {
+        engine_.reset();
+        q4mv_.reset();
+        worst_cosine_ = 1.0;
+        verified_count_ = 0;
+        decode_worst_cosine_ = 1.0;
+        decode_verified_count_ = 0;
+        decode_min_mb_ = 14.0;
+        decode_npu_ratio_ = 0.42;
+
         engine_name_ = engine_name ? engine_name : "aie2";
         prefill_min_ = std::max(1, default_prefill_min);
         std::string prefill_mode = force_host_prefill ? "host" : "aie2";
@@ -2682,10 +2806,16 @@ public:
             }
         }
         if (const char* e = std::getenv("FLM_AIE2_DECODE_MIN_MB")) {
-            decode_min_mb_ = std::max(0.0, std::atof(e));
+            const double v = std::atof(e);
+            if (host_is_finite_f64(v)) {
+                decode_min_mb_ = std::max(0.0, v);
+            }
         }
         if (const char* e = std::getenv("FLM_AIE2_DECODE_NPU_RATIO")) {
-            decode_npu_ratio_ = std::clamp(std::atof(e), 0.0, 1.0);
+            const double v = std::atof(e);
+            if (host_is_finite_f64(v)) {
+                decode_npu_ratio_ = std::clamp(v, 0.0, 1.0);
+            }
         }
         decode_verify_ = verify_;
         if (const char* e = std::getenv("FLM_AIE2_DECODE_VERIFY")) decode_verify_ = (std::atoi(e) != 0);

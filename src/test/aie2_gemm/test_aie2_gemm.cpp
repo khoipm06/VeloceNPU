@@ -562,6 +562,18 @@ int main() {
     test_bf16_conversion_and_accum();
     test_shipped_overlays_present();
     test_resolve_overlay_dir();
+
+    // Regression: partition_dim near INT_MAX must not overflow signed int addition.
+    {
+        const std::vector<OverlayShape> single = {OverlayShape{128, 2048, 2048, 1.0}};
+        const auto jobs = plan_gemm_tiles(1, std::numeric_limits<int>::max(), 1, single);
+        check_true(!jobs.empty(), "plan_gemm_tiles handles K=INT_MAX without signed overflow");
+        if (!jobs.empty()) {
+            const auto& last = jobs.back();
+            check_true(last.k0 + last.k_valid == std::numeric_limits<int>::max(),
+                       "plan_gemm_tiles K=INT_MAX covers exact final column");
+        }
+    }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();
 #endif

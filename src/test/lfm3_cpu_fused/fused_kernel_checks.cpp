@@ -248,6 +248,12 @@ void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice
 
 int run_lfm3_fused_avx512_tests() {
     test_f2bf_512_edge_bits();
+    {
+        uint16_t y[4] = {0xBEEFu, 0, 0, 0};
+        rms_norm_vec(y, y, y, 0, 1e-6f);
+        rms_norm_vec(y, y, y, -4, 1e-6f);
+        check_true(y[0] == 0xBEEFu, "lfm3_cpu::rms_norm_vec n<=0 is a safe no-op");
+    }
     verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
     verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
     verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");

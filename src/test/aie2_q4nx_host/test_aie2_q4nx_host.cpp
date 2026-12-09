@@ -907,6 +907,18 @@ void test_geglu_partial_rope_bias_and_linear_gqa() {
         const double x = 0.75;
         const double ref = 0.5 * x * (1.0 + std::tanh(std::sqrt(2.0 / 3.14159265358979323846) * (x + 0.044715 * x * x * x)));
         check_true(std::fabs(gelu_tanh_f32(static_cast<float>(x)) - ref) < 1e-6, "gelu_tanh_f32(0.75) accurate");
+        // Negative tail where (1 + tanh(u)) suffers catastrophic cancellation in FP32.
+        for (double nx : {-4.375, -5.03125, -5.53125, -8.0}) {
+            const double u = std::sqrt(2.0 / 3.14159265358979323846) * (nx + 0.044715 * nx * nx * nx);
+            const double nref = nx / (1.0 + std::exp(-2.0 * u));
+            const float got = gelu_tanh_f32(static_cast<float>(nx));
+            const double rel = std::fabs(static_cast<double>(got) - nref) / std::fabs(nref);
+            check_true(std::isfinite(got) && rel < 1e-4,
+                       "gelu_tanh_f32 negative-tail relative accuracy at x=" + std::to_string(nx));
+        }
+        // Just inside clamping bounds must remain finite (no exp overflow).
+        check_true(std::isfinite(gelu_tanh_f32(-9.9999f)) && std::isfinite(gelu_tanh_f32(9.9999f)),
+                   "gelu_tanh_f32 near clamp bounds remains finite");
     }
     {
         const int n = 128;
@@ -1125,6 +1137,65 @@ int main() {
     test_mapped_q4nx_and_embedding();
     test_repack_32x128_and_16x128();
     test_geglu_partial_rope_bias_and_linear_gqa();
+
+    // Regressions: invalid head ratios, zero/negative norms, invalid qmat vblocks/nulls, and offset wrap.
+    {
+        uint16_t dummy[16] = {};
+        rms_norm_vec(dummy, dummy, dummy, 0, 1e-6f);
+        rms_norm_vec(dummy, dummy, dummy, -4, 1e-6f);
+        check_true(dummy[0] == 0, "rms_norm_vec n<=0 is a safe no-op");
+
+        // num_heads < num_kv_heads and non-divisible ratios must not divide by zero.
+        gqa_bidirectional_attention_host(dummy, dummy, dummy, dummy, 1, 2, 4, 4, 0.5f, 0);
+        gqa_attention_host(dummy, dummy, dummy, 1, 0, 2, 4, 4, 0, 0, 0, 0);
+        gqa_attention_linear_host(dummy, dummy, dummy, dummy, 1, 0, 2, 4, 4, 0.5f, 0);
+        gqa_attention_sliding_prefill_host(dummy, dummy, dummy, dummy, dummy, dummy, 1, 0, 2, 4, 4, 0.5f, 4);
+        gqa_attention_linear_host(dummy, dummy, dummy, dummy, 1, 0, 5, 2, 4, 0.5f, 0);
+        check_true(true, "GQA helpers safely reject invalid num_heads/num_kv_heads ratios");
+
+        qmat bad_q{};
+        bad_q.base = reinterpret_cast<const uint8_t*>(dummy);
+        bad_q.rows = 32;
+        bad_q.cols = 256;
+        bad_q.vblocks = 0;
+        check_true(detect_q4_signed(bad_q, true) == true, "detect_q4_signed rejects vblocks <= 0");
+        matmul_vec_fused_range(dummy, bad_q, dummy, 0, 1);
+        matmul_vec_swiglu_fused_range(dummy, bad_q, bad_q, dummy, 0, 1);
+        matmul_vec_geglu_fused_range(dummy, bad_q, bad_q, dummy, 0, 1);
+        dequant_submatrix_bf16(dummy, bad_q, 0, 0, 32, 256);
+        check_true(true, "qmat helpers safely reject invalid vblocks/null base");
+
+        MappedEmbedding wrap_emb;
+        check_true(!wrap_emb.open("/dev/null", std::numeric_limits<size_t>::max() - 16, 4, 64),
+                   "MappedEmbedding::open rejects file_offset + bytes overflow");
+
+        // striped_kv_index must safely return 0 on num_kv_heads < 2 instead of SIGFPE.
+        check_true(striped_kv_index(false, 0, 0, 0, 1, 64, 0, 0, 0, 0) == 0,
+                   "striped_kv_index rejects num_kv_heads < 2");
+
+        // Bitwise finiteness helper must reject NaN/Inf even under -ffast-math.
+        check_true(host_is_finite_f64(0.42), "host_is_finite_f64 accepts finite double");
+        check_true(!host_is_finite_f64(std::numeric_limits<double>::quiet_NaN()),
+                   "host_is_finite_f64 rejects NaN");
+        check_true(!host_is_finite_f64(std::numeric_limits<double>::infinity()),
+                   "host_is_finite_f64 rejects +Inf");
+
+        // Host KV bounds helpers for striped and split layouts.
+        check_true(host_kv_layer_max_rows(4096, true, 128, 128, 1024, 2048, 3072, 0) == 16,
+                   "striped KV capacity == 16 rows");
+        check_true(host_kv_layer_fits(4096, true, 128, 128, 1024, 2048, 3072, 0, 16),
+                   "striped KV fits 16 rows");
+        check_true(!host_kv_layer_fits(4096, true, 128, 128, 1024, 2048, 3072, 0, 17),
+                   "striped KV rejects 17 rows");
+        check_true(!host_kv_layer_fits(2048, true, 128, 128, 1024, 2048, 3072, 0, 1),
+                   "striped KV rejects plane offset > buf_elems");
+        check_true(host_kv_layer_max_rows(2048, false, 64, 64, 0, 0, 0, 1024) == 16,
+                   "split KV capacity == 16 rows");
+        check_true(!host_kv_layer_fits(2048, false, 64, 64, 0, 0, 0, 1024, 17),
+                   "split KV rejects 17 rows");
+        check_true(!host_kv_layer_fits(1000, false, 64, 64, 0, 0, 0, 1024, 1),
+                   "split KV rejects v_offset > buf_elems");
+    }
 
     if (host_has_avx512()) {
         if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -318,11 +319,26 @@ inline MappedTensor map_lfm3_tensor_name(std::string_view src_name,
     return {"", TensorEncodeKind::Skip};
 }
 
+inline bool q4nx_is_finite_f32(float f) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return ((u >> 23) & 0xFFu) != 0xFFu;
+}
+
+inline int q4nx_clamp_round_int(float v, int lo, int hi) noexcept {
+    if (!q4nx_is_finite_f32(v)) {
+        return (v < 0.0f) ? lo : (v > 0.0f ? hi : 0);
+    }
+    if (v <= static_cast<float>(lo)) return lo;
+    if (v >= static_cast<float>(hi)) return hi;
+    return std::clamp(static_cast<int>(std::nearbyint(v)), lo, hi);
+}
+
 /// \brief Quantize a row-major FP32 matrix `[rows, cols]` into plain-block-order Q4NX
 ///        (Q4_0 signed when `is_signed == true`, Q4_1 unsigned when `is_signed == false`).
 /// \note `rows` must be a positive multiple of 32 and `cols` a positive multiple of 256.
 inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_signed, std::vector<uint8_t>& dst) {
-    if (rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
+    if (!src || rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
         throw std::runtime_error("lfm3_q4nx_convert: matrix shape not aligned to 32x256");
     }
     const int rbs = rows / kQ4nxRowChunk;
@@ -343,11 +359,15 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
 
                 for (int r = 0; r < kQ4nxRowChunk; ++r) {
                     const float* row = src + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
+                    float vals[kQ4nxGroupSize];
+                    for (int k = 0; k < kQ4nxGroupSize; ++k) {
+                        vals[k] = q4nx_is_finite_f32(row[k]) ? row[k] : 0.0f;
+                    }
                     if (is_signed) {
                         float max_abs = 0.0f;
                         float signed_max = 0.0f;
                         for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            const float v = row[k];
+                            const float v = vals[k];
                             const float a = std::fabs(v);
                             if (a > max_abs) {
                                 max_abs = a;
@@ -359,31 +379,31 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
                         const float d_eff = q4nx_bf2f(d_bf);
                         scales[g * kQ4nxRowChunk + r] = d_bf;
                         mins[g * kQ4nxRowChunk + r] = 0;
-                        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+                        const float inv_d = (d_eff != 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0f / d_eff) : 0.0f;
                         for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            int q = static_cast<int>(std::nearbyint(row[k] * inv_d));
-                            q = std::clamp(q, -8, 7);
+                            const int q = q4nx_clamp_round_int(vals[k] * inv_d, -8, 7);
                             // Two's complement 4-bit nibble: ((nibble ^ 8) - 8) == q.
                             qbuf[r][k] = static_cast<uint8_t>(q & 0x0F);
                         }
                     } else {
-                        float vmin = row[0];
-                        float vmax = row[0];
+                        float vmin = vals[0];
+                        float vmax = vals[0];
                         for (int k = 1; k < kQ4nxGroupSize; ++k) {
-                            if (row[k] < vmin) vmin = row[k];
-                            if (row[k] > vmax) vmax = row[k];
+                            if (vals[k] < vmin) vmin = vals[k];
+                            if (vals[k] > vmax) vmax = vals[k];
                         }
                         const uint16_t min_bf = q4nx_f2bf(vmin);
                         const float min_eff = q4nx_bf2f(min_bf);
-                        const float d = (vmax - min_eff) / 15.0f;
-                        const uint16_t d_bf = q4nx_f2bf(d);
+                        const double span = static_cast<double>(vmax) - static_cast<double>(min_eff);
+                        const float d = static_cast<float>(span / 15.0);
+                        const uint16_t d_bf = q4nx_f2bf(q4nx_is_finite_f32(d) ? d : 0.0f);
                         const float d_eff = q4nx_bf2f(d_bf);
                         scales[g * kQ4nxRowChunk + r] = d_bf;
                         mins[g * kQ4nxRowChunk + r] = min_bf;
-                        const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+                        const double inv_d = (d_eff > 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0 / static_cast<double>(d_eff)) : 0.0;
                         for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            int q = static_cast<int>(std::nearbyint((row[k] - min_eff) * inv_d));
-                            q = std::clamp(q, 0, 15);
+                            const double qf = (static_cast<double>(vals[k]) - static_cast<double>(min_eff)) * inv_d;
+                            const int q = q4nx_clamp_round_int(static_cast<float>(qf), 0, 15);
                             qbuf[r][k] = static_cast<uint8_t>(q);
                         }
                     }
@@ -408,7 +428,7 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
 
 /// \brief Quantize a row-major BF16 matrix `[rows, cols]` into plain-block-order Q4NX.
 inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int cols, bool is_signed, std::vector<uint8_t>& dst) {
-    if (rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
+    if (!src_bf16 || rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
         throw std::runtime_error("lfm3_q4nx_convert: matrix shape not aligned to 32x256");
     }
     const int rbs = rows / kQ4nxRowChunk;
@@ -430,7 +450,10 @@ inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int co
                 for (int r = 0; r < kQ4nxRowChunk; ++r) {
                     const uint16_t* row = src_bf16 + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
                     float vals[kQ4nxGroupSize];
-                    for (int k = 0; k < kQ4nxGroupSize; ++k) vals[k] = q4nx_bf2f(row[k]);
+                    for (int k = 0; k < kQ4nxGroupSize; ++k) {
+                        const float v = q4nx_bf2f(row[k]);
+                        vals[k] = q4nx_is_finite_f32(v) ? v : 0.0f;
+                    }
 
                     if (is_signed) {
                         float max_abs = 0.0f;
@@ -447,10 +470,9 @@ inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int co
                         const float d_eff = q4nx_bf2f(d_bf);
                         scales[g * kQ4nxRowChunk + r] = d_bf;
                         mins[g * kQ4nxRowChunk + r] = 0;
-                        const float inv_d = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+                        const float inv_d = (d_eff != 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0f / d_eff) : 0.0f;
                         for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            int q = static_cast<int>(std::nearbyint(vals[k] * inv_d));
-                            q = std::clamp(q, -8, 7);
+                            const int q = q4nx_clamp_round_int(vals[k] * inv_d, -8, 7);
                             qbuf[r][k] = static_cast<uint8_t>(q & 0x0F);
                         }
                     } else {
@@ -462,15 +484,16 @@ inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int co
                         }
                         const uint16_t min_bf = q4nx_f2bf(vmin);
                         const float min_eff = q4nx_bf2f(min_bf);
-                        const float d = (vmax - min_eff) / 15.0f;
-                        const uint16_t d_bf = q4nx_f2bf(d);
+                        const double span = static_cast<double>(vmax) - static_cast<double>(min_eff);
+                        const float d = static_cast<float>(span / 15.0);
+                        const uint16_t d_bf = q4nx_f2bf(q4nx_is_finite_f32(d) ? d : 0.0f);
                         const float d_eff = q4nx_bf2f(d_bf);
                         scales[g * kQ4nxRowChunk + r] = d_bf;
                         mins[g * kQ4nxRowChunk + r] = min_bf;
-                        const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+                        const double inv_d = (d_eff > 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0 / static_cast<double>(d_eff)) : 0.0;
                         for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            int q = static_cast<int>(std::nearbyint((vals[k] - min_eff) * inv_d));
-                            q = std::clamp(q, 0, 15);
+                            const double qf = (static_cast<double>(vals[k]) - static_cast<double>(min_eff)) * inv_d;
+                            const int q = q4nx_clamp_round_int(static_cast<float>(qf), 0, 15);
                             qbuf[r][k] = static_cast<uint8_t>(q);
                         }
                     }
@@ -501,10 +524,17 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
     if (!in.is_open()) {
         throw std::runtime_error("lfm3_q4nx_convert: cannot open input safetensors: " + input_safetensors);
     }
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_size_off = in.tellg();
+    if (!in || file_size_off < 8) {
+        throw std::runtime_error("lfm3_q4nx_convert: invalid or truncated safetensors file");
+    }
+    const uint64_t file_size = static_cast<uint64_t>(file_size_off);
+    in.seekg(0, std::ios::beg);
 
     uint64_t hdr_len = 0;
     in.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len));
-    if (!in || hdr_len == 0 || hdr_len > (256ull * 1024ull * 1024ull)) {
+    if (!in || hdr_len == 0 || hdr_len > (256ull * 1024ull * 1024ull) || hdr_len > file_size - 8ull) {
         throw std::runtime_error("lfm3_q4nx_convert: invalid safetensors header length");
     }
     std::string hdr_str(static_cast<size_t>(hdr_len), '\0');
@@ -513,6 +543,7 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         throw std::runtime_error("lfm3_q4nx_convert: truncated safetensors header");
     }
     const uint64_t data_base = 8ull + hdr_len;
+    const uint64_t payload_size = file_size - data_base;
     const nlohmann::json src_hdr = nlohmann::json::parse(hdr_str);
     if (!src_hdr.is_object()) {
         throw std::runtime_error("lfm3_q4nx_convert: safetensors header must be a JSON object");
@@ -573,15 +604,27 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
             throw std::runtime_error("lfm3_q4nx_convert: duplicate canonical tensor name " + mapped.canonical_name +
                                      " from " + key);
         }
-        (void)tensor_num_elems(shape, key);
+        const size_t nelems = tensor_num_elems(shape, key);
         PlanItem item;
         item.src_name = key;
         item.dst_name = mapped.canonical_name;
         item.src_dtype = entry.at("dtype").get<std::string>();
         item.shape = shape;
         const auto offsets = entry.at("data_offsets").get<std::vector<uint64_t>>();
-        if (offsets.size() != 2 || offsets[1] < offsets[0]) {
-            throw std::runtime_error("lfm3_q4nx_convert: invalid data_offsets for " + key);
+        if (offsets.size() != 2 || offsets[1] < offsets[0] || offsets[1] > payload_size) {
+            throw std::runtime_error("lfm3_q4nx_convert: invalid or out-of-bounds data_offsets for " + key);
+        }
+        uint64_t elem_bytes = 0;
+        if (item.src_dtype == "BF16" || item.src_dtype == "F16") {
+            elem_bytes = 2ull;
+        } else if (item.src_dtype == "F32") {
+            elem_bytes = 4ull;
+        } else {
+            throw std::runtime_error("lfm3_q4nx_convert: unsupported dtype " + item.src_dtype + " for " + key);
+        }
+        if (static_cast<uint64_t>(nelems) > std::numeric_limits<uint64_t>::max() / elem_bytes ||
+            (offsets[1] - offsets[0]) != static_cast<uint64_t>(nelems) * elem_bytes) {
+            throw std::runtime_error("lfm3_q4nx_convert: " + item.src_dtype + " size mismatch on " + key);
         }
         item.src_begin = offsets[0];
         item.src_end = offsets[1];
@@ -632,14 +675,29 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         uint64_t out_bytes = 0;
         std::string out_dtype = "BF16";
         if (item.kind == TensorEncodeKind::Q4_0 || item.kind == TensorEncodeKind::Q4_1) {
+            if (item.shape.size() != 2 ||
+                item.shape[0] > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                item.shape[1] > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                throw std::runtime_error("lfm3_q4nx_convert: Q4NX matrix dimensions out of int range on " + item.src_name);
+            }
             out_dtype = "Q4NX";
-            out_bytes = (static_cast<uint64_t>(nelems) * 5ull) / 8ull;
+            const uint64_t blocks8 = static_cast<uint64_t>(nelems) / 8ull;
+            if (blocks8 > std::numeric_limits<uint64_t>::max() / 5ull) {
+                throw std::runtime_error("lfm3_q4nx_convert: Q4NX output size overflow on " + item.src_name);
+            }
+            out_bytes = blocks8 * 5ull;
             if (item.kind == TensorEncodeKind::Q4_0) stats.q4_0_tensors++;
             else stats.q4_1_tensors++;
         } else {
             out_dtype = "BF16";
+            if (static_cast<uint64_t>(nelems) > std::numeric_limits<uint64_t>::max() / 2ull) {
+                throw std::runtime_error("lfm3_q4nx_convert: BF16 output size overflow on " + item.src_name);
+            }
             out_bytes = static_cast<uint64_t>(nelems) * 2ull;
             stats.bf16_tensors++;
+        }
+        if (cur_off > std::numeric_limits<uint64_t>::max() - out_bytes) {
+            throw std::runtime_error("lfm3_q4nx_convert: total output byte offset overflow");
         }
         item.dst_begin = cur_off;
         item.dst_end = cur_off + out_bytes;
@@ -660,7 +718,9 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
 #else
     const int pid = static_cast<int>(getpid());
 #endif
-    const std::string tmp_path = output_q4nx + ".tmp." + std::to_string(pid);
+    static std::atomic<uint64_t> g_tmp_seq{0};
+    const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = output_q4nx + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
     if (const auto parent = std::filesystem::path(tmp_path).parent_path(); !parent.empty()) {
         std::filesystem::create_directories(parent);
     }
@@ -677,6 +737,9 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         }
         out.write(reinterpret_cast<const char*>(&out_hdr_len), sizeof(out_hdr_len));
         out.write(out_hdr_str.data(), static_cast<std::streamsize>(out_hdr_str.size()));
+        if (!out) {
+            throw std::runtime_error("lfm3_q4nx_convert: write error on header for " + tmp_path);
+        }
 
         std::vector<uint8_t> raw_buf;
         std::vector<uint16_t> bf16_buf;
@@ -787,9 +850,10 @@ inline bool ensure_lfm3_q4nx_ready(const std::string& model_dir,
     namespace fs = std::filesystem;
     const fs::path q4nx_path = fs::path(model_dir) / "model.q4nx";
     const fs::path st_path = fs::path(model_dir) / "model.safetensors";
-    std::error_code ec;
-    const bool has_st = fs::is_regular_file(st_path, ec);
-    const bool has_q4 = fs::is_regular_file(q4nx_path, ec) && fs::file_size(q4nx_path, ec) > 8;
+    std::error_code ec_st_file, ec_q4_file, ec_q4_sz;
+    const bool has_st = fs::is_regular_file(st_path, ec_st_file) && !ec_st_file;
+    const bool has_q4 = fs::is_regular_file(q4nx_path, ec_q4_file) && !ec_q4_file &&
+                        (fs::file_size(q4nx_path, ec_q4_sz) > 8 && !ec_q4_sz);
     if (!has_st) {
         return false;
     }

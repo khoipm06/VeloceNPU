@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,7 +44,9 @@ struct FlexWeight {
     flm::q4nx::qmat q4_view{};
 
     void set_bf16(int r, int c, std::vector<uint16_t> data) {
-        if (data.size() != static_cast<size_t>(r) * static_cast<size_t>(c)) {
+        if (r <= 0 || c <= 0 ||
+            static_cast<size_t>(r) > std::numeric_limits<size_t>::max() / static_cast<size_t>(c) ||
+            data.size() != static_cast<size_t>(r) * static_cast<size_t>(c)) {
             throw std::runtime_error("lfm3_mm: BF16 weight size mismatch");
         }
         rows = r;
@@ -55,20 +58,26 @@ struct FlexWeight {
     }
 
     void set_q4nx(int r, int c, std::vector<uint8_t> data, bool is_signed = true) {
+        if (r <= 0 || c <= 0 ||
+            (r % flm::q4nx::QB_ROWS) != 0 || (c % flm::q4nx::QB_COLS) != 0) {
+            throw std::runtime_error("lfm3_mm: Q4NX weight shape invalid or unaligned");
+        }
+        flm::q4nx::qmat candidate{};
+        candidate.base = data.data();
+        candidate.rows = r;
+        candidate.cols = c;
+        candidate.vblocks = 1;
+        if (data.size() != candidate.bytes()) {
+            throw std::runtime_error("lfm3_mm: Q4NX weight size mismatch");
+        }
+        candidate.is_signed = flm::q4nx::detect_q4_signed(candidate, is_signed);
         rows = r;
         cols = c;
         is_q4nx = true;
         bf16_storage.clear();
         q4_storage = std::move(data);
-        q4_view = {};
+        q4_view = candidate;
         q4_view.base = q4_storage.data();
-        q4_view.rows = r;
-        q4_view.cols = c;
-        q4_view.vblocks = 1;
-        q4_view.is_signed = flm::q4nx::detect_q4_signed(q4_view, is_signed);
-        if (q4_storage.size() != q4_view.bytes()) {
-            throw std::runtime_error("lfm3_mm: Q4NX weight size mismatch");
-        }
     }
 
     void project(uint16_t* y, int ldy, const uint16_t* x, int ldx, int n,
@@ -85,6 +94,7 @@ struct FlexWeight {
 inline void layer_norm_vec(uint16_t* out, const uint16_t* in, const uint16_t* weight,
                            const uint16_t* bias, int D, float eps) {
     using namespace flm::q4nx;
+    if (!out || !in || !weight || D <= 0) return;
     double sum = 0.0;
     for (int d = 0; d < D; ++d) sum += static_cast<double>(bf2f(in[d]));
     const float mean = static_cast<float>(sum / static_cast<double>(D));
@@ -349,6 +359,12 @@ public:
     /// \brief Build 2D axial RoPE cos/sin tables `[N_patches, DH/2]` for merge-block patch order.
     static void compute_axial_rope(int grid_h, int grid_w, int merge, int head_dim, double theta,
                                    std::vector<float>& cos_tbl, std::vector<float>& sin_tbl) {
+        if (grid_h <= 0 || grid_w <= 0 || merge <= 0 ||
+            (grid_h % merge) != 0 || (grid_w % merge) != 0 ||
+            head_dim < 4 || (head_dim % 4) != 0 ||
+            static_cast<int64_t>(grid_h) * static_cast<int64_t>(grid_w) > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("lfm3_vision: invalid axial RoPE geometry");
+        }
         const int half_dh = head_dim / 2;       // spatial_dim = 32
         const int axis_freqs = half_dh / 2;     // 16
         std::vector<float> inv_freq(static_cast<size_t>(axis_freqs));
@@ -395,12 +411,19 @@ public:
             throw std::runtime_error("lfm3_vision: vision weights are not loaded");
         }
         const int merge = cfg.spatial_merge_size;
-        if (img.grid_h <= 0 || img.grid_w <= 0 || (img.grid_h % merge) != 0 || (img.grid_w % merge) != 0) {
+        if (merge <= 0 || img.grid_h <= 0 || img.grid_w <= 0 ||
+            (img.grid_h % merge) != 0 || (img.grid_w % merge) != 0) {
             throw std::runtime_error("lfm3_vision: invalid grid_h/grid_w");
         }
-        const int N = img.grid_h * img.grid_w;
+        const int64_t N64 = static_cast<int64_t>(img.grid_h) * static_cast<int64_t>(img.grid_w);
+        if (N64 <= 0 || N64 > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("lfm3_vision: patch count overflow");
+        }
+        const int N = static_cast<int>(N64);
         const int patch_dim = cfg.patch_dim();
-        if (img.patches.size() != static_cast<size_t>(N) * static_cast<size_t>(patch_dim)) {
+        if (patch_dim <= 0 ||
+            static_cast<size_t>(N) > std::numeric_limits<size_t>::max() / static_cast<size_t>(patch_dim) ||
+            img.patches.size() != static_cast<size_t>(N) * static_cast<size_t>(patch_dim)) {
             throw std::runtime_error("lfm3_vision: patches buffer size mismatch");
         }
 
@@ -408,7 +431,13 @@ public:
         const int I = cfg.intermediate_size;
         const int nh = cfg.num_attention_heads;
         const int nkv = cfg.num_key_value_heads;
+        if (D <= 0 || I <= 0 || nh <= 0 || nkv <= 0 || nh < nkv || (nh % nkv) != 0 || (D % nh) != 0) {
+            throw std::runtime_error("lfm3_vision: invalid vision encoder head/dimension config");
+        }
         const int DH = cfg.head_dim();
+        if (DH < 4 || (DH % 4) != 0) {
+            throw std::runtime_error("lfm3_vision: invalid vision head_dim");
+        }
         const int DK = nkv * DH;
         const int K = cfg.conv_kernel_size;
         const int K_pad = K / 2;
@@ -553,7 +582,7 @@ public:
             lw.w1.project(ffn_a.data(), I, h.data(), D, N, q4_fn, bf16_fn, "vis_w1");
             lw.w3.project(ffn_b.data(), I, h.data(), D, N, q4_fn, bf16_fn, "vis_w3");
             #pragma omp parallel for if (static_cast<size_t>(N) * I >= 1024) num_threads(host_threads()) schedule(static)
-            for (long i = 0; i < static_cast<long>(N) * I; ++i) {
+            for (int64_t i = 0; i < static_cast<int64_t>(N) * I; ++i) {
                 const uint16_t s = f2bf(lfm3_silu_f32(bf2f(ffn_a[i])));
                 ffn_a[i] = f2bf(bf2f(s) * bf2f(ffn_b[i]));
             }
@@ -563,7 +592,8 @@ public:
 
         // 4. Spatial-merge Multimodal Projector: LayerNorm(D) -> reshape(N/m^2, D*m^2) -> Linear1 -> GELU -> Linear2
         const int ds = cfg.downsample_factor;
-        if (ds <= 0 || (N % (ds * ds)) != 0) {
+        if (ds <= 0 || (img.grid_h % ds) != 0 || (img.grid_w % ds) != 0 ||
+            static_cast<int64_t>(ds) * ds > N64 || (N % (ds * ds)) != 0) {
             throw std::runtime_error("lfm3_vision: invalid downsample_factor for patch count");
         }
         const int num_tokens = N / (ds * ds);
@@ -580,7 +610,7 @@ public:
         proj_linear_1.project(p1.data(), proj_h, h.data(), merge_in, num_tokens, q4_fn, bf16_fn, "vis_proj_1");
         add_bias_bf16(p1.data(), num_tokens, proj_h, proj_linear_1_bias.data());
         #pragma omp parallel for if (static_cast<size_t>(num_tokens) * proj_h >= 1024) num_threads(host_threads()) schedule(static)
-        for (long i = 0; i < static_cast<long>(num_tokens) * proj_h; ++i) {
+        for (int64_t i = 0; i < static_cast<int64_t>(num_tokens) * proj_h; ++i) {
             p1[i] = f2bf(exact_gelu_f32(bf2f(p1[i])));
         }
 

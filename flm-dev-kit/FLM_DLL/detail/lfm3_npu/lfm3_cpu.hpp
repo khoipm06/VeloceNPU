@@ -54,6 +54,7 @@ inline void matmul_dense(uint16_t* y, int ldy, const uint16_t* W, int N, int K, 
 /// y = bf16(weight * bf16(rmsnorm(x))) over one vector of n elements (y may alias x).
 /// Preserves LFM3's two-step bf16 intermediate rounding to match the PyTorch reference.
 inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int n, float eps) {
+    if (!y || !x || !w || n <= 0) return;
     float ss = 0.0f;
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)

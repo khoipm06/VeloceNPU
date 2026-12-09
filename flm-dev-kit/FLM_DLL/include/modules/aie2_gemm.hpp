@@ -266,8 +266,9 @@ inline std::vector<TileJob> plan_gemm_tiles(
     // into 128x512x512 tiles.
     auto partition_dim = [](int dim, int large_unit) {
         std::vector<std::pair<int, int>> blocks;
-        for (int pos = 0; pos < dim; pos += large_unit) {
-            blocks.emplace_back(pos, std::min(large_unit, dim - pos));
+        for (int64_t pos = 0; pos < static_cast<int64_t>(dim); pos += large_unit) {
+            const int cur = static_cast<int>(pos);
+            blocks.emplace_back(cur, std::min(large_unit, dim - cur));
         }
         return blocks;
     };
@@ -297,7 +298,8 @@ inline std::vector<TileJob> plan_gemm_tiles(
                     // Prefer exact non-padded tiles when estimated time is close (e.g. 1536 -> 3x512 vs 1x2048),
                     // while allowing padded large tiles to replace fragmented multi-dispatch 128x512x512 tilings.
                     const double pad_factor = kn_padded ? 1.10 : 1.0;
-                    const double cost = static_cast<double>(m_iters * k_iters * n_iters) * ov.est_ms * pad_factor;
+                    const double cost = static_cast<double>(m_iters) * static_cast<double>(k_iters) *
+                                        static_cast<double>(n_iters) * ov.est_ms * pad_factor;
                     if (best_idx < 0 || cost < best_cost) {
                         best_cost = cost;
                         best_idx = oi;

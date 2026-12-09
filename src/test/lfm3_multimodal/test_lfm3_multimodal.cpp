@@ -1454,12 +1454,236 @@ void test_media_preprocessing() {
     std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand, content hash) ok\n";
 }
 
+void test_multimodal_encoder_bounds_and_safety() {
+    using namespace flm::lfm3;
+
+    // 1. FlexWeight::set_q4nx must validate dims & byte count BEFORE reading blocks,
+    //    and preserve prior valid state on failure (strong exception safety).
+    {
+        FlexWeight fw;
+        fw.set_bf16(2, 2, {0x3F80u, 0x3F80u, 0x3F80u, 0x3F80u});
+        bool threw = false;
+        try {
+            // Severely truncated buffer (16 bytes vs 5120 bytes required for 32x256).
+            // Before fix, detect_q4_signed() read 5120 bytes past heap buffer end!
+            fw.set_q4nx(32, 256, std::vector<uint8_t>(16, 0xAB), true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+        REQUIRE(!fw.is_q4nx && fw.rows == 2 && fw.cols == 2 && fw.bf16_storage.size() == 4);
+
+        threw = false;
+        try {
+            fw.set_q4nx(-32, 256, std::vector<uint8_t>(5120, 0), true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        threw = false;
+        try {
+            fw.set_bf16(-2, -2, {1, 2, 3, 4});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    // 2. Vision encoder must reject spatial_merge_size <= 0 and overflowing grid_h * grid_w cleanly.
+    {
+        Lfm3VisionEncoder vis;
+        vis.loaded = true;
+        vis.cfg.spatial_merge_size = 0;
+        VisionImageInput img;
+        img.grid_h = 2;
+        img.grid_w = 2;
+        bool threw = false;
+        try {
+            (void)vis.encode_image(img, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        vis.cfg.spatial_merge_size = 2;
+        img.grid_h = 65536;
+        img.grid_w = 65536;
+        img.patches.clear();
+        threw = false;
+        try {
+            (void)vis.encode_image(img, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        uint16_t dummy[4] = {0x3F80u, 0, 0, 0};
+        layer_norm_vec(dummy, dummy, dummy, nullptr, 0, 1e-5f);
+        REQUIRE(dummy[0] == 0x3F80u);
+    }
+
+    // 3. Audio encoder causal_swa_gqa must reject nh < nkv instead of dividing by zero;
+    //    run_downsampler must reject M0 % 8 != 0 instead of OOB projection reads.
+    {
+        uint16_t dummy[8] = {};
+        Lfm3AudioEncoder::causal_swa_gqa(dummy, dummy, dummy, dummy, 1, 2, 4, 4, 8);
+        Lfm3AudioEncoder aud;
+        aud.loaded = true;
+        aud.cfg.num_mel_bins = 10;
+        aud.cfg.conv_channels = 4;
+        aud.cfg.hidden_size = 8;
+        aud.ds_lin_out_w.rows = 8;
+        aud.ds_lin_out_w.cols = 4; // (10/8)*4 = 4 != ((10+7)/8)*4 = 8
+        bool threw = false;
+        try {
+            std::vector<float> mel(10 * 8, 0.0f);
+            (void)aud.run_downsampler(mel.data(), 10, 8, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    std::cout << "  multimodal encoder bounds & strong exception safety ok\n";
+}
+
+void test_converter_and_media_hardening() {
+    using namespace flm::lfm3;
+
+    // 1. quantize_matrix_q4nx must handle NaN / Inf / extreme range without float-to-int UB.
+    {
+        std::vector<float> extreme(32 * 256, 0.0f);
+        extreme[0] = std::numeric_limits<float>::quiet_NaN();
+        extreme[1] = std::numeric_limits<float>::infinity();
+        extreme[2] = -std::numeric_limits<float>::infinity();
+        extreme[3] = std::numeric_limits<float>::max();
+        extreme[4] = -std::numeric_limits<float>::max();
+        extreme[5] = 1.5f;
+        std::vector<uint8_t> dst;
+        quantize_matrix_q4nx(extreme.data(), 32, 256, true, dst);
+        REQUIRE(dst.size() == kQ4nxBlockBytes);
+        quantize_matrix_q4nx(extreme.data(), 32, 256, false, dst);
+        REQUIRE(dst.size() == kQ4nxBlockBytes);
+
+        bool threw = false;
+        try {
+            quantize_matrix_q4nx(nullptr, 32, 256, true, dst);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    // 2. Malformed safetensors with huge data_offsets (1 TB on a tiny file) must fail fast
+    //    during planning without OOM and without leaving any .tmp.* files behind.
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_dir = fs::temp_directory_path() / "flm_test_lfm3_malformed_st";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        fs::create_directories(tmp_dir, ec);
+        const fs::path in_st = tmp_dir / "bad.safetensors";
+        const fs::path out_q4 = tmp_dir / "out.q4nx";
+
+        nlohmann::json hdr;
+        hdr["model.embed_tokens.weight"] = {
+            {"dtype", "BF16"},
+            {"shape", {32, 256}},
+            {"data_offsets", {0ull, 1000000000000ull}},
+        };
+        const std::string hdr_str = hdr.dump();
+        const uint64_t hdr_len = hdr_str.size();
+        {
+            std::ofstream ofs(in_st, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+            ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_len));
+        }
+
+        bool threw = false;
+        try {
+            (void)convert_safetensors_to_q4nx(in_st.string(), out_q4.string());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+        REQUIRE(!fs::exists(out_q4));
+        for (const auto& entry : fs::directory_iterator(tmp_dir)) {
+            REQUIRE(entry.path().filename().string().find(".tmp.") == std::string::npos);
+        }
+        fs::remove_all(tmp_dir, ec);
+    }
+
+    // 3. Media preprocessing overflow / SIGFPE / NaN / null-data guards.
+    {
+        const auto [rh, rw] = lfm3_smart_resize(std::numeric_limits<int>::max(),
+                                                std::numeric_limits<int>::max(),
+                                                32, 65536, 1048576);
+        REQUIRE(rh > 0 && rw > 0 && (rh % 32) == 0 && (rw % 32) == 0);
+        REQUIRE(static_cast<int64_t>(rh) * rw <= 1048576);
+
+        float dummy_img[12] = {};
+        std::vector<uint16_t> patches;
+        int gh = 0, gw = 0, ntok = 0;
+        bool threw = false;
+        try {
+            lfm3_patchify_chw(dummy_img, 64, 64, 65536, 65536, 2, patches, gh, gw, ntok);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        threw = false;
+        try {
+            (void)lfm3_audio_pad_length(1000, 400, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        threw = false;
+        try {
+            (void)lfm3_audio_num_frames(1000, 400, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        REQUIRE(lfm3_audio_num_tokens(std::numeric_limits<int>::max(), 8) == 268435456);
+
+        std::vector<float> mel_out;
+        float dummy_mel[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        threw = false;
+        try {
+            lfm3_finalize_log_mel_transposed(dummy_mel, 2, 2, -12.0f, 4.0f,
+                                             std::numeric_limits<float>::quiet_NaN(), mel_out);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        threw = false;
+        try {
+            (void)lfm3_media_content_hash(0xcbf29ce484222325ull, 1, 1, nullptr, 16);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    std::cout << "  converter & media preprocessing hardening ok\n";
+}
+
 void test_input_audio_extract() {
     using ojson = nlohmann::ordered_json;
     std::vector<ojson> merged;
     std::string err;
 
     REQUIRE(!flm::server::extract_input_audio_base64(ojson::object(), merged, err));
+    REQUIRE(err.find("must be an object") != std::string::npos);
+
+    err.clear();
+    REQUIRE(!flm::server::extract_input_audio_base64(ojson::array(), merged, err));
     REQUIRE(err.find("must be an object") != std::string::npos);
 
     err.clear();
@@ -1494,6 +1718,8 @@ int main() {
     test_payload_mirror_identical();
     test_vision_encoder_vs_fp32_oracle();
     test_audio_encoder_vs_fp32_oracle();
+    test_multimodal_encoder_bounds_and_safety();
+    test_converter_and_media_hardening();
     test_media_preprocessing();
     test_input_audio_extract();
     std::cout << "All LFM3 multimodal tests passed!\n";

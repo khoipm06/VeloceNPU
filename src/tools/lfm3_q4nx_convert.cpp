@@ -41,9 +41,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (input_arg.empty()) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
     namespace fs = std::filesystem;
     fs::path in_path(input_arg);
-    if (fs::is_directory(in_path)) {
+    std::error_code ec;
+    if (fs::is_directory(in_path, ec) && !ec) {
         if (output_arg.empty()) {
             output_arg = (in_path / "model.q4nx").string();
         }
