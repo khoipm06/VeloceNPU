@@ -14,7 +14,7 @@ if(NOT DEFINED NPU_VERSION)
 endif()
 
 # Track CMakePresets.json version bumps so reused build trees do not silently
-# retain a stale cached FLM_VERSION after upstream merges.
+# retain stale cached FLM_VERSION or NPU_VERSION values after upstream merges.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json")
@@ -27,11 +27,29 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json")
            AND NOT _flm_preset_ver STREQUAL _FLM_LAST_PRESET_VERSION)
             message(STATUS "Updating cached FLM_VERSION ${FLM_VERSION} -> ${_flm_preset_ver} from CMakePresets.json")
             set(FLM_VERSION "${_flm_preset_ver}" CACHE STRING "FLM version" FORCE)
-        elseif(FLM_VERSION VERSION_LESS _flm_preset_ver)
+        elseif(FLM_VERSION MATCHES "^[0-9]+(\\.[0-9]+)*$"
+               AND _flm_preset_ver MATCHES "^[0-9]+(\\.[0-9]+)*$"
+               AND FLM_VERSION VERSION_LESS _flm_preset_ver)
             message(WARNING "Cached FLM_VERSION (${FLM_VERSION}) is older than CMakePresets.json (${_flm_preset_ver}); re-configure with --preset or -DFLM_VERSION=${_flm_preset_ver}.")
         endif()
         set(_FLM_LAST_PRESET_VERSION "${_flm_preset_ver}" CACHE INTERNAL
             "Last FLM_VERSION observed in CMakePresets.json")
+    endif()
+    string(JSON _flm_preset_npu_ver ERROR_VARIABLE _flm_preset_npu_ver_err
+        GET "${_flm_presets_json}" "configurePresets" 0 "cacheVariables" "NPU_VERSION")
+    if(NOT _flm_preset_npu_ver_err AND _flm_preset_npu_ver)
+        if(DEFINED _FLM_LAST_PRESET_NPU_VERSION
+           AND NPU_VERSION STREQUAL _FLM_LAST_PRESET_NPU_VERSION
+           AND NOT _flm_preset_npu_ver STREQUAL _FLM_LAST_PRESET_NPU_VERSION)
+            message(STATUS "Updating cached NPU_VERSION ${NPU_VERSION} -> ${_flm_preset_npu_ver} from CMakePresets.json")
+            set(NPU_VERSION "${_flm_preset_npu_ver}" CACHE STRING "NPU version" FORCE)
+        elseif(NPU_VERSION MATCHES "^[0-9]+(\\.[0-9]+)*$"
+               AND _flm_preset_npu_ver MATCHES "^[0-9]+(\\.[0-9]+)*$"
+               AND NPU_VERSION VERSION_LESS _flm_preset_npu_ver)
+            message(WARNING "Cached NPU_VERSION (${NPU_VERSION}) is older than CMakePresets.json (${_flm_preset_npu_ver}); re-configure with --preset or -DNPU_VERSION=${_flm_preset_npu_ver}.")
+        endif()
+        set(_FLM_LAST_PRESET_NPU_VERSION "${_flm_preset_npu_ver}" CACHE INTERNAL
+            "Last NPU_VERSION observed in CMakePresets.json")
     endif()
 endif()
 

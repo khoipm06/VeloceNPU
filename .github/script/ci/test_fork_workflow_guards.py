@@ -33,9 +33,14 @@ class ForkWorkflowGuardsTest(unittest.TestCase):
     def test_release_signing_jobs_gated_for_forks(self):
         text = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         jobs = {k: "\n".join(v) for k, v in dc._jobs(text).items()}
-        for name in ("sign-windows", "sign-windows-hrx"):
+        for name in ("sign-windows", "sign-msi", "sign-windows-hrx"):
             with self.subTest(job=name):
                 self.assertIn(FORK_GUARD, jobs[name])
+
+    def test_smolvla_package_gated_for_forks(self):
+        text = (REPO_ROOT / ".github/workflows/smolvla-package.yml").read_text(encoding="utf-8")
+        job = "\n".join(dc._jobs(text)["package"])
+        self.assertIn(FORK_GUARD, job)
 
 
 if __name__ == "__main__":

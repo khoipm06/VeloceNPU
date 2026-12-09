@@ -17,6 +17,7 @@ permissions:
   actions: read
 jobs:
   package:
+    if: ${{ github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true' }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 90
     steps:

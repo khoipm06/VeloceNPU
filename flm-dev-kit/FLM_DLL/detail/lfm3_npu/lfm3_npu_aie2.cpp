@@ -41,25 +41,27 @@ inline void lfm3_reorder_cpy_raw(uint8_t* dst, const uint8_t* s, size_t src_byte
     }
 }
 
-inline void lfm3_load_into_raw(const flm::q4nx::MappedQ4nxReader& reader, uint8_t* dst, size_t dst_capacity,
+inline void lfm3_load_into_raw(const flm::q4nx::MappedQ4nxReader& reader, uint8_t* base, size_t cap, size_t off,
                                const std::string& name, int rows, int cols) {
     const auto* s = reader.view(name);
     const size_t want = lfm3_desc::qbytes(rows, cols);
-    if (!s || s->byte_size != want || want > dst_capacity) {
+    if (!s || s->byte_size != want || off > cap || want > cap - off) {
         throw std::runtime_error("lfm3: tensor " + name + " missing or size mismatch (expected " +
                                  std::to_string(want) + " for " + std::to_string(rows) + " x " + std::to_string(cols) + ")");
     }
-    lfm3_reorder_cpy_raw(dst, s->data, s->byte_size, cols);
+    lfm3_reorder_cpy_raw(base + off, s->data, s->byte_size, cols);
 }
 
-inline void lfm3_load_up_gate_raw(const flm::q4nx::MappedQ4nxReader& reader, const lfm3_desc& d, uint8_t* dst,
-                                  const std::string& up_name, const std::string& gate_name) {
+inline void lfm3_load_up_gate_raw(const flm::q4nx::MappedQ4nxReader& reader, const lfm3_desc& d, uint8_t* base,
+                                  size_t cap, size_t off, const std::string& up_name, const std::string& gate_name) {
     const auto* up = reader.view(up_name);
     const auto* gate = reader.view(gate_name);
     const size_t want = lfm3_desc::qbytes(d.intermediate_size, d.D);
-    if (!up || !gate || up->byte_size != want || gate->byte_size != want) {
+    if (!up || !gate || up->byte_size != want || gate->byte_size != want ||
+        off > cap || want > (cap - off) / 2) {
         throw std::runtime_error("lfm3: up/gate missing or size mismatch for " + up_name);
     }
+    uint8_t* dst = base + off;
     const int slices = d.intermediate_size / lfm3_desc::UP_GATE_SLICE_ROWS;
     const size_t sb = d.up_gate_slice_bytes();
     for (int i = 0; i < slices; i++) {
@@ -525,6 +527,7 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     const bool use_mmap = reader.open(q4nx_path);
 
     // Zero-copy mmap of model.token_embd.weight avoids copying 524 MB into anonymous RAM on startup.
+    st.mapped_embedding.close();
     bool emb_mapped = false;
     if (use_mmap) {
         emb_mapped = reader.open_embedding("model.token_embd.weight", static_cast<int>(this->desc.vocab_size), D, st.mapped_embedding);
@@ -543,6 +546,7 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     // Load tied lm_head (Q4_1 unsigned). On AIE2 with Q4MatvecEngine active, reorder directly into a
     // persistent vblocks=2 host_only XRT BO; on AIE2P / host-only, preserve plain vblocks=1 lm_head_blob.
     const size_t lm_want = lfm3_desc::qbytes(this->desc.vocab_size, D);
+    st.lm_head_bo = {};
     const bool use_aie2_bo = st.runner && st.runner->decode_ready() && !this->proj_on_device();
     if (use_aie2_bo && !this->decode_npu && (this->desc.vocab_size % flm::aie2::kQ4MvRowGroup) == 0) {
         st.lm_head_bo = st.runner->alloc_weight_bo(lm_want);
@@ -631,9 +635,9 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
 
                 uint8_t* proj = pbo.valid() ? pbo.ptr : reinterpret_cast<uint8_t*>(w.proj.data());
                 const size_t cap = pbo.valid() ? pbo.bytes : w.proj.size();
-                lfm3_load_up_gate_raw(reader, this->desc, proj + this->desc.upgate_off(),
+                lfm3_load_up_gate_raw(reader, this->desc, proj, cap, this->desc.upgate_off(),
                                       n + "feed_forward.w3.weight", n + "feed_forward.w1.weight");
-                lfm3_load_into_raw(reader, proj + this->desc.down_off(), cap - this->desc.down_off(),
+                lfm3_load_into_raw(reader, proj, cap, this->desc.down_off(),
                                    n + "feed_forward.w2.weight", D, I);
                 const size_t slice = this->desc.up_gate_slice_bytes();
                 for (int g = 0; g < 2; g++) {
@@ -645,10 +649,10 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
                 w.w2 = lfm3_view_ptr(proj, this->desc.down_off(), D, I);
 
                 if (w.is_attn()) {
-                    lfm3_load_into_raw(reader, proj + this->desc.q_off(), cap - this->desc.q_off(), n + "self_attn.q_proj.weight", DQ, D);
-                    lfm3_load_into_raw(reader, proj + this->desc.k_off(), cap - this->desc.k_off(), n + "self_attn.k_proj.weight", DK, D);
-                    lfm3_load_into_raw(reader, proj + this->desc.v_off(), cap - this->desc.v_off(), n + "self_attn.v_proj.weight", DK, D);
-                    lfm3_load_into_raw(reader, proj + this->desc.slot1_off(), cap - this->desc.slot1_off(), n + "self_attn.o_proj.weight", D, DQ);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.q_off(), n + "self_attn.q_proj.weight", DQ, D);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.k_off(), n + "self_attn.k_proj.weight", DK, D);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.v_off(), n + "self_attn.v_proj.weight", DK, D);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.slot1_off(), n + "self_attn.o_proj.weight", D, DQ);
                     w.q_proj = lfm3_view_ptr(proj, this->desc.q_off(), DQ, D);
                     w.k_proj = lfm3_view_ptr(proj, this->desc.k_off(), DK, D);
                     w.v_proj = lfm3_view_ptr(proj, this->desc.v_off(), DK, D);
@@ -657,8 +661,8 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
                     lfm3_load_bf16_raw(reader, w.k_norm, n + "self_attn.k_norm.weight", this->desc.DH);
                     lfm3_load_bf16_raw(reader, w.gate_proj, n + "self_attn.gate_proj.weight", static_cast<size_t>(this->desc.num_heads) * D);
                 } else {
-                    lfm3_load_into_raw(reader, proj + this->desc.slot0_off(), cap, n + "conv.in_proj.weight", 3 * D, D);
-                    lfm3_load_into_raw(reader, proj + this->desc.slot1_off(), cap - this->desc.slot1_off(), n + "conv.out_proj.weight", D, D);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.slot0_off(), n + "conv.in_proj.weight", 3 * D, D);
+                    lfm3_load_into_raw(reader, proj, cap, this->desc.slot1_off(), n + "conv.out_proj.weight", D, D);
                     w.conv_in = lfm3_view_ptr(proj, this->desc.slot0_off(), 3 * D, D);
                     w.conv_out = lfm3_view_ptr(proj, this->desc.slot1_off(), D, D);
                     lfm3_load_bf16_raw(reader, w.conv_taps, n + "conv.conv.weight", static_cast<size_t>(D) * this->desc.conv_kernel);
@@ -757,7 +761,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) 
 buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload) {
     if (ids.empty()) throw std::runtime_error("lfm3_npu: empty prefill");
     if (!this->weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
-    if (static_cast<uint64_t>(this->ctx) + static_cast<uint64_t>(ids.size()) > this->MAX_L) {
+    if (this->ctx < 0 || static_cast<uint64_t>(this->ctx) + static_cast<uint64_t>(ids.size()) > this->MAX_L) {
         throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(this->MAX_L) + ")");
     }
     this->ensure_conv_host();

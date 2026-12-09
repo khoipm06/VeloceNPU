@@ -17,9 +17,9 @@
 
 #include "modules/aie2_q4nx_host.hpp"
 #include "models/lfm3/lfm3_multimodal_payload.hpp"
+#include "nlohmann/json.hpp"
 
 #ifndef FLM_Q4NX_HOST_STANDALONE
-#include "nlohmann/json.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #endif
 
@@ -258,6 +258,7 @@ public:
             throw std::runtime_error("lfm3_vision: unsupported dtype " + dt + " for " + name);
         }
     }
+#endif
 
     void parse_config(const nlohmann::json& root_cfg, int text_hidden_size) {
         cfg = VisionConfig{};
@@ -281,6 +282,9 @@ public:
             cfg.is_attention_layer.clear();
             if (vc.contains("layer_types") && vc["layer_types"].is_array()) {
                 for (const auto& lt : vc["layer_types"]) {
+                    if (!lt.is_string()) {
+                        throw std::runtime_error("lfm3_vision: vision_config.layer_types entries must be strings");
+                    }
                     cfg.is_attention_layer.push_back(lt.get<std::string>() == "full_attention");
                 }
             }
@@ -288,6 +292,22 @@ public:
         cfg.downsample_factor = root_cfg.value("downsample_factor", cfg.spatial_merge_size);
         cfg.projector_hidden_size = root_cfg.value("projector_hidden_size", cfg.projector_hidden_size);
         cfg.projector_layer_norm_eps = root_cfg.value("projector_layer_norm_eps", cfg.projector_layer_norm_eps);
+
+        if (cfg.text_hidden_size <= 0 || cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
+            cfg.num_hidden_layers <= 0 || cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+            cfg.num_attention_heads < cfg.num_key_value_heads ||
+            (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+            (cfg.hidden_size % cfg.num_attention_heads) != 0 ||
+            cfg.head_dim() < 4 || (cfg.head_dim() % 4) != 0 ||
+            cfg.patch_size <= 0 || cfg.temporal_patch_size <= 0 || cfg.in_channels <= 0 ||
+            cfg.spatial_merge_size <= 0 || cfg.downsample_factor <= 0 ||
+            cfg.conv_kernel_size <= 0 || cfg.projector_hidden_size <= 0 ||
+            !flm::q4nx::host_is_finite_f64(cfg.rope_theta) || !(cfg.rope_theta > 0.0) ||
+            !flm::q4nx::host_is_finite_f64(static_cast<double>(cfg.norm_eps)) || !(cfg.norm_eps > 0.0f) ||
+            !flm::q4nx::host_is_finite_f64(static_cast<double>(cfg.projector_layer_norm_eps)) ||
+            !(cfg.projector_layer_norm_eps > 0.0f)) {
+            throw std::runtime_error("lfm3_vision: invalid vision encoder configuration");
+        }
 
         if (static_cast<int>(cfg.is_attention_layer.size()) != cfg.num_hidden_layers) {
             // Default LFM3-VL 14-layer layout: conv at 0,1,3,5,7,9,11,13; full_attention at 2,4,6,8,10,12
@@ -298,6 +318,7 @@ public:
         }
     }
 
+#ifndef FLM_Q4NX_HOST_STANDALONE
     bool try_load(Q4NX& q4nx, const nlohmann::json& root_cfg, int text_hidden_size,
                   const flm::q4nx::MappedQ4nxReader* mmap_reader = nullptr) {
         loaded = false;
@@ -440,6 +461,9 @@ public:
         }
         const int DK = nkv * DH;
         const int K = cfg.conv_kernel_size;
+        if (K <= 0 || cfg.text_hidden_size <= 0 || cfg.projector_hidden_size <= 0) {
+            throw std::runtime_error("lfm3_vision: invalid kernel/projector configuration");
+        }
         const int K_pad = K / 2;
         const float eps = cfg.norm_eps;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(DH));
@@ -597,8 +621,16 @@ public:
             throw std::runtime_error("lfm3_vision: invalid downsample_factor for patch count");
         }
         const int num_tokens = N / (ds * ds);
-        const int merge_in = D * ds * ds;
+        const int64_t merge_in64 = static_cast<int64_t>(D) * static_cast<int64_t>(ds) * static_cast<int64_t>(ds);
+        if (merge_in64 <= 0 || merge_in64 > std::numeric_limits<int>::max()) {
+            throw std::runtime_error("lfm3_vision: merged projector input dimension overflow");
+        }
+        const int merge_in = static_cast<int>(merge_in64);
         const int proj_h = cfg.projector_hidden_size;
+        if (proj_linear_1.cols != merge_in || proj_linear_1.rows != proj_h ||
+            proj_linear_2.cols != proj_h || proj_linear_2.rows != cfg.text_hidden_size) {
+            throw std::runtime_error("lfm3_vision: projector weight dimensions do not match config");
+        }
 
         #pragma omp parallel for if (N >= 16) num_threads(host_threads()) schedule(static)
         for (int t = 0; t < N; ++t) {

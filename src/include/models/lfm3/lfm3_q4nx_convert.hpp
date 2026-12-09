@@ -359,9 +359,12 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
 
                 for (int r = 0; r < kQ4nxRowChunk; ++r) {
                     const float* row = src + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
+                    // Bound finite inputs so Q4_1 span (<= 2*kMaxQ4Input) keeps 15*d_eff + min_eff finite in FP32/BF16.
+                    constexpr float kMaxQ4Input = 1.6e38f;
                     float vals[kQ4nxGroupSize];
                     for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                        vals[k] = q4nx_is_finite_f32(row[k]) ? row[k] : 0.0f;
+                        const float v = row[k];
+                        vals[k] = q4nx_is_finite_f32(v) ? std::clamp(v, -kMaxQ4Input, kMaxQ4Input) : 0.0f;
                     }
                     if (is_signed) {
                         float max_abs = 0.0f;
@@ -449,10 +452,11 @@ inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int co
 
                 for (int r = 0; r < kQ4nxRowChunk; ++r) {
                     const uint16_t* row = src_bf16 + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
+                    constexpr float kMaxQ4Input = 1.6e38f;
                     float vals[kQ4nxGroupSize];
                     for (int k = 0; k < kQ4nxGroupSize; ++k) {
                         const float v = q4nx_bf2f(row[k]);
-                        vals[k] = q4nx_is_finite_f32(v) ? v : 0.0f;
+                        vals[k] = q4nx_is_finite_f32(v) ? std::clamp(v, -kMaxQ4Input, kMaxQ4Input) : 0.0f;
                     }
 
                     if (is_signed) {
@@ -594,7 +598,24 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") || !entry.contains("data_offsets")) {
             continue;
         }
-        const std::vector<size_t> shape = entry.at("shape").get<std::vector<size_t>>();
+        const auto& shape_j = entry.at("shape");
+        const auto& dtype_j = entry.at("dtype");
+        const auto& offsets_j = entry.at("data_offsets");
+        if (!dtype_j.is_string() || !shape_j.is_array() || !offsets_j.is_array() || offsets_j.size() != 2) {
+            throw std::runtime_error("lfm3_q4nx_convert: malformed tensor metadata for " + key);
+        }
+        std::vector<size_t> shape;
+        shape.reserve(shape_j.size());
+        for (const auto& dim_j : shape_j) {
+            if (!dim_j.is_number_unsigned()) {
+                throw std::runtime_error("lfm3_q4nx_convert: non-unsigned shape dimension for " + key);
+            }
+            const uint64_t dv = dim_j.get<uint64_t>();
+            if (dv > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                throw std::runtime_error("lfm3_q4nx_convert: shape dimension exceeds size_t for " + key);
+            }
+            shape.push_back(static_cast<size_t>(dv));
+        }
         const auto mapped = map_lfm3_tensor_name(key, shape, opts.multimodal_bf16);
         if (mapped.kind == TensorEncodeKind::Skip) {
             stats.skipped_tensors++;
@@ -608,10 +629,14 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
         PlanItem item;
         item.src_name = key;
         item.dst_name = mapped.canonical_name;
-        item.src_dtype = entry.at("dtype").get<std::string>();
+        item.src_dtype = dtype_j.get<std::string>();
         item.shape = shape;
-        const auto offsets = entry.at("data_offsets").get<std::vector<uint64_t>>();
-        if (offsets.size() != 2 || offsets[1] < offsets[0] || offsets[1] > payload_size) {
+        if (!offsets_j[0].is_number_unsigned() || !offsets_j[1].is_number_unsigned()) {
+            throw std::runtime_error("lfm3_q4nx_convert: non-unsigned data_offsets for " + key);
+        }
+        const uint64_t off0 = offsets_j[0].get<uint64_t>();
+        const uint64_t off1 = offsets_j[1].get<uint64_t>();
+        if (off1 < off0 || off1 > payload_size) {
             throw std::runtime_error("lfm3_q4nx_convert: invalid or out-of-bounds data_offsets for " + key);
         }
         uint64_t elem_bytes = 0;
@@ -623,11 +648,11 @@ inline ConvertStats convert_safetensors_to_q4nx(const std::string& input_safeten
             throw std::runtime_error("lfm3_q4nx_convert: unsupported dtype " + item.src_dtype + " for " + key);
         }
         if (static_cast<uint64_t>(nelems) > std::numeric_limits<uint64_t>::max() / elem_bytes ||
-            (offsets[1] - offsets[0]) != static_cast<uint64_t>(nelems) * elem_bytes) {
+            (off1 - off0) != static_cast<uint64_t>(nelems) * elem_bytes) {
             throw std::runtime_error("lfm3_q4nx_convert: " + item.src_dtype + " size mismatch on " + key);
         }
-        item.src_begin = offsets[0];
-        item.src_end = offsets[1];
+        item.src_begin = off0;
+        item.src_end = off1;
         item.kind = mapped.kind;
 
         if (item.dst_name == "lm_head.weight") saw_explicit_lm_head = true;

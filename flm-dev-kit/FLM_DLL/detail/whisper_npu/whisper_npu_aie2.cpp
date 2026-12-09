@@ -494,6 +494,7 @@ void WhisperDecoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
 
     const int vocab_size = config.get("vocab_size");
     const int d_model = config.get("hidden_size");
+    st.mapped_embedding.close();
     bool emb_mapped = false;
     if (mapped) {
         emb_mapped = mapped->open_embedding("model.decoder.embed_tokens.weight", vocab_size, d_model, st.mapped_embedding);
@@ -653,6 +654,9 @@ buffer<bf16> WhisperDecoder::_aie2_forward(int ids)
             throw std::runtime_error("whisper_npu: decoder token id out of range");
         }
     } else {
+        if (!this->embedding || ids < 0 || ids >= this->embedding->vocab_size) {
+            throw std::runtime_error("whisper_npu: decoder token id out of range");
+        }
         this->embedding->forward(ids, this->residual_buffer);
     }
     bf16_to_f32(residual_f32.data(), residual_buffer.data(), D);
@@ -750,6 +754,9 @@ void WhisperLMHeadAie2::load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxRead
     }
     if (!raw_ptr) {
         q4nx.load_weights(tmp, "lm_head.weight");
+        if (tmp.size() != raw_bytes) {
+            throw std::runtime_error("whisper_npu: lm_head.weight size mismatch");
+        }
         raw_ptr = tmp.data();
     }
     if (runner && runner->decode_ready()) {

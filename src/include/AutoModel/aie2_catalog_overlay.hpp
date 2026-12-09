@@ -50,7 +50,10 @@ inline bool apply_aie2_catalog_overlay_doc(nlohmann::json& config,
         throw std::runtime_error("AIE2 catalog overlay must be a JSON object");
     }
     const auto ver_it = overlay.find("schema_version");
-    if (ver_it == overlay.end() || !ver_it->is_number_integer() || ver_it->get<int>() != 1) {
+    const bool ver_ok = (ver_it != overlay.end()) &&
+        ((ver_it->is_number_unsigned() && ver_it->get<uint64_t>() == 1ull) ||
+         (ver_it->is_number_integer() && ver_it->get<int64_t>() == 1ll));
+    if (!ver_ok) {
         throw std::runtime_error("AIE2 catalog overlay must use schema_version 1");
     }
 

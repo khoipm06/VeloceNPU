@@ -132,7 +132,7 @@ jobs:
 
   sign-msi:
     needs: msi-signed
-    if: ${{ !cancelled() && needs.msi-signed.result == 'success' }}
+    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && needs.msi-signed.result == 'success' }}
     runs-on: [self-hosted, sign]
     environment: signing
     timeout-minutes: 90

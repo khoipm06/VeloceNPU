@@ -150,6 +150,7 @@ void gemma_text_npu::Impl::_aie2_build_views()
 void gemma_text_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
 {
     auto& s = *this->aie2;
+    s.mapped_embedding.close();
     const std::string q4nx_path = utils::path_join(this->config.model_path, "model.q4nx");
     flm::q4nx::MappedQ4nxReader reader;
     const bool use_mmap = reader.open(q4nx_path);
@@ -295,7 +296,14 @@ void gemma_text_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
             q4nx.load_weights(wup, pfx + "mlp.up_proj.weight");
             q4nx.load_weights(wgate, pfx + "mlp.gate_proj.weight");
             q4nx.load_weights(wdown, pfx + "mlp.down_proj.weight");
-            if (!flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.q_off, wq.data(), dq, d, dq, pd) ||
+            if (wq.size() != expected_16x128_bytes(dq, d) ||
+                wk.size() != expected_16x128_bytes(dk, d) ||
+                wv.size() != expected_16x128_bytes(dv, d) ||
+                wo.size() != expected_16x128_bytes(d, dq) ||
+                wup.size() != expected_16x128_bytes(I, d) ||
+                wgate.size() != expected_16x128_bytes(I, d) ||
+                wdown.size() != expected_16x128_bytes(d, I) ||
+                !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.q_off, wq.data(), dq, d, dq, pd) ||
                 !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.k_off, wk.data(), dk, d, dk, pd) ||
                 !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.v_off, wv.data(), dv, d, dv, pd) ||
                 !flm::q4nx::repack_q4nx_16x128_to_32x256_vblocks2(base + off.o_off, wo.data(), d, dq, pdr, dq) ||
@@ -310,6 +318,11 @@ void gemma_text_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
             q4nx.load_weights(w_post_mlp, pfx + "post_feedforward_layernorm.weight");
             q4nx.load_weights(w_qn, pfx + "self_attn.q_norm.weight");
             q4nx.load_weights(w_kn, pfx + "self_attn.k_norm.weight");
+            if (w_pre.size() < static_cast<size_t>(d) || w_post.size() < static_cast<size_t>(d) ||
+                w_pre_mlp.size() < static_cast<size_t>(d) || w_post_mlp.size() < static_cast<size_t>(d) ||
+                w_qn.size() < static_cast<size_t>(DH) || w_kn.size() < static_cast<size_t>(DH)) {
+                throw std::runtime_error("gemma_text_npu: norm weight size mismatch in layer " + std::to_string(li));
+            }
             bf16* rms_ptr = this->rms_weights[li].data();
             std::memcpy(rms_ptr + 0 * d, w_pre.data(), static_cast<size_t>(d) * sizeof(bf16));
             std::memcpy(rms_ptr + 1 * d, w_post.data(), static_cast<size_t>(d) * sizeof(bf16));
@@ -331,7 +344,8 @@ buffer<bf16> gemma_text_npu::Impl::_aie2_run(const int* ids, int n, bool want_lo
 {
     using namespace flm::q4nx;
     if (n <= 0) return buffer<bf16>();
-    if (static_cast<uint32_t>(current_context_length + n) > MAX_L) {
+    if (current_context_length < 0 ||
+        static_cast<uint64_t>(current_context_length) + static_cast<uint64_t>(n) > MAX_L) {
         throw std::runtime_error("gemma_text_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     }
     auto& s = *this->aie2;

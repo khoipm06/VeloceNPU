@@ -184,6 +184,7 @@ void qwen2_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
     flm::q4nx::MappedQ4nxReader reader;
     const bool use_mmap = reader.open(q4nx_path);
 
+    s.mapped_embedding.close();
     bool emb_mapped = false;
     if (use_mmap) {
         emb_mapped = reader.open_embedding("model.embed_tokens.weight",
@@ -260,7 +261,7 @@ void qwen2_npu::Impl::_aie2_load_weights(Q4NX& q4nx)
             const bool ug_ok = s_up && s_gate &&
                 s_up->byte_size == up_bytes && s_gate->byte_size == up_bytes &&
                 wd.ffn_gate.get_size() == up_bytes &&
-                wd.ffn_up.offset + 2 * up_bytes <= proj_cap &&
+                up_bytes <= proj_cap / 2 && wd.ffn_up.offset <= proj_cap - 2 * up_bytes &&
                 flm::q4nx::reorder_q4nx_up_gate_vblocks2(
                     proj_base + wd.ffn_up.offset, s_up->data, s_gate->data, up_bytes,
                     static_cast<int>(desc.D), static_cast<int>(desc.intermediate_size),
@@ -313,7 +314,8 @@ buffer<bf16> qwen2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
 {
     using namespace flm::q4nx;
     if (n <= 0) return buffer<bf16>();
-    if (static_cast<uint32_t>(current_context_length + n) > MAX_L) {
+    if (current_context_length < 0 ||
+        static_cast<uint64_t>(current_context_length) + static_cast<uint64_t>(n) > MAX_L) {
         throw std::runtime_error("qwen2_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     }
     auto& s = *this->aie2;

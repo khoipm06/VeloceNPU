@@ -132,6 +132,7 @@ inline void gemma_embedding::Impl::_aie2_ensure_rope_tables(int L)
 inline void gemma_embedding::Impl::_aie2_load_weights(Q4NX& q4nx)
 {
     auto& s = *this->aie2;
+    s.mapped_embedding.close();
     LOG_VERBOSE(1, "Loading embedding weights");
     bool emb_mapped = false;
     if (q4nx.has_tensor("embed_tokens.weight")) {
@@ -169,14 +170,16 @@ inline buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens)
 {
     using namespace flm::q4nx;
     auto& s = *this->aie2;
-    int L = static_cast<int>(tokens.size());
-    if (L <= 0) {
+    if (tokens.empty()) {
         this->final_tokens_buffer.memset((bf16)0.0f);
         return this->final_tokens_buffer;
     }
-    if (L > MAX_L) {
+    int L = 0;
+    if (tokens.size() > static_cast<size_t>(MAX_L)) {
         header_print("Error", "Sequence length is too long! Clamping to MAX_L.");
         L = MAX_L;
+    } else {
+        L = static_cast<int>(tokens.size());
     }
 
     s.runner->begin_prefill();

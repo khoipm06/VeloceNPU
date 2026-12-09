@@ -101,13 +101,32 @@ inline void lfm3_patchify_chw(const float* norm_chw,
     grid_w = width / patch_size;
     const int mh_blocks = grid_h / merge_size;
     const int mw_blocks = grid_w / merge_size;
-    num_soft_tokens = mh_blocks * mw_blocks;
+    const int64_t soft64 = static_cast<int64_t>(mh_blocks) * static_cast<int64_t>(mw_blocks);
+    if (soft64 <= 0 || soft64 > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("lfm3_patchify_chw: soft token count overflow");
+    }
+    num_soft_tokens = static_cast<int>(soft64);
 
     constexpr int C = 3;
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    if (static_cast<size_t>(patch_size) > max_sz / static_cast<size_t>(patch_size)) {
+        throw std::invalid_argument("lfm3_patchify_chw: patch area overflow");
+    }
     const size_t patch_area = static_cast<size_t>(patch_size) * static_cast<size_t>(patch_size);
+    if (static_cast<size_t>(temporal_patch_size) > max_sz / static_cast<size_t>(C) ||
+        static_cast<size_t>(C) * static_cast<size_t>(temporal_patch_size) > max_sz / patch_area) {
+        throw std::invalid_argument("lfm3_patchify_chw: patch dimension overflow");
+    }
     const size_t patch_dim = static_cast<size_t>(C) * static_cast<size_t>(temporal_patch_size) * patch_area;
+    if (static_cast<size_t>(grid_h) > max_sz / static_cast<size_t>(grid_w) ||
+        static_cast<size_t>(height) > max_sz / static_cast<size_t>(width)) {
+        throw std::invalid_argument("lfm3_patchify_chw: image grid overflow");
+    }
     const size_t n_patches = static_cast<size_t>(grid_h) * static_cast<size_t>(grid_w);
     const size_t hw = static_cast<size_t>(height) * static_cast<size_t>(width);
+    if (hw > max_sz / static_cast<size_t>(C) || n_patches > max_sz / patch_dim) {
+        throw std::invalid_argument("lfm3_patchify_chw: output buffer size overflow");
+    }
 
     out_patches.resize(n_patches * patch_dim);
     size_t p_idx = 0;

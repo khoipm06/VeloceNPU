@@ -1195,6 +1195,43 @@ int main() {
                    "split KV rejects 17 rows");
         check_true(!host_kv_layer_fits(1000, false, 64, 64, 0, 0, 0, 1024, 1),
                    "split KV rejects v_offset > buf_elems");
+        // Non-overlap bounds: K plane must not cross v_offset, and striped bands must not collide.
+        check_true(host_kv_layer_max_rows(20 * 256, false, 256, 256, 0, 0, 0, 4 * 256) == 4,
+                   "split KV caps K rows at v_offset / DK");
+        check_true(host_kv_layer_max_rows(4096, true, 128, 128, 256, 2048, 3072, 0) == 4,
+                   "striped KV caps rows at narrowest inter-plane gap");
+        check_true(host_kv_layer_max_rows(4096, true, 128, 128, 1024, 1024, 3072, 0) == 0,
+                   "striped KV rejects duplicate plane offsets");
+
+        // qmat::valid() must reject vblocks not dividing row_blocks / slice_rb or undersized slice_stride.
+        {
+            std::vector<uint8_t> small_buf(2 * QB_BYTES, 0);
+            qmat odd_vb2{small_buf.data(), 32, 512, true, 2, 0, 0};
+            check_true(!odd_vb2.valid(), "qmat::valid rejects rows=32 with vblocks=2");
+            std::vector<uint16_t> x512(512, 0), y32(32, 0);
+            matmul_vec_fused(y32.data(), odd_vb2, x512.data());
+            dequant_submatrix_bf16(y32.data(), odd_vb2, 0, 0, 32, 512);
+
+            qmat bad_slice_div{small_buf.data(), 96, 256, true, 1, 2, 2 * QB_BYTES};
+            check_true(!bad_slice_div.valid(), "qmat::valid rejects row_blocks not divisible by slice_rb");
+            qmat bad_slice_vb{small_buf.data(), 64, 256, true, 2, 1, QB_BYTES};
+            check_true(!bad_slice_vb.valid(), "qmat::valid rejects slice_rb not divisible by vblocks");
+            qmat bad_slice_stride{small_buf.data(), 64, 512, true, 2, 2, QB_BYTES};
+            check_true(!bad_slice_stride.valid(), "qmat::valid rejects undersized slice_stride");
+        }
+
+        // Signed int overflow guard on pos0 + n across all causal GQA host helpers,
+        // plus null/stride guards in dense_bf16_matmul.
+        {
+            const int near_max = std::numeric_limits<int>::max() - 1;
+            gqa_attention_host(dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0, 16, 32, 48);
+            gqa_attention_linear_host(dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 0);
+            gqa_attention_linear_host(dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 8);
+            gqa_attention_sliding_prefill_host(dummy, dummy, dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 8);
+            dense_bf16_matmul(nullptr, 4, dummy, 4, dummy, 4, 1, 4, 4);
+            dense_bf16_matmul(dummy, 2, dummy, 4, dummy, 4, 1, 4, 4);
+            check_true(true, "GQA pos0+n overflow and dense_bf16_matmul null/stride safely rejected");
+        }
     }
 
     if (host_has_avx512()) {

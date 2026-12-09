@@ -288,12 +288,15 @@ inline std::vector<TileJob> plan_gemm_tiles(
                 double best_cost = 0.0;
                 for (int oi = 0; oi < static_cast<int>(overlays.size()); ++oi) {
                     const auto& ov = overlays[oi];
-                    if (ov.M <= 0 || ov.K <= 0 || ov.N <= 0) {
+                    uint64_t est_bits = 0;
+                    std::memcpy(&est_bits, &ov.est_ms, sizeof(est_bits));
+                    const bool est_finite = ((est_bits >> 52) & 0x7FFull) != 0x7FFull;
+                    if (ov.M <= 0 || ov.K <= 0 || ov.N <= 0 || !est_finite || !(ov.est_ms > 0.0)) {
                         continue;
                     }
-                    const int k_iters = (k_blk + ov.K - 1) / ov.K;
-                    const int n_iters = (n_blk + ov.N - 1) / ov.N;
-                    const int m_iters = (strip_m + ov.M - 1) / ov.M;
+                    const int64_t k_iters = (static_cast<int64_t>(k_blk) + ov.K - 1) / ov.K;
+                    const int64_t n_iters = (static_cast<int64_t>(n_blk) + ov.N - 1) / ov.N;
+                    const int64_t m_iters = (static_cast<int64_t>(strip_m) + ov.M - 1) / ov.M;
                     const bool kn_padded = ((k_blk % ov.K) != 0) || ((n_blk % ov.N) != 0);
                     // Prefer exact non-padded tiles when estimated time is close (e.g. 1536 -> 3x512 vs 1x2048),
                     // while allowing padded large tiles to replace fragmented multi-dispatch 128x512x512 tilings.
@@ -309,19 +312,19 @@ inline std::vector<TileJob> plan_gemm_tiles(
                     return {};
                 }
                 const auto& ov = overlays[best_idx];
-                for (int dm = 0; dm < strip_m; dm += ov.M) {
-                    const int mv = std::min(ov.M, strip_m - dm);
-                    for (int dk = 0; dk < k_blk; dk += ov.K) {
-                        const int kv = std::min(ov.K, k_blk - dk);
-                        for (int dn = 0; dn < n_blk; dn += ov.N) {
-                            const int nv = std::min(ov.N, n_blk - dn);
+                for (int64_t dm = 0; dm < strip_m; dm += ov.M) {
+                    const int mv = static_cast<int>(std::min<int64_t>(ov.M, strip_m - dm));
+                    for (int64_t dk = 0; dk < k_blk; dk += ov.K) {
+                        const int kv = static_cast<int>(std::min<int64_t>(ov.K, k_blk - dk));
+                        for (int64_t dn = 0; dn < n_blk; dn += ov.N) {
+                            const int nv = static_cast<int>(std::min<int64_t>(ov.N, n_blk - dn));
                             strip_jobs.push_back(TileJob{
                                 best_idx,
-                                m0 + dm,
+                                static_cast<int>(m0 + dm),
                                 mv,
-                                k0 + dk,
+                                static_cast<int>(k0 + dk),
                                 kv,
-                                n0 + dn,
+                                static_cast<int>(n0 + dn),
                                 nv,
                                 ov.K,
                                 ov.N,
