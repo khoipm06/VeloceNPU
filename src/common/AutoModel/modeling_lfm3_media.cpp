@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,9 @@ flm::lfm3::AudioClipInput LFM3::preprocess_audio_pcm(const audio_data_t& audio) 
         throw ModelRequestError(400, false, "Expected mono audio after downmix", "invalid_request_error");
     }
 
+    if (audio.samples.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw ModelRequestError(400, false, "Audio input exceeds maximum supported sample count", "invalid_request_error");
+    }
     const int n_samples = static_cast<int>(audio.samples.size());
     const int padded_len = flm::lfm3::lfm3_audio_pad_length(n_samples, this->audio_n_fft, this->audio_hop_length);
     const int num_frames = flm::lfm3::lfm3_audio_num_frames(n_samples, this->audio_n_fft, this->audio_hop_length);
@@ -117,7 +121,7 @@ flm::lfm3::AudioClipInput LFM3::preprocess_audio_pcm(const audio_data_t& audio) 
     std::vector<float> padded(static_cast<size_t>(padded_len), 0.0f);
     std::copy(audio.samples.begin(), audio.samples.end(), padded.begin());
 
-    if (this->audio_window_.size() != static_cast<size_t>(this->audio_win_length)) {
+    if (this->audio_window_.size() != static_cast<size_t>(this->audio_n_fft)) {
         this->audio_window_ = audioproc::window_function_optimized(
             this->audio_win_length, "hann", /*periodic=*/true, this->audio_n_fft, /*center=*/true);
     }

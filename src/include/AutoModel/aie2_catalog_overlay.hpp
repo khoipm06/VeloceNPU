@@ -49,7 +49,8 @@ inline bool apply_aie2_catalog_overlay_doc(nlohmann::json& config,
     if (!overlay.is_object()) {
         throw std::runtime_error("AIE2 catalog overlay must be a JSON object");
     }
-    if (overlay.value("schema_version", 0) != 1) {
+    const auto ver_it = overlay.find("schema_version");
+    if (ver_it == overlay.end() || !ver_it->is_number_integer() || ver_it->get<int>() != 1) {
         throw std::runtime_error("AIE2 catalog overlay must use schema_version 1");
     }
 
@@ -108,6 +109,7 @@ inline bool apply_aie2_catalog_overlay_doc(nlohmann::json& config,
                 models[family] = nlohmann::json::object();
             }
             for (const auto& [size, entry] : sizes.items()) {
+                if (!entry.is_object()) continue;
                 if (!models[family].contains(size)) {
                     models[family][size] = entry;
                 }

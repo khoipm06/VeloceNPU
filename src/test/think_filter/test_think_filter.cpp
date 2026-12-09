@@ -264,6 +264,36 @@ void test_scoped_sigint_cancel() {
     }
 }
 
+void test_streambuf_edge_cases() {
+    // overflow(eof) must return not_eof(eof) per std::streambuf contract.
+    struct ExposedThinkBuf : public think_streambuf {
+        using think_streambuf::think_streambuf;
+        using think_streambuf::overflow;
+    };
+    {
+        std::ostringstream out;
+        ExposedThinkBuf buf(out, false, false);
+        check_true(buf.overflow(std::char_traits<char>::eof()) != std::char_traits<char>::eof(),
+                   "overflow_eof_returns_not_eof");
+    }
+
+    // Destructor must swallow stream exceptions rather than calling std::terminate.
+    struct ThrowingBuf : public std::streambuf {
+        int sync() override { throw std::runtime_error("simulated flush failure"); }
+        int_type overflow(int_type) override { throw std::runtime_error("simulated write failure"); }
+    };
+    {
+        ThrowingBuf tbuf;
+        std::ostream tos(&tbuf);
+        tos.exceptions(std::ios::badbit | std::ios::failbit);
+        {
+            cli_think_filter filter(tos, "<think>", "</think>", true, true);
+            (void)filter;
+        }
+        check_true(true, "think_streambuf_dtor_noexcept_on_throwing_stream");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -278,6 +308,7 @@ int main() {
     test_ansi_color_policy();
     test_chat_format_prefill_integration();
     test_scoped_sigint_cancel();
+    test_streambuf_edge_cases();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test(s) failed\n";

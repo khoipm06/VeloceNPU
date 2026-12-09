@@ -1069,6 +1069,33 @@ void test_aie2_overlay_manifests_and_edge_cases() {
     TEST_REQUIRE(non_obj_family["models"]["aie2-only"].is_object());
     TEST_REQUIRE(non_obj_family["models"]["aie2-only"]["2b"].at("name") == "AIE2-Only");
 
+    // Non-integer schema_version must throw std::runtime_error (not nlohmann::json::type_error),
+    // and non-object overlay model entries must be ignored safely.
+    {
+        nlohmann::json base_doc = {
+            {"model_path", "models"},
+            {"models", nlohmann::json::object()}
+        };
+        nlohmann::json str_ver = {{"schema_version", "1"}};
+        bool caught_runtime = false;
+        bool caught_json = false;
+        try {
+            (void)flm::aie2_catalog::apply_aie2_catalog_overlay_doc(base_doc, str_ver);
+        } catch (const nlohmann::json::exception&) {
+            caught_json = true;
+        } catch (const std::runtime_error&) {
+            caught_runtime = true;
+        }
+        TEST_REQUIRE(caught_runtime && !caught_json);
+
+        nlohmann::json bad_entry_ov = {
+            {"schema_version", 1},
+            {"models", {{"badfam", {{"1b", "not-an-object"}}}}}
+        };
+        TEST_REQUIRE(flm::aie2_catalog::apply_aie2_catalog_overlay_doc(base_doc, bad_entry_ov));
+        TEST_REQUIRE(!base_doc["models"]["badfam"].contains("1b"));
+    }
+
     // Temp-dir sibling file loading for both model_list_aie2.json and model_info_aie2.json.
     const auto tmp_dir = std::filesystem::temp_directory_path() / "flm_test_aie2_overlay_dir";
     std::filesystem::create_directories(tmp_dir);

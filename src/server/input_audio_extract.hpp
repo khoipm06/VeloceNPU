@@ -16,7 +16,7 @@ template <class JsonT, class AudioSeqT>
 inline bool extract_input_audio_base64(const JsonT& content_item,
                                        AudioSeqT& merged_audio,
                                        std::string& error_out) {
-    if (!content_item.contains("input_audio") || !content_item["input_audio"].is_object()) {
+    if (!content_item.is_object() || !content_item.contains("input_audio") || !content_item["input_audio"].is_object()) {
         error_out = "'input_audio' must be an object";
         return false;
     }

@@ -117,11 +117,14 @@ void LFM3::configure_multimodal(const json& model_info) {
             this->vision_temporal_patch_size = cfg_get<int>(ip, "temporal_patch_size", this->vision_temporal_patch_size);
             this->vision_merge_size = cfg_get<int>(ip, "merge_size", this->vision_merge_size);
             this->vision_rescale_factor = cfg_get<float>(ip, "rescale_factor", this->vision_rescale_factor);
-            if (ip.contains("image_mean") && ip["image_mean"].is_array() && !ip["image_mean"].empty()) {
+            if (ip.contains("image_mean") && ip["image_mean"].is_array() && !ip["image_mean"].empty() &&
+                ip["image_mean"][0].is_number()) {
                 this->vision_image_mean = ip["image_mean"][0].get<float>();
             }
-            if (ip.contains("image_std") && ip["image_std"].is_array() && !ip["image_std"].empty()) {
-                this->vision_image_std = ip["image_std"][0].get<float>();
+            if (ip.contains("image_std") && ip["image_std"].is_array() && !ip["image_std"].empty() &&
+                ip["image_std"][0].is_number()) {
+                const float s = ip["image_std"][0].get<float>();
+                if (s > 0.0f) this->vision_image_std = s;
             }
             if (ip.contains("size") && ip["size"].is_object()) {
                 const auto& sz = ip["size"];

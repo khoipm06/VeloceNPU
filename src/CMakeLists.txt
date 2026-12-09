@@ -13,6 +13,28 @@ if(NOT DEFINED NPU_VERSION)
     message(FATAL_ERROR "NPU_VERSION must be specified externally. Use -DNPU_VERSION=<version> when running cmake.")
 endif()
 
+# Track CMakePresets.json version bumps so reused build trees do not silently
+# retain a stale cached FLM_VERSION after upstream merges.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/CMakePresets.json" _flm_presets_json)
+    string(JSON _flm_preset_ver ERROR_VARIABLE _flm_preset_ver_err
+        GET "${_flm_presets_json}" "configurePresets" 0 "cacheVariables" "FLM_VERSION")
+    if(NOT _flm_preset_ver_err AND _flm_preset_ver)
+        if(DEFINED _FLM_LAST_PRESET_VERSION
+           AND FLM_VERSION STREQUAL _FLM_LAST_PRESET_VERSION
+           AND NOT _flm_preset_ver STREQUAL _FLM_LAST_PRESET_VERSION)
+            message(STATUS "Updating cached FLM_VERSION ${FLM_VERSION} -> ${_flm_preset_ver} from CMakePresets.json")
+            set(FLM_VERSION "${_flm_preset_ver}" CACHE STRING "FLM version" FORCE)
+        elseif(FLM_VERSION VERSION_LESS _flm_preset_ver)
+            message(WARNING "Cached FLM_VERSION (${FLM_VERSION}) is older than CMakePresets.json (${_flm_preset_ver}); re-configure with --preset or -DFLM_VERSION=${_flm_preset_ver}.")
+        endif()
+        set(_FLM_LAST_PRESET_VERSION "${_flm_preset_ver}" CACHE INTERNAL
+            "Last FLM_VERSION observed in CMakePresets.json")
+    endif()
+endif()
+
 # Set build type to Release
 set(CMAKE_BUILD_TYPE Release)
 
