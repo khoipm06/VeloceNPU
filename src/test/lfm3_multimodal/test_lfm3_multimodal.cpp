@@ -1618,6 +1618,27 @@ void test_converter_and_media_hardening() {
         REQUIRE(dst.size() == kQ4nxBlockBytes);
         quantize_matrix_q4nx(extreme.data(), 32, 256, false, dst);
         REQUIRE(dst.size() == kQ4nxBlockBytes);
+        // Q4_1 quantization of +/-FLT_MAX (FP32 and BF16) must keep every dequantized value finite.
+        {
+            flm::q4nx::qmat qw{dst.data(), 32, 256, false, 1, 0, 0};
+            std::vector<uint16_t> deq(32 * 256, 0);
+            flm::q4nx::dequant_submatrix_bf16(deq.data(), qw, 0, 0, 32, 256, 256);
+            for (uint16_t b : deq) {
+                REQUIRE((b & 0x7F80u) != 0x7F80u);
+            }
+            std::vector<uint16_t> extreme_bf(32 * 256, 0);
+            extreme_bf[0] = 0x7FC0u; // NaN
+            extreme_bf[1] = 0x7F80u; // +Inf
+            extreme_bf[2] = 0xFF80u; // -Inf
+            extreme_bf[3] = 0x7F7Fu; // max finite BF16
+            extreme_bf[4] = 0xFF7Fu; // -max finite BF16
+            quantize_bf16_matrix_q4nx(extreme_bf.data(), 32, 256, false, dst);
+            flm::q4nx::qmat qw_bf{dst.data(), 32, 256, false, 1, 0, 0};
+            flm::q4nx::dequant_submatrix_bf16(deq.data(), qw_bf, 0, 0, 32, 256, 256);
+            for (uint16_t b : deq) {
+                REQUIRE((b & 0x7F80u) != 0x7F80u);
+            }
+        }
 
         bool threw = false;
         try {
@@ -1664,6 +1685,32 @@ void test_converter_and_media_hardening() {
         for (const auto& entry : fs::directory_iterator(tmp_dir)) {
             REQUIRE(entry.path().filename().string().find(".tmp.") == std::string::npos);
         }
+
+        // Float/negative shape dimensions and negative data_offsets must be rejected cleanly with std::runtime_error.
+        for (const nlohmann::json& bad_hdr : {
+                 nlohmann::json{{"model.embed_tokens.weight", {{"dtype", "BF16"}, {"shape", {32.5, 256}}, {"data_offsets", {0, 32 * 256 * 2}}}}},
+                 nlohmann::json{{"model.embed_tokens.weight", {{"dtype", "BF16"}, {"shape", {-1, 256}}, {"data_offsets", {0, 32 * 256 * 2}}}}},
+                 nlohmann::json{{"model.embed_tokens.weight", {{"dtype", "BF16"}, {"shape", {32, 256}}, {"data_offsets", {-8, 16}}}}},
+                 nlohmann::json{{"model.embed_tokens.weight", {{"dtype", 42}, {"shape", {32, 256}}, {"data_offsets", {0, 32 * 256 * 2}}}}},
+             }) {
+            const std::string bh = bad_hdr.dump();
+            const uint64_t blen = bh.size();
+            {
+                std::ofstream ofs(in_st, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(&blen), sizeof(blen));
+                ofs.write(bh.data(), static_cast<std::streamsize>(blen));
+                std::vector<char> pad(32 * 256 * 2, 0);
+                ofs.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            }
+            bool bad_threw = false;
+            try {
+                (void)convert_safetensors_to_q4nx(in_st.string(), out_q4.string());
+            } catch (const std::runtime_error&) {
+                bad_threw = true;
+            }
+            REQUIRE(bad_threw);
+            REQUIRE(!fs::exists(out_q4));
+        }
         fs::remove_all(tmp_dir, ec);
     }
 
@@ -1681,6 +1728,15 @@ void test_converter_and_media_hardening() {
         bool threw = false;
         try {
             lfm3_patchify_chw(dummy_img, 64, 64, 65536, 65536, 2, patches, gh, gw, ntok);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        // Overflow in mh_blocks * mw_blocks (soft token count) must throw std::invalid_argument.
+        threw = false;
+        try {
+            lfm3_patchify_chw(dummy_img, 1048576, 1048576, 1, 1, 1, patches, gh, gw, ntok);
         } catch (const std::invalid_argument&) {
             threw = true;
         }

@@ -1088,6 +1088,16 @@ void test_aie2_overlay_manifests_and_edge_cases() {
         }
         TEST_REQUIRE(caught_runtime && !caught_json);
 
+        // 64-bit integer whose low 32 bits equal 1 (2^32 + 1) must not truncate to schema_version 1.
+        nlohmann::json trunc_ver = {{"schema_version", 4294967297ULL}};
+        bool caught_trunc = false;
+        try {
+            (void)flm::aie2_catalog::apply_aie2_catalog_overlay_doc(base_doc, trunc_ver);
+        } catch (const std::runtime_error&) {
+            caught_trunc = true;
+        }
+        TEST_REQUIRE(caught_trunc);
+
         nlohmann::json bad_entry_ov = {
             {"schema_version", 1},
             {"models", {{"badfam", {{"1b", "not-an-object"}}}}}
