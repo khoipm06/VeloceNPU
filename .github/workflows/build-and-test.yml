@@ -429,9 +429,11 @@ jobs:
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
       && needs.changes.outputs.devkit-full-refresh != 'true'
-      && (github.event_name == 'schedule'
-          || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-          || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')) }}
+      && (((github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true')
+           && (github.event_name == 'schedule'
+               || (github.event_name == 'push' && github.ref == 'refs/heads/main')))
+          || (github.event_name != 'schedule'
+              && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,'))) }}
     permissions:
       contents: read
       packages: read
@@ -470,15 +472,21 @@ jobs:
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
       && needs.changes.outputs.devkit-full-refresh != 'true'
-      && (github.event_name == 'schedule'
-          || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-          || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')) }}
+      && (((github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true')
+           && (github.event_name == 'schedule'
+               || (github.event_name == 'push' && github.ref == 'refs/heads/main')))
+          || (github.event_name != 'schedule'
+              && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,'))) }}
     permissions:
       contents: read
       packages: read
     uses: ./.github/workflows/devkit-xclbins.yml
     with:
-      mode: ${{ github.event_name == 'schedule' && 'all' || 'assigned' }}
+      mode: >-
+        ${{ github.event_name == 'schedule' && 'all'
+        || (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true' || github.event_name != 'push') && 'assigned'
+        || 'changed' }}
+      base: ${{ github.event_name == 'push' && github.ref_type == 'branch' && github.event.before || '' }}
       head: ${{ github.sha }}
 
   # ── Dev-kit staging ──────────────────────────────────────────────────────
