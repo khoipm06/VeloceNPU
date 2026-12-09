@@ -240,7 +240,8 @@ inline bool patch_q4mv_insts(const std::vector<uint32_t>& tpl_words,
                               static_cast<uint32_t>(kQ4MvBlockWords);
         const auto& ys = table.y_slots[s];
         const auto& ws = table.w_slots[s];
-        if (ys.off2_idx >= out_words.size() || ws.off2_idx >= out_words.size()) {
+        if (ys.len_idx >= out_words.size() || ys.off1_idx >= out_words.size() || ys.off2_idx >= out_words.size() ||
+            ws.len_idx >= out_words.size() || ws.off1_idx >= out_words.size() || ws.off2_idx >= out_words.size()) {
             return false;
         }
         out_words[ys.len_idx] = ylen;
@@ -307,6 +308,13 @@ inline void update_q4mv_x_stream_groups(int32_t* x_words_out, int N) noexcept {
     }
 }
 
+/// \brief Bitwise IEEE-754 finiteness check immune to `-ffast-math` / `-ffinite-math-only`.
+inline bool q4mv_is_finite_f64(double x) noexcept {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return ((bits >> 52) & 0x7FFull) != 0x7FFull;
+}
+
 /// \brief Compute the number of output rows assigned to the NPU for hybrid CPU+NPU `L = 1` decode.
 ///
 /// Returns `0` when the projection is below `min_mb` or incompatible with the NPU kernel.
@@ -322,27 +330,32 @@ inline int compute_hybrid_npu_rows(int total_rows,
                                    int max_npu_rows = kQ4MvMaxChunkRows) noexcept {
     if (total_rows < kQ4MvMinN || K < kQ4MvColUnit || K > kQ4MvMaxK ||
         (K % kQ4MvColUnit) != 0 || (total_rows % kQ4MvRowGroup) != 0 ||
+        !q4mv_is_finite_f64(npu_ratio) || !q4mv_is_finite_f64(min_mb) ||
         npu_ratio <= 0.0) {
         return 0;
     }
-    if (row_align < kQ4MvRowGroup) {
-        row_align = kQ4MvRowGroup;
+    int64_t align = std::max<int64_t>(row_align, kQ4MvRowGroup);
+    if ((align % kQ4MvRowGroup) != 0) {
+        align = ((align + kQ4MvRowGroup - 1) / kQ4MvRowGroup) * kQ4MvRowGroup;
     }
-    if ((row_align % kQ4MvRowGroup) != 0) {
-        row_align = ((row_align + kQ4MvRowGroup - 1) / kQ4MvRowGroup) * kQ4MvRowGroup;
+    if (align > static_cast<int64_t>(total_rows)) {
+        return 0;
     }
+    const int align_i = static_cast<int>(align);
     const double total_mb = static_cast<double>(q4mv_weight_bytes(total_rows, K)) / (1024.0 * 1024.0);
     if (total_mb < min_mb) {
         return 0;
     }
-    const int min_valid = ((kQ4MvMinN + row_align - 1) / row_align) * row_align;
-    const int max_valid = (total_rows / row_align) * row_align;
-    if (max_valid < min_valid) {
+    const int64_t min_valid_64 = ((static_cast<int64_t>(kQ4MvMinN) + align - 1) / align) * align;
+    const int64_t max_valid_64 = (static_cast<int64_t>(total_rows) / align) * align;
+    if (max_valid_64 < min_valid_64) {
         return 0;
     }
+    const int min_valid = static_cast<int>(min_valid_64);
+    const int max_valid = static_cast<int>(max_valid_64);
     int effective_max = max_valid;
     if (max_npu_rows > 0 && max_npu_rows < effective_max) {
-        effective_max = (max_npu_rows / row_align) * row_align;
+        effective_max = (max_npu_rows / align_i) * align_i;
         if (effective_max < min_valid) {
             return 0;
         }
@@ -355,26 +368,27 @@ inline int compute_hybrid_npu_rows(int total_rows,
         return (max_valid == total_rows) ? total_rows : effective_max;
     }
 
-    const int snap = (row_align == kQ4MvRowGroup && total_rows >= 2 * kQ4MvMinN) ? kQ4MvMinN : row_align;
-    const int target = static_cast<int>(std::llround(static_cast<double>(total_rows) * npu_ratio));
-    int npu_rows = ((target + snap / 2) / snap) * snap;
-    if (npu_rows < min_valid) {
-        npu_rows = min_valid;
+    const int snap = (align_i == kQ4MvRowGroup && total_rows >= 2 * kQ4MvMinN) ? kQ4MvMinN : align_i;
+    const int64_t target = std::llround(static_cast<double>(total_rows) * npu_ratio);
+    int64_t npu_rows_64 = ((target + snap / 2) / snap) * snap;
+    if (npu_rows_64 < min_valid) {
+        npu_rows_64 = min_valid;
     }
     // Keep at least one alignment unit on CPU in hybrid mode when the matrix is larger than min_valid.
-    if (npu_rows >= total_rows && total_rows - row_align >= min_valid) {
-        npu_rows = ((total_rows - row_align) / snap) * snap;
-        if (npu_rows < min_valid) {
-            npu_rows = min_valid;
+    if (npu_rows_64 >= total_rows && total_rows - align_i >= min_valid) {
+        npu_rows_64 = ((total_rows - align_i) / snap) * snap;
+        if (npu_rows_64 < min_valid) {
+            npu_rows_64 = min_valid;
         }
     }
-    if (npu_rows > effective_max) {
-        npu_rows = (effective_max / snap) * snap;
-        if (npu_rows < min_valid) {
-            npu_rows = effective_max;
+    if (npu_rows_64 > effective_max) {
+        npu_rows_64 = (effective_max / snap) * snap;
+        if (npu_rows_64 < min_valid) {
+            npu_rows_64 = effective_max;
         }
     }
-    return (npu_rows >= kQ4MvMinN && (npu_rows % row_align) == 0) ? npu_rows : 0;
+    const int npu_rows = static_cast<int>(npu_rows_64);
+    return (npu_rows >= kQ4MvMinN && (npu_rows % align_i) == 0) ? npu_rows : 0;
 }
 
 /// \brief Persistent `host_only` XRT weight buffer handle (CPU-safe stub when XRT is disabled).
@@ -586,7 +600,7 @@ public:
     Q4MvWeightBo alloc_weight_bo(size_t bytes) {
         Q4MvWeightBo out;
         std::lock_guard<std::mutex> lock(mtx_);
-        if (!ready_ || !device_ || bytes == 0) {
+        if (!ready_ || !device_ || bytes == 0 || bytes > std::numeric_limits<size_t>::max() - 63ull) {
             return out;
         }
         // Round up to 64-byte DMA alignment.
@@ -862,8 +876,8 @@ private:
         y_map_ = nullptr;
         tpl_words_.clear();
         patch_table_ = Q4MvPatchTable{};
-        instr_cache_.clear();
         run_ = xrt::run{};
+        instr_cache_.clear();
         x_bo_ = xrt::bo{};
         y_bo_ = xrt::bo{};
         kernel_ = xrt::kernel{};
@@ -874,15 +888,16 @@ private:
     xrt::device* device_ = nullptr;
     xrt::hw_context hw_ctx_;
     xrt::kernel kernel_;
-    xrt::run run_;
     xrt::bo x_bo_;
     xrt::bo y_bo_;
+    std::unordered_map<InstrKey, xrt::bo, InstrKeyHash> instr_cache_;
+    // Declared after BOs and instr_cache_ so run_ is destroyed before the BOs it references.
+    xrt::run run_;
     int32_t* x_map_ = nullptr;
     float* y_map_ = nullptr;
     uint32_t ninstr_ = 0;
     std::vector<uint32_t> tpl_words_;
     Q4MvPatchTable patch_table_;
-    std::unordered_map<InstrKey, xrt::bo, InstrKeyHash> instr_cache_;
 #else
     template <typename DeviceT>
     bool init(DeviceT*, const std::string&, bool = false) {

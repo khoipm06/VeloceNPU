@@ -505,6 +505,32 @@ int main() {
     test_shipped_overlay_and_patch_table();
     test_shape_and_chunk_planners();
     test_pack_x_header_and_hybrid_planner();
+
+    // Regressions: non-finite hybrid inputs, near-INT_MAX row_align, and malformed patch slot indices.
+    {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double pinf = std::numeric_limits<double>::infinity();
+        EXPECT_TRUE(compute_hybrid_npu_rows(7680, 2048, qnan, 6.0) == 0,
+                    "compute_hybrid_npu_rows must return 0 on NaN npu_ratio");
+        EXPECT_TRUE(compute_hybrid_npu_rows(7680, 2048, 0.42, qnan) == 0,
+                    "compute_hybrid_npu_rows must return 0 on NaN min_mb");
+        EXPECT_TRUE(compute_hybrid_npu_rows(7680, 2048, pinf, 6.0) == 0,
+                    "compute_hybrid_npu_rows must return 0 on +Inf npu_ratio");
+        EXPECT_TRUE(compute_hybrid_npu_rows(7680, 2048, 0.42, 6.0, std::numeric_limits<int>::max() - 10) == 0,
+                    "compute_hybrid_npu_rows must handle near-INT_MAX row_align without overflow");
+
+        // Malformed patch table where off2_idx is in-bounds but len_idx/off1_idx are out-of-bounds.
+        Q4MvPatchTable bad_tbl{};
+        bad_tbl.valid = true;
+        for (int s = 0; s < kQ4MvStreams; ++s) {
+            bad_tbl.y_slots[s] = {100, 1, 2};
+            bad_tbl.w_slots[s] = {3, 100, 5};
+        }
+        std::vector<uint32_t> tpl(16, 0);
+        std::vector<uint32_t> out;
+        EXPECT_TRUE(!patch_q4mv_insts(tpl, bad_tbl, 448, 256, 0, 0, out),
+                    "patch_q4mv_insts must reject out-of-bounds len_idx/off1_idx");
+    }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();
 #else
