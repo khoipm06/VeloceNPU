@@ -235,13 +235,13 @@ void llama_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
             auto load_q = [&](weight_desc_t& w, int cols) -> bool {
                 const auto* s = reader.view(w.format_name(li));
                 const size_t want = w.get_size();
-                if (!s || s->byte_size != want || w.offset + want > proj_cap) return false;
+                if (!s || s->byte_size != want || want > proj_cap || w.offset > proj_cap - want) return false;
                 return flm::q4nx::reorder_q4nx_vblocks2(proj_base + w.offset, s->data, want, cols);
             };
             auto load_bf16 = [&](weight_desc_t& w) -> bool {
                 const auto* s = reader.view(w.format_name(li));
                 const size_t want = w.get_size();
-                if (!s || s->dtype != "BF16" || s->byte_size != want || w.offset + want > rms_cap) return false;
+                if (!s || s->dtype != "BF16" || s->byte_size != want || want > rms_cap || w.offset > rms_cap - want) return false;
                 std::memcpy(rms_base + w.offset, s->data, want);
                 return true;
             };

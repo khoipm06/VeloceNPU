@@ -525,10 +525,17 @@ buffer<bf16> gemma_text_npu::Impl::_aie2_prefill(std::vector<int>& ids)
 buffer<bf16> gemma_text_npu::Impl::_aie2_get_k_cache(int layer_idx, int idx)
 {
     buffer<bf16> k_cache(DK);
+    if (layer_idx < 0 || static_cast<uint32_t>(layer_idx) >= num_hidden_layers ||
+        idx < 0 || static_cast<uint32_t>(idx) >= this->MAX_L ||
+        static_cast<size_t>(layer_idx) >= this->kv_caches.size()) {
+        k_cache.memset((bf16)0.0f);
+        return k_cache;
+    }
     if (is_sliding_window(layer_idx)) {
         if (idx < this->current_context_length - SLIDING_WINDOW) {
             header_print("warning", "Out of sliding window range!");
             k_cache.memset((bf16)0.0f);
+            return k_cache;
         }
         bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
         const size_t read_ptr = static_cast<size_t>(idx % SLIDING_WINDOW);
@@ -545,10 +552,17 @@ buffer<bf16> gemma_text_npu::Impl::_aie2_get_k_cache(int layer_idx, int idx)
 buffer<bf16> gemma_text_npu::Impl::_aie2_get_v_cache(int layer_idx, int idx)
 {
     buffer<bf16> v_cache(DV);
+    if (layer_idx < 0 || static_cast<uint32_t>(layer_idx) >= num_hidden_layers ||
+        idx < 0 || static_cast<uint32_t>(idx) >= this->MAX_L ||
+        static_cast<size_t>(layer_idx) >= this->kv_caches.size()) {
+        v_cache.memset((bf16)0.0f);
+        return v_cache;
+    }
     if (is_sliding_window(layer_idx)) {
         if (idx < this->current_context_length - SLIDING_WINDOW) {
             header_print("warning", "Out of sliding window range!");
             v_cache.memset((bf16)0.0f);
+            return v_cache;
         }
         bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
         const size_t read_ptr = static_cast<size_t>(idx % SLIDING_WINDOW);
@@ -683,6 +697,7 @@ int gemma_text_npu::Impl::_aie2_restore()
 
 void gemma_text_npu::Impl::_aie2_update_max_length(uint32_t MAX_L)
 {
+    if (MAX_L <= this->MAX_L || this->kv_caches.empty()) return;
     this->MAX_L = MAX_L;
     const size_t kv_cache_size = static_cast<size_t>(MAX_L) * DK * 2;
     const size_t old_v_off = this->V_offset;

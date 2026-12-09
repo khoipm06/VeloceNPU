@@ -156,7 +156,7 @@ void lfm3_npu::Impl::aie2_state::ffn_block(Impl& self, uint32_t layer, const lfm
         linear_proj(self, a.data(), I, w.w1, h, D, n, "w1");
         linear_proj(self, b.data(), I, w.w3, h, D, n, "w3");
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
-        for (long i = 0; i < static_cast<long>(n) * I; i++) {
+        for (int64_t i = 0; i < static_cast<int64_t>(n) * I; i++) {
             const uint16_t s = f2bf(siluf(bf2f(a[i])));
             a[i] = f2bf(bf2f(s) * bf2f(b[i]));
         }
@@ -387,7 +387,7 @@ void lfm3_npu::Impl::aie2_state::host_layer(Impl& self, uint32_t li, uint16_t* x
 buffer<bf16> lfm3_npu::Impl::aie2_state::run_embeds(Impl& self, const uint16_t* embeds, int n, bool want_logits) {
     if (!self.weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
     if (n <= 0) throw std::runtime_error("lfm3_npu: empty run_embeds");
-    if (static_cast<uint32_t>(self.ctx + n) > self.MAX_L) {
+    if (self.ctx < 0 || static_cast<uint64_t>(self.ctx) + static_cast<uint64_t>(n) > self.MAX_L) {
         throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(self.MAX_L) + ")");
     }
     self.ensure_conv_host();
@@ -562,7 +562,7 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
         const int cbs = D / QB_COLS;
         const size_t rbs = this->desc.vocab_size / QB_ROWS;
         #pragma omp parallel for num_threads(host_threads()) schedule(static)
-        for (long rpair = 0; rpair < static_cast<long>(rbs / 2); rpair++) {
+        for (int64_t rpair = 0; rpair < static_cast<int64_t>(rbs / 2); rpair++) {
             const size_t r = static_cast<size_t>(rpair) * 2;
             uint8_t* dst_pair = st.lm_head_bo.ptr + static_cast<size_t>(rpair) * static_cast<size_t>(cbs) * 2 * QB_BYTES;
             for (int c = 0; c < cbs; c++) {
@@ -737,10 +737,12 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     }
     this->weights_loaded = true;
     if (this->decode_npu) this->build_decode_weights();
+    this->clear_context();
 }
 
 buffer<bf16> lfm3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) {
     if (!this->weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
+    if (!ids || n <= 0) throw std::runtime_error("lfm3_npu: empty run");
     auto& scratch = this->aie2->scratch;
     const int D = this->desc.D;
     this->_aie2_prefetch_embed_tokens(ids, static_cast<size_t>(n));

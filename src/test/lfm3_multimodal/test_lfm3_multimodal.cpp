@@ -1454,6 +1454,100 @@ void test_media_preprocessing() {
     std::cout << "  media preprocessing (smart_resize, patchify, audio mel, token expand, content hash) ok\n";
 }
 
+void test_multimodal_encoder_bounds_and_safety() {
+    using namespace flm::lfm3;
+
+    // 1. FlexWeight::set_q4nx must validate dims & byte count BEFORE reading blocks,
+    //    and preserve prior valid state on failure (strong exception safety).
+    {
+        FlexWeight fw;
+        fw.set_bf16(2, 2, {0x3F80u, 0x3F80u, 0x3F80u, 0x3F80u});
+        bool threw = false;
+        try {
+            // Severely truncated buffer (16 bytes vs 5120 bytes required for 32x256).
+            // Before fix, detect_q4_signed() read 5120 bytes past heap buffer end!
+            fw.set_q4nx(32, 256, std::vector<uint8_t>(16, 0xAB), true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+        REQUIRE(!fw.is_q4nx && fw.rows == 2 && fw.cols == 2 && fw.bf16_storage.size() == 4);
+
+        threw = false;
+        try {
+            fw.set_q4nx(-32, 256, std::vector<uint8_t>(5120, 0), true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        threw = false;
+        try {
+            fw.set_bf16(-2, -2, {1, 2, 3, 4});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    // 2. Vision encoder must reject spatial_merge_size <= 0 and overflowing grid_h * grid_w cleanly.
+    {
+        Lfm3VisionEncoder vis;
+        vis.loaded = true;
+        vis.cfg.spatial_merge_size = 0;
+        VisionImageInput img;
+        img.grid_h = 2;
+        img.grid_w = 2;
+        bool threw = false;
+        try {
+            (void)vis.encode_image(img, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        vis.cfg.spatial_merge_size = 2;
+        img.grid_h = 65536;
+        img.grid_w = 65536;
+        img.patches.clear();
+        threw = false;
+        try {
+            (void)vis.encode_image(img, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+
+        uint16_t dummy[4] = {0x3F80u, 0, 0, 0};
+        layer_norm_vec(dummy, dummy, dummy, nullptr, 0, 1e-5f);
+        REQUIRE(dummy[0] == 0x3F80u);
+    }
+
+    // 3. Audio encoder causal_swa_gqa must reject nh < nkv instead of dividing by zero;
+    //    run_downsampler must reject M0 % 8 != 0 instead of OOB projection reads.
+    {
+        uint16_t dummy[8] = {};
+        Lfm3AudioEncoder::causal_swa_gqa(dummy, dummy, dummy, dummy, 1, 2, 4, 4, 8);
+        Lfm3AudioEncoder aud;
+        aud.loaded = true;
+        aud.cfg.num_mel_bins = 10;
+        aud.cfg.conv_channels = 4;
+        aud.cfg.hidden_size = 8;
+        aud.ds_lin_out_w.rows = 8;
+        aud.ds_lin_out_w.cols = 4; // (10/8)*4 = 4 != ((10+7)/8)*4 = 8
+        bool threw = false;
+        try {
+            std::vector<float> mel(10 * 8, 0.0f);
+            (void)aud.run_downsampler(mel.data(), 10, 8, {}, {});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        REQUIRE(threw);
+    }
+
+    std::cout << "  multimodal encoder bounds & strong exception safety ok\n";
+}
+
 void test_input_audio_extract() {
     using ojson = nlohmann::ordered_json;
     std::vector<ojson> merged;
@@ -1494,6 +1588,7 @@ int main() {
     test_payload_mirror_identical();
     test_vision_encoder_vs_fp32_oracle();
     test_audio_encoder_vs_fp32_oracle();
+    test_multimodal_encoder_bounds_and_safety();
     test_media_preprocessing();
     test_input_audio_extract();
     std::cout << "All LFM3 multimodal tests passed!\n";

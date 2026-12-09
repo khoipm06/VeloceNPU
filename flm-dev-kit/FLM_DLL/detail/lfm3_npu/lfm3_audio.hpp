@@ -91,10 +91,16 @@ public:
         if (lfm_cfg.value("block_auto_adjust_ff_dim", false)) {
             const double mult = lfm_cfg.value("block_ffn_dim_multiplier", 1.0);
             const int multiple_of = lfm_cfg.value("block_multiple_of", 256);
-            int ff = static_cast<int>(2 * raw / 3);
-            ff = static_cast<int>(mult * ff);
-            ff = multiple_of * ((ff + multiple_of - 1) / multiple_of);
-            return ff;
+            if (raw <= 0 || multiple_of <= 0 || !(mult > 0.0)) {
+                throw std::runtime_error("lfm3_audio: invalid FFN auto-adjust parameters");
+            }
+            int64_t ff = (2ll * raw) / 3ll;
+            ff = static_cast<int64_t>(mult * static_cast<double>(ff));
+            ff = static_cast<int64_t>(multiple_of) * ((ff + multiple_of - 1) / multiple_of);
+            if (ff <= 0 || ff > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("lfm3_audio: computed FFN dimension out of range");
+            }
+            return static_cast<int>(ff);
         }
         return raw;
     }
@@ -241,12 +247,20 @@ public:
                                           const Bf16LinearFn& bf16_fn) const {
         using namespace flm::q4nx;
         const int C = cfg.conv_channels;
-        const int M1 = (M0 + 1) / 2;
-        const int T1 = (T0 + 1) / 2;
+        if (!mel || M0 <= 0 || T0 <= 0 || C <= 0 || (M0 % 8) != 0) {
+            throw std::runtime_error("lfm3_audio: invalid downsampler input shape (M0 must be a positive multiple of 8)");
+        }
+        const int M1 = static_cast<int>((static_cast<int64_t>(M0) + 1) / 2);
+        const int T1 = static_cast<int>((static_cast<int64_t>(T0) + 1) / 2);
         const int M2 = (M1 + 1) / 2;
         const int T2 = (T1 + 1) / 2;
         const int M3 = (M2 + 1) / 2;
         const int T3 = (T2 + 1) / 2;
+        const int64_t flat_dim64 = static_cast<int64_t>(C) * static_cast<int64_t>(M3);
+        if (flat_dim64 <= 0 || flat_dim64 > std::numeric_limits<int>::max() ||
+            static_cast<int>(flat_dim64) != ds_lin_out_w.cols) {
+            throw std::runtime_error("lfm3_audio: downsampler output dimension mismatch against ds_lin_out_w");
+        }
 
         // Stage 1: conv_in(1 -> C, k=3, s=2, p=1) + SiLU -> layout [M1, T1, C] BF16
         // Convert input mel to BF16 first (matching HF `input_features.to(conv_in.weight.dtype)`).
@@ -344,6 +358,10 @@ public:
     static void causal_swa_gqa(uint16_t* out, const uint16_t* q, const uint16_t* k, const uint16_t* v,
                                int T, int nh, int nkv, int DH, int sliding_window) {
         using namespace flm::q4nx;
+        if (!out || !q || !k || !v || T <= 0 || nh <= 0 || nkv <= 0 || DH <= 0 ||
+            nh < nkv || (nh % nkv) != 0) {
+            return;
+        }
         const int DQ = nh * DH;
         const int DK = nkv * DH;
         const int rep = nh / nkv;
@@ -396,15 +414,23 @@ public:
         if (!loaded) {
             throw std::runtime_error("lfm3_audio: audio encoder weights are not loaded");
         }
-        if (clip.num_mel_bins != cfg.num_mel_bins || clip.num_frames <= 0 ||
+        if (clip.num_mel_bins <= 0 || clip.num_mel_bins != cfg.num_mel_bins || clip.num_frames <= 0 ||
+            static_cast<size_t>(clip.num_mel_bins) > std::numeric_limits<size_t>::max() / static_cast<size_t>(clip.num_frames) ||
             clip.mel_features.size() != static_cast<size_t>(clip.num_mel_bins) * static_cast<size_t>(clip.num_frames)) {
             throw std::runtime_error("lfm3_audio: invalid mel_features shape");
+        }
+        if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
+            cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+            cfg.num_attention_heads < cfg.num_key_value_heads ||
+            (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+            (cfg.hidden_size % cfg.num_attention_heads) != 0) {
+            throw std::runtime_error("lfm3_audio: invalid audio encoder head/dimension config");
         }
 
         // 1. Stride-8 Conv2d downsampler -> [T, D]
         std::vector<uint16_t> x = run_downsampler(clip.mel_features.data(), clip.num_mel_bins, clip.num_frames,
                                                   q4_fn, bf16_fn);
-        const int T = (clip.num_frames + 7) / 8;
+        const int T = static_cast<int>((static_cast<int64_t>(clip.num_frames) + 7) / 8);
         const int D = cfg.hidden_size;
         const int I = cfg.intermediate_size;
         const int nh = cfg.num_attention_heads;
@@ -520,7 +546,7 @@ public:
             lw.w1.project(ffn_a.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w1");
             lw.w3.project(ffn_b.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w3");
             #pragma omp parallel for if (static_cast<size_t>(T) * I >= 1024) num_threads(host_threads()) schedule(static)
-            for (long i = 0; i < static_cast<long>(T) * I; ++i) {
+            for (int64_t i = 0; i < static_cast<int64_t>(T) * I; ++i) {
                 const uint16_t s = f2bf(lfm3_silu_f32(bf2f(ffn_a[i])));
                 ffn_a[i] = f2bf(bf2f(s) * bf2f(ffn_b[i]));
             }
@@ -547,7 +573,7 @@ public:
         proj_linear_1.project(p1.data(), TD, h.data(), D, T, q4_fn, bf16_fn, "aud_proj_1");
         add_bias_bf16(p1.data(), T, TD, proj_linear_1_bias.data());
         #pragma omp parallel for if (static_cast<size_t>(T) * TD >= 1024) num_threads(host_threads()) schedule(static)
-        for (long i = 0; i < static_cast<long>(T) * TD; ++i) {
+        for (int64_t i = 0; i < static_cast<int64_t>(T) * TD; ++i) {
             p1[i] = f2bf(exact_gelu_f32(bf2f(p1[i])));
         }
 
