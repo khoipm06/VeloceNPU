@@ -305,11 +305,23 @@ jobs:
           done
           test -d dist-xrt/xclbins_aie2 || { echo "::error::Missing staged xclbins_aie2/"; exit 1; }
 
-          # Headless CLI smoke checks (no NPU hardware required)
-          ./dist-xrt/flm --help >/dev/null
-          aie2_list="$(VELOCE_PLATFORM=aie2 ./dist-xrt/flm list)"
-          echo "${aie2_list}"
-          echo "${aie2_list}" | grep -q "lfm3:1.7b"
+          # Verify dynamic library resolution (zero missing NEEDED libs)
+          missing_libs="$(LD_LIBRARY_PATH="${PWD}/dist-xrt/lib/x86_64-linux-gnu:${PWD}/dist-xrt/lib" ldd dist-xrt/flm-real | grep 'not found' || true)"
+          if [ -n "${missing_libs}" ]; then
+            echo "::error::Unresolved shared library dependencies in dist-xrt/flm-real:"
+            echo "${missing_libs}"
+            exit 1
+          fi
+
+          # Headless CLI smoke checks when the runner CPU supports AVX-512 (flm targets Ryzen AI Zen4/5 AVX-512)
+          if grep -qw avx512f /proc/cpuinfo; then
+            ./dist-xrt/flm --help >/dev/null
+            aie2_list="$(VELOCE_PLATFORM=aie2 ./dist-xrt/flm list)"
+            echo "${aie2_list}"
+            echo "${aie2_list}" | grep -q "lfm3:1.7b"
+          else
+            echo "Runner CPU lacks avx512f; skipping direct execution of AVX-512 binary (ELF & staged asset checks passed)."
+          fi
 
           tarball="velocenpu_${VERSION}_linux_x86_64.tar.gz"
           tar czf "${tarball}" \
