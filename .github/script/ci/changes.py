@@ -728,6 +728,7 @@ ASR_ONLY = re.compile(
     r"|src/include/(pocketfft|dr_libs)/"
     r"|src/cmake/FlmAudioCodecs\.cmake$"
     r"|src/server/multipart\.(cpp|hpp)$"
+    r"|src/server/input_audio_extract\.hpp$"
     r"|\.github/script/npu_test/suites/(asr|whisper)[^/]*\.py$"
     r"|\.github/script/npu_test/assets/asr_eval/)")
 # These host /v1/audio/transcriptions but also every other endpoint, so they

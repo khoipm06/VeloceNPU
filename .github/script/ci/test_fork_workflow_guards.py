@@ -42,6 +42,11 @@ class ForkWorkflowGuardsTest(unittest.TestCase):
         job = "\n".join(dc._jobs(text)["package"])
         self.assertIn(FORK_GUARD, job)
 
+    def test_signing_test_gated_for_forks(self):
+        text = (REPO_ROOT / ".github/workflows/signing-test.yml").read_text(encoding="utf-8")
+        job = "\n".join(dc._jobs(text)["sign"])
+        self.assertIn(FORK_GUARD, job)
+
 
 if __name__ == "__main__":
     unittest.main()

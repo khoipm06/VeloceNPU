@@ -369,6 +369,7 @@ class Cli(unittest.TestCase):
         for f in ("src/common/whisper/modeling_whisper.cpp", "src/xclbins/Whisper-V3-Turbo-NPU2/x",
                   "src/lib/hrx/libwhisper_npu.so", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
                   "src/detail/gemma4e_npu/gemma4e_audio.cpp", "src/server/multipart.cpp",
+                  "src/server/input_audio_extract.hpp",
                   ".github/script/npu_test/assets/asr_eval/expected.json"):
             self.assertEqual(cli("--files", f)["asr_full"], "true", f)
         self.assertEqual(cli("--files", "src/detail/gemma4e_npu/gemma4e_image.cpp")["asr_full"], "false")
