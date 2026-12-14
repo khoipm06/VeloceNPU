@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   sign:
+    if: ${{ github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true' }}
     runs-on: [self-hosted, sign]
     environment: signing
     timeout-minutes: 120
