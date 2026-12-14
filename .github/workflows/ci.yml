@@ -341,7 +341,7 @@ jobs:
             LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
 
-          tar tzf "${tarball}" | grep -q "libxrt"
+          tar tzf "${tarball}" | grep "libxrt" >/dev/null
           .github/script/ci/check_no_copyleft_libs.sh "${tarball}"
           sha256sum "${tarball}" > "${tarball}.sha256"
           echo "tarball=${tarball}" >> "${GITHUB_OUTPUT}"
