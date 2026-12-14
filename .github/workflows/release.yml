@@ -1,359 +1,134 @@
-name: Release
+name: VeloceNPU Release
 
-# Builds and tests the tagged commit, then publishes it to the tag's GitHub
-# Release. Built here rather than taken from main's CI artifacts because the
-# version comes from git describe at build time: only a build of the tag itself
-# gets the tag's version in its .deb metadata and tarball names.
-#
-# Assets: the XRT and HRX builds for both platforms (Windows zip and MSI, the
-# .debs for every distro, the Linux tarball). The models-from-source builds
-# are not released. Each backend is published only when all of its packages
-# passed their NPU tests.
-#
-# Signing: the Windows files are signed before they are published (the sign-*
-# jobs, through .github/actions/sign-dlls and sign-msi). The XRT and HRX
-# packages' DLLs and flm.exe are signed, the MSI is rebuilt from the signed
-# XRT package, and then the MSI itself is signed; the publish jobs ship only
-# the signed files, so a signing failure holds that backend's whole release
-# back (Linux assets included) rather than publish it without Windows. The
-# signing jobs run on the self-hosted signing runner, in the signing
-# environment, which holds the signing secrets and admits only main and v*
-# tags. They run for a tag and for a dispatch on main, so dispatching this
-# workflow on main checks signing end to end without publishing anything (the
-# publish jobs need a tag): the signed files are this run's signed-* artifacts.
 on:
   push:
     tags:
-      - '*'
+      - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  # What build-and-test.yml's jobs ask for, and no more: a called workflow
-  # gets at most what this job grants, and it builds and tests only (GHCR
-  # pulls need packages: read; its devkit-bench job, which a release skips,
-  # asks for actions: read, and a nested job may not ask for more than this
-  # grants even when skipped). The publish jobs below grant their own write.
-  build-and-test:
-    permissions:
-      contents: read
-      packages: read
-      actions: read
-    uses: ./.github/workflows/build-and-test.yml
-    with:
-      tier: pr
-      release: true
+  verify:
+    name: Verify & Build Portable
+    uses: ./.github/workflows/ci.yml
 
-  # Signs the XRT package's DLLs and flm.exe in place, for the zip and the MSI.
-  # Only on a ref the signing environment admits (see the top), and only once
-  # the XRT packages passed: there is nothing to publish otherwise.
-  sign-windows:
-    needs: build-and-test
-    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.xrt-passed == 'true' }}
-    runs-on: [self-hosted, sign]
-    environment: signing
-    timeout-minutes: 120
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout signing actions
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Self-hosted runners outlive the job: leave no token in .git/config.
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions
-            .github/script
-
-      - name: Download Windows portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: fastflowlm-windows-${{ github.sha }}
-          path: signing/windows
-
-      - name: Sign DLLs and flm.exe
-        uses: ./.github/actions/sign-dlls
-        with:
-          directory: signing/windows
-          token: ${{ secrets.SIGNING_TOKEN }}
-          api-url: ${{ secrets.SIGNING_API_URL }}
-          repository: ${{ secrets.SIGNING_REPOSITORY }}
-          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
-
-      - name: Upload signed Windows portable artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: signed-fastflowlm-windows-${{ github.sha }}
-          path: signing/windows/
-          if-no-files-found: error
-
-      # Self-hosted: leave nothing behind for the next job.
-      - name: Clean up
-        if: always()
-        run: rm -rf signing
-
-  # Rebuilds the MSI around the signed XRT package (flm.exe and, through the
-  # win-msi dlls input, its DLLs), so the installer carries signed binaries.
-  # The MSI Build and Test installed is the same but for the signatures: the
-  # package's DLLs are the checkout's, copied unchanged.
-  msi-signed:
-    needs: sign-windows
-    if: ${{ !cancelled() && needs.sign-windows.result == 'success' }}
-    runs-on: windows-2025
-    permissions:
-      contents: read
-
+  build-deb:
+    name: Build Ubuntu 24.04 .deb
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
-      - name: Download signed Windows portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: signed-fastflowlm-windows-${{ github.sha }}
-          path: portable-dist
+      - name: Checkout submodules
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 15
+          done
+          exit 1
 
-      - name: Build MSI installer
-        id: msi
-        uses: ./.github/actions/win-msi
-        with:
-          flm-exe: portable-dist/flm.exe
-          sdk: portable-dist
-          dlls: portable-dist
+      - name: Install Debian packaging dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y ppa:lemonade-team/stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cargo \
+            ccache \
+            cmake \
+            curl \
+            debhelper-compat \
+            dpkg-dev \
+            fakeroot \
+            libboost-dev \
+            libboost-program-options-dev \
+            libcurl4-openssl-dev \
+            libdrm-dev \
+            libedit-dev \
+            libxrt-dev \
+            nasm \
+            ninja-build \
+            patchelf \
+            pkg-config \
+            rustc \
+            uuid-dev \
+            zstd
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          rustc --version
+          cargo --version
 
-      - name: Upload MSI artifact
+      - name: Build .deb package
+        id: deb
+        env:
+          DEBEMAIL: noreply@velocenpu.local
+          DEBFULLNAME: VeloceNPU Release
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          version="$(git describe --tags --match 'v[0-9]*' --always | sed 's/^v//')"
+          sed -e "s|@@DEB_VERSION@@|${version}|g" \
+              -e "s|@@DEB_CODENAME@@|noble|g" \
+              -e "s|@@DEB_DATE@@|$(date -R)|g" \
+              debian/changelog.in > debian/changelog
+          chmod +x debian/rules
+
+          dpkg-buildpackage -b -us -uc
+          pkg="velocenpu_${version}_ubuntu24.04_amd64.deb"
+          mv "../fastflowlm_${version}_amd64.deb" "./${pkg}"
+          .github/script/ci/check_no_copyleft_libs.sh "${pkg}"
+          sha256sum "${pkg}" > "${pkg}.sha256"
+          echo "package=${pkg}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload .deb artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-fastflowlm-windows-msi-${{ github.sha }}
-          path: ${{ steps.msi.outputs.msi }}
+          name: velocenpu-linux-xrt-deb
+          path: |
+            ${{ steps.deb.outputs.package }}
+            ${{ steps.deb.outputs.package }}.sha256
+          retention-days: 7
           if-no-files-found: error
 
-  sign-msi:
-    needs: msi-signed
-    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && needs.msi-signed.result == 'success' }}
-    runs-on: [self-hosted, sign]
-    environment: signing
-    timeout-minutes: 90
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout signing actions
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions
-            .github/script
-
-      - name: Download MSI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: unsigned-fastflowlm-windows-msi-${{ github.sha }}
-          path: signing/msi
-
-      - name: Sign MSI
-        uses: ./.github/actions/sign-msi
-        with:
-          msi: signing/msi/flm-setup.msi
-          token: ${{ secrets.SIGNING_TOKEN }}
-          api-url: ${{ secrets.SIGNING_API_URL }}
-          repository: ${{ secrets.SIGNING_REPOSITORY }}
-          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
-
-      - name: Upload signed MSI artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: signed-fastflowlm-windows-msi-${{ github.sha }}
-          path: signing/msi/flm-setup.msi
-          if-no-files-found: error
-
-      - name: Clean up
-        if: always()
-        run: rm -rf signing
-
-  # Signs the HRX package's DLLs and flm.exe, as sign-windows does the XRT
-  # one's. HRX has no MSI.
-  sign-windows-hrx:
-    needs: build-and-test
-    if: ${{ !cancelled() && (github.repository == 'ROCm/FastFlowLM' || vars.ENABLE_SELF_HOSTED_RUNNERS == 'true') && (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && needs.build-and-test.outputs.hrx-passed == 'true' }}
-    runs-on: [self-hosted, sign]
-    environment: signing
-    timeout-minutes: 120
-    permissions:
-      contents: read
-
-    steps:
-      - name: Checkout signing actions
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions
-            .github/script
-
-      - name: Download Windows HRX portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: HRX-fastflowlm-windows-${{ github.sha }}
-          path: signing/windows-hrx
-
-      - name: Sign DLLs and flm.exe
-        uses: ./.github/actions/sign-dlls
-        with:
-          directory: signing/windows-hrx
-          token: ${{ secrets.SIGNING_TOKEN }}
-          api-url: ${{ secrets.SIGNING_API_URL }}
-          repository: ${{ secrets.SIGNING_REPOSITORY }}
-          staging-root: ${{ secrets.SIGNING_STAGING_ROOT }}
-
-      - name: Upload signed Windows HRX portable artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: signed-HRX-fastflowlm-windows-${{ github.sha }}
-          path: signing/windows-hrx/
-          if-no-files-found: error
-
-      - name: Clean up
-        if: always()
-        run: rm -rf signing
-
-  # Each publish job downloads only the artifacts it ships, by name, and runs
-  # only when that backend passed and its Windows files were signed: a failed
-  # HRX build, test or signing leaves the release without the HRX assets
-  # instead of holding back the default ones. A failed XRT signing holds back
-  # all the XRT assets, Linux ones included, rather than publish a release
-  # without its Windows files; fix it and re-run the failed jobs.
-  release:
-    needs: [build-and-test, sign-msi]
-    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.xrt-passed == 'true' && needs.sign-msi.result == 'success' }}
-    runs-on: ubuntu-latest
+  publish:
+    name: Publish GitHub Release
+    needs: [verify, build-deb]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-
     steps:
-      # sign-windows signed it; sign-msi needs it, so it succeeded.
-      - name: Download signed Windows portable artifact
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-fastflowlm-windows-${{ github.sha }}
-          path: windows-dist
+          path: release-assets
+          merge-multiple: true
 
-      - name: Download signed Windows MSI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: signed-fastflowlm-windows-msi-${{ github.sha }}
-          path: msi-dist
-
-      - name: Download Linux portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: portable
-          path: linux-dist
-
-      # Not the HRX- prefixed ones, which release-hrx publishes.
-      - name: Download deb artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: debs
-          pattern: 'flm-*-deb'
-
-      # A pattern download takes whatever is there, so a distro whose build
-      # failed would otherwise just be missing from the release.
-      - name: Check every distro's deb is present
+      - name: Publish release assets
         env:
-          EXPECTED: ${{ needs.build-and-test.outputs.deb-distros }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ls debs/*/*.deb
-          found=$(ls debs/*/*.deb | wc -l)
-          if [ "${found}" -ne "${EXPECTED}" ]; then
-            echo "::error::Expected ${EXPECTED} XRT .debs, found ${found}."
-            exit 1
+          cd release-assets
+          sha256sum velocenpu_*.tar.gz velocenpu_*.deb > SHA256SUMS.txt
+          ls -lah
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" velocenpu_*.tar.gz velocenpu_*.deb SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" velocenpu_*.tar.gz velocenpu_*.deb SHA256SUMS.txt \
+              --title "VeloceNPU ${TAG}" \
+              --generate-notes
           fi
-
-      - name: Stage release assets
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          mkdir assets
-
-          # flm.exe and its DLLs at the top level of the zip.
-          (cd windows-dist && zip -r "../assets/fastflowlm_${version}_windows_amd64.zip" .)
-          cp msi-dist/flm-setup.msi assets/
-          cp linux-dist/fastflowlm_*_linux.tar.gz assets/
-          cp debs/*/*.deb assets/
-          ls -lah assets
-
-      - name: Upload assets to GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
-          files: assets/*
-          overwrite_files: true
-          fail_on_unmatched_files: true
-
-  # The HRX build ships as a preview, so it gets its own publish job. It runs
-  # after the default one, whatever that one's outcome, so the two never race
-  # to create the release.
-  release-hrx:
-    needs: [build-and-test, release, sign-windows-hrx]
-    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.build-and-test.outputs.hrx-passed == 'true' && needs.sign-windows-hrx.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download signed Windows HRX portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: signed-HRX-fastflowlm-windows-${{ github.sha }}
-          path: windows-dist
-
-      - name: Download Linux HRX portable artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: HRX-portable
-          path: linux-dist
-
-      - name: Download HRX deb artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: debs
-          pattern: 'HRX-flm-*-deb'
-
-      - name: Check every distro's HRX deb is present
-        env:
-          EXPECTED: ${{ needs.build-and-test.outputs.deb-distros }}
-        run: |
-          set -euo pipefail
-          ls debs/*/*.deb
-          found=$(ls debs/*/*.deb | wc -l)
-          if [ "${found}" -ne "${EXPECTED}" ]; then
-            echo "::error::Expected ${EXPECTED} HRX .debs, found ${found}."
-            exit 1
-          fi
-
-      - name: Stage HRX release assets
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          mkdir assets
-
-          # Same layout as the default zip: flm.exe and its DLLs at the top level.
-          (cd windows-dist && zip -r "../assets/HRX_fastflowlm_${version}_windows_amd64.zip" .)
-          cp linux-dist/HRX_fastflowlm_*_linux.tar.gz assets/
-          cp debs/*/*.deb assets/
-          ls -lah assets
-
-      - name: Upload HRX assets to GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Release ${{ github.ref_name }}
-          files: assets/*
-          overwrite_files: true
-          fail_on_unmatched_files: true
