@@ -1,0 +1,335 @@
+name: VeloceNPU CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: velocenpu-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hygiene:
+    name: Workflow & Repo Hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify internal files are not tracked
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files -- AGENTS.md scripts scratch)"
+          if [ -n "${tracked}" ]; then
+            echo "::error::Internal-only files must not be tracked in git:"
+            echo "${tracked}"
+            exit 1
+          fi
+
+      - name: Lint GitHub workflows with actionlint
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash \
+            | bash -s -- 1.7.7 /tmp
+          /tmp/actionlint .github/workflows/*.yml
+
+  aie2-tests:
+    name: AIE2 & LFM3 Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run AIE2 & LFM3 CPU test suites
+        run: |
+          set -euo pipefail
+          suites=(
+            model_list_platform
+            think_filter
+            aie2_gemm
+            aie2_q4mv
+            lfm3_cpu_fused
+            aie2_q4nx_host
+            lfm3_multimodal
+          )
+          for suite in "${suites[@]}"; do
+            echo "::group::${suite}"
+            cmake -S "src/test/${suite}" -B "build-test/${suite}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build-test/${suite}" -j"$(nproc)"
+            ctest --test-dir "build-test/${suite}" --output-on-failure
+            echo "::endgroup::"
+          done
+
+  runtime-tests:
+    name: Host & Runtime Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libboost-dev \
+            libboost-program-options-dev \
+            zstd
+
+      - name: Build and run host & runtime CPU test suites
+        run: |
+          set -euo pipefail
+          suites=(
+            model_residency
+            auto_route
+            http_session
+            http_guard
+            d3_contract
+            chat_continue
+            message_roles
+            chat_protocols
+            chat_tools
+            top_k
+            special_token_ids
+            ignore_eos
+            gemma4_12b_thought
+            prompt_reuse
+            error_model
+            device_load
+            local_model_oga
+            cli_switches
+            log_privacy
+            local_model_npu
+            prefix_slot_cache
+            sampler
+            raw_rgb8
+          )
+          for suite in "${suites[@]}"; do
+            echo "::group::${suite}"
+            cmake -S "src/test/${suite}" -B "build-test/${suite}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build "build-test/${suite}" -j"$(nproc)"
+            ctest --test-dir "build-test/${suite}" --output-on-failure
+            echo "::endgroup::"
+          done
+
+      - name: Build and run model extension contract tests
+        run: |
+          set -euo pipefail
+          for hrx in OFF ON; do
+            echo "::group::model_extension_contracts (HRX=${hrx})"
+            cmake -S src/test/model_extension_contracts -B "build-test/contracts-hrx-${hrx}" \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLM_USE_HRX="${hrx}"
+            cmake --build "build-test/contracts-hrx-${hrx}" -j"$(nproc)"
+            ctest --test-dir "build-test/contracts-hrx-${hrx}" --output-on-failure
+            echo "::endgroup::"
+          done
+
+      - name: Check HRX executable-cache key
+        run: |
+          set -euo pipefail
+          ./hrx-integration/fetch-hrx-release.sh
+          hdr="$(find hrx-integration/.hrx-release -name hrx_amdxdna.h -print | head -n1)"
+          if [ -z "${hdr}" ]; then
+            echo "::error::hrx_amdxdna.h not found under hrx-integration/.hrx-release"
+            exit 1
+          fi
+          g++ -std=c++17 -O2 -Wall -Wextra \
+            -I src/include -I "$(dirname "${hdr}")" \
+            src/tests/hrx_exe_key_test.cpp -o /tmp/hrx_exe_key_test
+          /tmp/hrx_exe_key_test
+
+      - name: Check exact-retry family lists against catalog
+        run: python3 src/test/openai_api_test/check_exact_retry_families.py
+
+  linux-xrt-build:
+    name: Linux XRT Build & Smoke Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Checkout submodules
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 15
+          done
+          exit 1
+
+      - name: Install Linux XRT build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y ppa:lemonade-team/stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ccache \
+            cmake \
+            curl \
+            libboost-dev \
+            libboost-program-options-dev \
+            libcurl4-openssl-dev \
+            libdrm-dev \
+            libedit-dev \
+            libxrt-dev \
+            nasm \
+            ninja-build \
+            patchelf \
+            pkg-config \
+            uuid-dev \
+            zstd
+          rustc --version
+          cargo --version
+
+      - name: Configure cache environment
+        id: cache
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ci-cache/ccache"
+            echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=1G"
+          } >> "${GITHUB_ENV}"
+          echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}" >> "${GITHUB_OUTPUT}"
+          echo "version=$(git describe --tags --match 'v[0-9]*' --always | sed 's/^v//')" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache
+          key: velocenpu-ccache-xrt-ubuntu24.04-${{ github.sha }}
+          restore-keys: velocenpu-ccache-xrt-ubuntu24.04-
+
+      - name: Restore Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.cache.outputs.cargo-home }}/registry/index
+            ${{ steps.cache.outputs.cargo-home }}/registry/cache
+            ${{ steps.cache.outputs.cargo-home }}/git/db
+          key: velocenpu-cargo-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: velocenpu-cargo-ubuntu24.04-
+
+      - name: Restore Rust target cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-xrt/tokenizers-cpp/release
+          key: velocenpu-rust-target-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/**') }}
+          restore-keys: velocenpu-rust-target-ubuntu24.04-
+
+      - name: Configure and build VeloceNPU (Linux XRT + AIE2 engines)
+        run: |
+          set -euo pipefail
+          ccache --zero-stats >/dev/null
+          cmake -S src --preset linux-portable -B build-xrt \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-xrt -j"$(nproc)"
+          ccache --show-stats
+
+      - name: Save ccache on main
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache
+          key: velocenpu-ccache-xrt-ubuntu24.04-${{ github.sha }}
+
+      - name: Install, smoke-test, and package portable distribution
+        id: pkg
+        env:
+          VERSION: ${{ steps.cache.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist-xrt
+          cmake --install build-xrt --prefix "${PWD}/dist-xrt"
+
+          mv dist-xrt/flm dist-xrt/flm-real
+          mv dist-xrt/flm-wrapper.sh dist-xrt/flm
+          chmod +x dist-xrt/flm
+          strip --strip-debug dist-xrt/flm-real
+
+          # Verify core binary, AIE2 source-built engines, overlays, and catalog files
+          for f in \
+            dist-xrt/flm \
+            dist-xrt/flm-real \
+            dist-xrt/model_list.json \
+            dist-xrt/model_list_aie2.json \
+            dist-xrt/model_info.json \
+            dist-xrt/model_info_aie2.json \
+            dist-xrt/lib/liblfm3_npu.so \
+            dist-xrt/lib/liblfm2_npu.so \
+            dist-xrt/lib/libllama_npu.so \
+            dist-xrt/lib/libqwen3_npu.so \
+            dist-xrt/lib/libgemma_embedding.so \
+            dist-xrt/lib/libwhisper_npu.so \
+            dist-xrt/lib/libqwen2_npu.so \
+            dist-xrt/lib/libphi4_npu.so \
+            dist-xrt/lib/libgemma_text_npu.so; do
+            test -e "${f}" || { echo "::error::Missing staged file: ${f}"; exit 1; }
+          done
+          test -d dist-xrt/xclbins_aie2 || { echo "::error::Missing staged xclbins_aie2/"; exit 1; }
+
+          # Headless CLI smoke checks (no NPU hardware required)
+          ./dist-xrt/flm --help >/dev/null
+          aie2_list="$(VELOCE_PLATFORM=aie2 ./dist-xrt/flm list)"
+          echo "${aie2_list}"
+          echo "${aie2_list}" | grep -q "lfm3:1.7b"
+
+          tarball="velocenpu_${VERSION}_linux_x86_64.tar.gz"
+          tar czf "${tarball}" \
+            -C dist-xrt \
+            flm \
+            flm-real \
+            lib/ \
+            include/ \
+            share/ \
+            xclbins/ \
+            xclbins_aie2/ \
+            model_list.json \
+            model_list_aie2.json \
+            model_info.json \
+            model_info_aie2.json \
+            LICENSE_RUNTIME.txt \
+            LICENSE_BINARY.txt \
+            THIRD_PARTY_NOTICES.txt
+
+          tar tzf "${tarball}" | grep -q "libxrt"
+          .github/script/ci/check_no_copyleft_libs.sh "${tarball}"
+          sha256sum "${tarball}" > "${tarball}.sha256"
+          echo "tarball=${tarball}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Linux XRT portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: velocenpu-linux-xrt-portable
+          path: |
+            ${{ steps.pkg.outputs.tarball }}
+            ${{ steps.pkg.outputs.tarball }}.sha256
+          retention-days: 7
+          if-no-files-found: error
