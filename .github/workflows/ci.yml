@@ -82,6 +82,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout submodules
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 15
+          done
+          exit 1
+
       - name: Install test dependencies
         run: |
           set -euo pipefail
