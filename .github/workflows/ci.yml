@@ -166,8 +166,85 @@ jobs:
       - name: Check exact-retry family lists against catalog
         run: python3 src/test/openai_api_test/check_exact_retry_families.py
 
+  windows-tests:
+    name: Windows Unit Tests
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git submodule update --init --depth 1 third_party/xgrammar third_party/tokenizers-cpp &&
+              git -C third_party/xgrammar submodule update --init --depth 1 3rdparty/dlpack && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Restore Windows build dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+
+      - name: Set up Windows build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build and run Windows raw_rgb8 and contract tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake -S src/test/raw_rgb8 -B build-raw-rgb8 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-raw-rgb8 --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-raw-rgb8 --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          foreach ($hrx in "OFF", "ON") {
+            cmake -S src/test/model_extension_contracts -B "build-contracts-hrx-$hrx" -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release "-DFLM_USE_HRX=$hrx"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build "build-contracts-hrx-$hrx" --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ctest --test-dir "build-contracts-hrx-$hrx" --output-on-failure
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build and run Gemma 4 frontend test
+        shell: powershell
+        run: |
+          cmake -S src/test/gemma4_core -B build-gemma4-frontend -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBOOST_INCLUDE_DIR=C:\dev\boost_1_88_0 `
+            -DXRT_INCLUDE_DIR=C:\dev\XRT\src\runtime_src\core\include `
+            -DXRT_LIB_DIR=C:\dev\xrtNPUfromDLL
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-gemma4-frontend --target test_gemma4_frontend --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-gemma4-frontend --output-on-failure --no-tests=error `
+            -R '^test_gemma4_frontend(_WAS_NOT_BUILT)?$'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and run oga-hipep tests
+        shell: powershell
+        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+
   linux-xrt-build:
-    name: Linux XRT Build & Smoke Check
+    name: Linux XRT Build & SDK Check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -270,7 +347,7 @@ jobs:
           path: .ci-cache/ccache
           key: velocenpu-ccache-xrt-ubuntu24.04-${{ github.sha }}
 
-      - name: Install, smoke-test, and package portable distribution
+      - name: Install, smoke-test, verify SDK, and package portable distribution
         id: pkg
         env:
           VERSION: ${{ steps.cache.outputs.version }}
@@ -284,7 +361,6 @@ jobs:
           chmod +x dist-xrt/flm
           strip --strip-debug dist-xrt/flm-real
 
-          # Verify core binary, AIE2 source-built engines, overlays, and catalog files
           for f in \
             dist-xrt/flm \
             dist-xrt/flm-real \
@@ -305,7 +381,6 @@ jobs:
           done
           test -d dist-xrt/xclbins_aie2 || { echo "::error::Missing staged xclbins_aie2/"; exit 1; }
 
-          # Verify dynamic library resolution (zero missing NEEDED libs)
           missing_libs="$(LD_LIBRARY_PATH="${PWD}/dist-xrt/lib/x86_64-linux-gnu:${PWD}/dist-xrt/lib" ldd dist-xrt/flm-real | grep 'not found' || true)"
           if [ -n "${missing_libs}" ]; then
             echo "::error::Unresolved shared library dependencies in dist-xrt/flm-real:"
@@ -313,14 +388,18 @@ jobs:
             exit 1
           fi
 
-          # Headless CLI smoke checks when the runner CPU supports AVX-512 (flm targets Ryzen AI Zen4/5 AVX-512)
+          # Verify installed ModelExtension CMake package & schemas
+          cmake -S src/test/model_extension_consumer -B build-sdk-consumer-xrt \
+            -G Ninja -DCMAKE_PREFIX_PATH="${PWD}/dist-xrt"
+          cmake --build build-sdk-consumer-xrt -j"$(nproc)"
+
           if grep -qw avx512f /proc/cpuinfo; then
             ./dist-xrt/flm --help >/dev/null
             aie2_list="$(VELOCE_PLATFORM=aie2 ./dist-xrt/flm list)"
             echo "${aie2_list}"
             echo "${aie2_list}" | grep -q "lfm3:1.7b"
           else
-            echo "Runner CPU lacks avx512f; skipping direct execution of AVX-512 binary (ELF & staged asset checks passed)."
+            echo "Runner CPU lacks avx512f; skipping direct execution of AVX-512 binary (ELF, SDK, and staged asset checks passed)."
           fi
 
           tarball="velocenpu_${VERSION}_linux_x86_64.tar.gz"
@@ -353,5 +432,249 @@ jobs:
           path: |
             ${{ steps.pkg.outputs.tarball }}
             ${{ steps.pkg.outputs.tarball }}.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  linux-hrx-build:
+    name: Linux HRX Build & SDK Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Checkout submodules
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && exit 0
+            echo "Submodule fetch failed (attempt ${attempt}), retrying..."
+            sleep 15
+          done
+          exit 1
+
+      - name: Install Linux HRX build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ccache \
+            cmake \
+            curl \
+            libboost-dev \
+            libboost-program-options-dev \
+            libcurl4-openssl-dev \
+            libdrm-dev \
+            libedit-dev \
+            nasm \
+            ninja-build \
+            patchelf \
+            pkg-config \
+            uuid-dev \
+            zstd
+          rustc --version
+          cargo --version
+
+      - name: Configure cache environment
+        id: cache
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ci-cache/ccache-hrx"
+            echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=1G"
+          } >> "${GITHUB_ENV}"
+          echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}" >> "${GITHUB_OUTPUT}"
+          echo "version=$(git describe --tags --match 'v[0-9]*' --always | sed 's/^v//')" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache-hrx
+          key: velocenpu-ccache-hrx-ubuntu24.04-${{ github.sha }}
+          restore-keys: velocenpu-ccache-hrx-ubuntu24.04-
+
+      - name: Restore Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.cache.outputs.cargo-home }}/registry/index
+            ${{ steps.cache.outputs.cargo-home }}/registry/cache
+            ${{ steps.cache.outputs.cargo-home }}/git/db
+          key: velocenpu-cargo-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: velocenpu-cargo-ubuntu24.04-
+
+      - name: Restore Rust target cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-hrx/tokenizers-cpp/release
+          key: velocenpu-rust-target-hrx-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/**') }}
+          restore-keys: velocenpu-rust-target-hrx-ubuntu24.04-
+
+      - name: Restore HRX release
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: hrx-integration/.hrx-release/*.tar.zst
+          key: velocenpu-hrx-release-linux-${{ hashFiles('hrx-integration/hrx-release.env') }}
+
+      - name: Fetch pinned HRX release
+        id: hrx
+        run: ./hrx-integration/fetch-hrx-release.sh
+
+      - name: Configure and build VeloceNPU (Linux HRX)
+        env:
+          HRX_PREFIX: ${{ steps.hrx.outputs.prefix }}
+        run: |
+          set -euo pipefail
+          test -n "${HRX_PREFIX}" || { echo "::error::fetch-hrx-release.sh did not report prefix"; exit 1; }
+          ccache --zero-stats >/dev/null
+          cmake -S src --preset linux-portable -B build-hrx \
+            -DFLM_USE_HRX=ON \
+            -DCMAKE_PREFIX_PATH="${HRX_PREFIX}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-hrx -j"$(nproc)"
+          ccache --show-stats
+
+      - name: Save ccache on main
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache-hrx
+          key: velocenpu-ccache-hrx-ubuntu24.04-${{ github.sha }}
+
+      - name: Install, verify SDK, and package HRX portable distribution
+        id: pkg
+        env:
+          VERSION: ${{ steps.cache.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist-hrx
+          cmake --install build-hrx --prefix "${PWD}/dist-hrx"
+
+          mv dist-hrx/flm dist-hrx/flm-real
+          mv dist-hrx/flm-wrapper.sh dist-hrx/flm
+          chmod +x dist-hrx/flm
+          strip --strip-debug dist-hrx/flm-real
+
+          missing_libs="$(LD_LIBRARY_PATH="${PWD}/dist-hrx/lib" ldd dist-hrx/flm-real | grep 'not found' || true)"
+          if [ -n "${missing_libs}" ]; then
+            echo "::error::Unresolved shared library dependencies in dist-hrx/flm-real:"
+            echo "${missing_libs}"
+            exit 1
+          fi
+
+          cmake -S src/test/model_extension_consumer -B build-sdk-consumer-hrx \
+            -G Ninja -DCMAKE_PREFIX_PATH="${PWD}/dist-hrx"
+          cmake --build build-sdk-consumer-hrx -j"$(nproc)"
+
+          tarball="velocenpu-hrx_${VERSION}_linux_x86_64.tar.gz"
+          tar czf "${tarball}" \
+            -C dist-hrx \
+            flm \
+            flm-real \
+            lib/ \
+            include/ \
+            share/ \
+            xclbins/ \
+            xclbins_aie2/ \
+            model_list.json \
+            model_list_aie2.json \
+            model_info.json \
+            model_info_aie2.json \
+            LICENSE_RUNTIME.txt \
+            LICENSE_BINARY.txt \
+            THIRD_PARTY_NOTICES.txt
+
+          tar tzf "${tarball}" | grep "libhrx" >/dev/null
+          .github/script/ci/check_no_copyleft_libs.sh "${tarball}"
+          sha256sum "${tarball}" > "${tarball}.sha256"
+          echo "tarball=${tarball}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Linux HRX portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: velocenpu-linux-hrx-portable
+          path: |
+            ${{ steps.pkg.outputs.tarball }}
+            ${{ steps.pkg.outputs.tarball }}.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  windows-xrt-build:
+    name: Windows XRT Build & SDK Check
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Build Windows XRT
+        id: build
+        uses: ./.github/actions/win-build
+        with:
+          variant: XRT
+
+      - name: Stage portable package, verify SDK, and zip
+        id: pkg
+        shell: powershell
+        env:
+          BUILD_DIR: ${{ steps.build.outputs.build-dir }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (git describe --tags --match 'v[0-9]*' --always) -replace '^v', ''
+          $build = Join-Path $env:GITHUB_WORKSPACE $env:BUILD_DIR
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist-win-xrt"
+
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          cmake --install $build --prefix $dist --component ModelExtension --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item -Path "$build\flm.exe" -Destination "$dist\" -Force
+          Copy-Item -Path "src\xclbins" -Destination "$dist\" -Recurse -Force
+          Copy-Item -Path "src\xclbins_aie2" -Destination "$dist\" -Recurse -Force
+          Copy-Item -Path "src\model_list.json" -Destination "$dist\" -Force
+          Copy-Item -Path "src\model_list_aie2.json" -Destination "$dist\" -Force
+          Copy-Item -Path "src\model_info.json" -Destination "$dist\" -Force
+          Copy-Item -Path "src\model_info_aie2.json" -Destination "$dist\" -Force
+          Copy-Item -Path "LICENSE_RUNTIME.txt" -Destination "$dist\" -Force
+          Copy-Item -Path "LICENSE_BINARY.txt" -Destination "$dist\" -Force
+          Copy-Item -Path "THIRD_PARTY_NOTICES.txt" -Destination "$dist\" -Force
+          Copy-Item -Path "src\lib\xrt\*.dll" -Destination "$dist\" -Force
+          Copy-Item -Path "src\lib\*.dll" -Destination "$dist\" -Force
+
+          # Verify installed ModelExtension CMake package & schemas on Windows
+          cmake -S src/test/model_extension_consumer -B build-sdk-consumer-win `
+            -G Ninja "-DCMAKE_PREFIX_PATH=$dist"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sdk-consumer-win --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zip = "velocenpu_${version}_windows_x64.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -Path "$zip.sha256" -Encoding ascii
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "zip=$zip`n")
+
+      - name: Upload Windows XRT portable artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: velocenpu-windows-xrt-portable
+          path: |
+            ${{ steps.pkg.outputs.zip }}
+            ${{ steps.pkg.outputs.zip }}.sha256
           retention-days: 7
           if-no-files-found: error
