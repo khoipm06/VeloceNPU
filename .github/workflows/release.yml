@@ -11,14 +11,18 @@ permissions:
 
 jobs:
   verify:
-    name: Verify & Build Portable
+    name: Verify & Build Portable Packages
     uses: ./.github/workflows/ci.yml
 
   build-deb:
-    name: Build Ubuntu 24.04 .deb
+    name: Build Ubuntu 24.04 .deb (${{ matrix.runtime }})
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [xrt, hrx]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,9 +74,16 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Fetch pinned HRX release
+        id: hrx
+        if: matrix.runtime == 'hrx'
+        run: ./hrx-integration/fetch-hrx-release.sh
+
       - name: Build .deb package
         id: deb
         env:
+          RUNTIME: ${{ matrix.runtime }}
+          HRX_PREFIX: ${{ steps.hrx.outputs.prefix }}
           DEBEMAIL: noreply@velocenpu.local
           DEBFULLNAME: VeloceNPU Release
         run: |
@@ -85,8 +96,16 @@ jobs:
               debian/changelog.in > debian/changelog
           chmod +x debian/rules
 
+          if [ "${RUNTIME}" = "hrx" ]; then
+            test -n "${HRX_PREFIX}" || { echo "::error::fetch-hrx-release.sh did not report prefix"; exit 1; }
+            export FLM_USE_HRX=ON
+            export FLM_CMAKE_ARGS="-DCMAKE_PREFIX_PATH=${HRX_PREFIX}"
+            pkg="velocenpu-hrx_${version}_ubuntu24.04_amd64.deb"
+          else
+            pkg="velocenpu_${version}_ubuntu24.04_amd64.deb"
+          fi
+
           dpkg-buildpackage -b -us -uc
-          pkg="velocenpu_${version}_ubuntu24.04_amd64.deb"
           mv "../fastflowlm_${version}_amd64.deb" "./${pkg}"
           .github/script/ci/check_no_copyleft_libs.sh "${pkg}"
           sha256sum "${pkg}" > "${pkg}.sha256"
@@ -95,7 +114,7 @@ jobs:
       - name: Upload .deb artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: velocenpu-linux-xrt-deb
+          name: velocenpu-linux-${{ matrix.runtime }}-deb
           path: |
             ${{ steps.deb.outputs.package }}
             ${{ steps.deb.outputs.package }}.sha256
@@ -123,12 +142,12 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum velocenpu_*.tar.gz velocenpu_*.deb > SHA256SUMS.txt
+          sha256sum velocenpu*.tar.gz velocenpu*.zip velocenpu*.deb > SHA256SUMS.txt
           ls -lah
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" velocenpu_*.tar.gz velocenpu_*.deb SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" velocenpu*.tar.gz velocenpu*.zip velocenpu*.deb SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" velocenpu_*.tar.gz velocenpu_*.deb SHA256SUMS.txt \
+            gh release create "${TAG}" velocenpu*.tar.gz velocenpu*.zip velocenpu*.deb SHA256SUMS.txt \
               --title "VeloceNPU ${TAG}" \
               --generate-notes
           fi
