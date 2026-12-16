@@ -116,7 +116,7 @@ void vision_linear(flm::q4nx::Aie2LinearRunner* runner,
     if (!ran_npu) {
         std::vector<uint16_t> w_dense(static_cast<size_t>(N) * K);
         flm::gemma_aie2::unpack_vision_blocked_bf16_tile(w_blocked, K, w_dense.data(), K, 0, 0, N, K);
-        dense_bf16_matmul(dst, N, src, K, w_dense.data(), K, M, K, N);
+        dense_bf16_matmul(dst, N, w_dense.data(), K, src, K, M, K, N);
     }
     if (bias) {
         add_bias_rows_bf16(dst, N, bias, M, N);

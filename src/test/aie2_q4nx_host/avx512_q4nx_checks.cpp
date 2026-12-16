@@ -4,6 +4,7 @@
 #include "modules/aie2_q4nx_host.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -510,6 +511,275 @@ int run_aie2_q4nx_avx512_tests() {
                 }
             }
             check_true(pick_ok, tag + ": AVX-512 matmul_vec_pick_bf16 bit-exact vs full matmul_vec_fused");
+        }
+    }
+
+    // Verify exp_ps_avx512 accuracy and underflow/extreme-value safety.
+    {
+        alignas(64) float inp[16], out[16];
+        bool exp_ok = true;
+        for (int step = 0; step < 6; ++step) {
+            for (int i = 0; i < 16; ++i) {
+                inp[i] = -static_cast<float>(step * 16 + i) * 0.9f;
+            }
+            _mm512_store_ps(out, exp_ps_avx512(_mm512_load_ps(inp)));
+            for (int i = 0; i < 16; ++i) {
+                const double ref = std::exp(static_cast<double>(inp[i]));
+                if (inp[i] <= -87.34f) {
+                    if (out[i] != 0.0f) exp_ok = false;
+                } else {
+                    const double rel = std::fabs(static_cast<double>(out[i]) - ref) / (ref + 1e-38);
+                    if (!std::isfinite(out[i]) || rel > 2e-6) exp_ok = false;
+                }
+            }
+        }
+        // Extreme values must stay finite (zero on huge negative, 1.0 at 0).
+        for (int i = 0; i < 16; ++i) inp[i] = (i == 0) ? 0.0f : ((i & 1) ? -1e20f : -100.0f);
+        _mm512_store_ps(out, exp_ps_avx512(_mm512_load_ps(inp)));
+        if (out[0] != 1.0f) exp_ok = false;
+        for (int i = 1; i < 16; ++i) if (out[i] != 0.0f) exp_ok = false;
+        check_true(exp_ok, "exp_ps_avx512 matches FP64 std::exp (<2e-6 rel) and flushes underflow cleanly");
+    }
+
+    // Verify bf16_dot_bf16_f32 and AVX-512 BF16 dense_bf16_matmul across odd & aligned dims with strided canaries.
+    {
+        std::mt19937 rng(9876);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+        for (int n : {1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128, 256, 513}) {
+            std::vector<uint16_t> a(n), b(n);
+            for (int i = 0; i < n; ++i) {
+                a[i] = f2bf(dist(rng));
+                b[i] = f2bf(dist(rng));
+            }
+            const float got = bf16_dot_bf16_f32(a.data(), b.data(), n);
+            double ref = 0.0;
+            for (int i = 0; i < n; ++i) ref += static_cast<double>(bf2f(a[i])) * static_cast<double>(bf2f(b[i]));
+            check_true(std::fabs(got - ref) <= 1e-4 * (std::fabs(ref) + 1.0),
+                       "avx512 bf16_dot_bf16_f32 n=" + std::to_string(n));
+        }
+
+        const std::vector<std::array<int, 3>> shapes = {
+            {1, 1, 1}, {3, 15, 3}, {5, 31, 7}, {19, 73, 37}, {33, 128, 65}
+        };
+        for (const auto& s : shapes) {
+            const int M = s[0], K = s[1], N = s[2];
+            const int ldx = K + 5, ldw = K + 7, ldy = N + 9;
+            const uint16_t kCanary = 0xCAFE;
+            std::vector<uint16_t> x(static_cast<size_t>(M) * ldx, 0x7FC0u);
+            std::vector<uint16_t> w(static_cast<size_t>(N) * ldw, 0x7FC0u);
+            std::vector<uint16_t> y(static_cast<size_t>(M) * ldy, kCanary);
+            for (int m = 0; m < M; ++m)
+                for (int k = 0; k < K; ++k) x[static_cast<size_t>(m) * ldx + k] = f2bf(dist(rng));
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k) w[static_cast<size_t>(n) * ldw + k] = f2bf(dist(rng));
+            dense_bf16_matmul(y.data(), ldy, w.data(), ldw, x.data(), ldx, M, K, N);
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool can_ok = true;
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        ref += static_cast<double>(bf2f(x[static_cast<size_t>(m) * ldx + k])) *
+                               static_cast<double>(bf2f(w[static_cast<size_t>(n) * ldw + k]));
+                    }
+                    const double got = static_cast<double>(bf2f(y[static_cast<size_t>(m) * ldy + n]));
+                    dot += got * ref; na += got * got; nb += ref * ref;
+                }
+                for (int n = N; n < ldy; ++n) {
+                    if (y[static_cast<size_t>(m) * ldy + n] != kCanary) can_ok = false;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.9999 || (na == 0.0 && nb == 0.0),
+                       "avx512 dense_bf16_matmul " + std::to_string(M) + "x" + std::to_string(K) + "x" + std::to_string(N));
+            check_true(can_ok, "avx512 dense_bf16_matmul canary intact");
+        }
+    }
+
+    // Verify L2-packed v_pair AVX-512 BF16 GQA fast paths (L >= 16, odd lengths, DH = 64/128/256,
+    // nkv >= nthr and nkv < nthr, bidirectional full & windowed + NaN poisoning, striped causal, linear global).
+    {
+        std::mt19937 rng(202607);
+        std::normal_distribution<float> dist(0.0f, 0.4f);
+
+        // 1. Bidirectional full (nkv=16 >= nthr, DH=64, odd L=23) and sliding-window (nkv=1 < nthr, DH=256, L=21, radius=4)
+        for (const auto& cfg : std::vector<std::array<int, 5>>{
+                 {23, 16, 16, 64, 0}, {19, 16, 8, 128, 0}, {21, 3, 1, 256, 4}, {18, 4, 2, 64, 3}}) {
+            const int L = cfg[0], rad = cfg[4];
+            const uint32_t nh = static_cast<uint32_t>(cfg[1]);
+            const uint32_t nkv = static_cast<uint32_t>(cfg[2]);
+            const uint32_t dh = static_cast<uint32_t>(cfg[3]);
+            const uint32_t rep = nh / nkv;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            std::vector<uint16_t> q(static_cast<size_t>(L) * nh * dh);
+            std::vector<uint16_t> k(static_cast<size_t>(L) * nkv * dh);
+            std::vector<uint16_t> v(static_cast<size_t>(L) * nkv * dh);
+            for (auto& e : q) e = f2bf(dist(rng));
+            for (auto& e : k) e = f2bf(dist(rng));
+            for (auto& e : v) e = f2bf(dist(rng));
+            std::vector<uint16_t> out(q.size(), 0);
+            gqa_bidirectional_attention_host(out.data(), q.data(), k.data(), v.data(), L, nh, nkv, dh, scale, rad);
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int t = 0; t < L; ++t) {
+                const int lo = rad > 0 ? std::max(0, t - rad) : 0;
+                const int hi = rad > 0 ? std::min(L - 1, t + rad) : (L - 1);
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    const uint32_t kh = hd / rep;
+                    std::vector<double> sc(static_cast<size_t>(hi - lo + 1));
+                    double mx = -1e300;
+                    for (int j = lo; j <= hi; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            s += static_cast<double>(bf2f(q[static_cast<size_t>(t) * nh * dh + hd * dh + d])) *
+                                 static_cast<double>(bf2f(k[static_cast<size_t>(j) * nkv * dh + kh * dh + d]));
+                        }
+                        sc[static_cast<size_t>(j - lo)] = s * scale;
+                        mx = std::max(mx, sc[static_cast<size_t>(j - lo)]);
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = lo; j <= hi; ++j) {
+                            acc += (sc[static_cast<size_t>(j - lo)] / sum) *
+                                   static_cast<double>(bf2f(v[static_cast<size_t>(j) * nkv * dh + kh * dh + d]));
+                        }
+                        const double got = static_cast<double>(bf2f(out[static_cast<size_t>(t) * nh * dh + hd * dh + d]));
+                        dot += got * acc; na += got * got; nb += acc * acc;
+                    }
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.9999,
+                       "avx512 packed gqa_bidirectional L=" + std::to_string(L) + " dh=" + std::to_string(dh) +
+                       " rad=" + std::to_string(rad) + " cos=" + std::to_string(cos));
+            if (rad > 0) {
+                // Out-of-window NaN poisoning must not leak through paired v_pair slots.
+                auto k_p = k, v_p = v;
+                std::fill_n(k_p.data() + static_cast<size_t>(L - 1) * nkv * dh, nkv * dh, 0x7FC0u);
+                std::fill_n(v_p.data() + static_cast<size_t>(L - 1) * nkv * dh, nkv * dh, 0x7FC0u);
+                std::vector<uint16_t> out_p(q.size(), 0);
+                gqa_bidirectional_attention_host(out_p.data(), q.data(), k_p.data(), v_p.data(), L, nh, nkv, dh, scale, rad);
+                bool row0_ok = true;
+                for (uint32_t c = 0; c < nh * dh; ++c) {
+                    if (out_p[c] != out[c]) { row0_ok = false; break; }
+                }
+                check_true(row0_ok, "avx512 packed sliding bidirectional row0 immune to out-of-window NaN");
+            }
+        }
+
+        // 2. Striped causal GQA fast path (n=19, pos0=5, 16Q/8KV, DH=64 & DH=128) + future NaN poisoning
+        for (uint32_t dh : {64u, 128u}) {
+            const uint32_t nh = 16, nkv = 8, max_l = 32;
+            const int pos0 = 5, n = 19, total = pos0 + n;
+            const uint32_t dq = nh * dh, dk = nkv * dh;
+            const size_t band = static_cast<size_t>(max_l) * (dk / 2);
+            const size_t k03 = 0, k47 = band, v03 = 2 * band, v47 = 3 * band;
+            std::vector<uint16_t> kv(4 * band, 0x7FC0u);
+            for (int pos = 0; pos < total; ++pos) {
+                for (uint32_t kh = 0; kh < nkv; ++kh) {
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        kv[striped_kv_index(false, kh, static_cast<uint32_t>(pos), d, nkv, dh, k03, k47, v03, v47)] = f2bf(dist(rng));
+                        kv[striped_kv_index(true, kh, static_cast<uint32_t>(pos), d, nkv, dh, k03, k47, v03, v47)] = f2bf(dist(rng));
+                    }
+                }
+            }
+            std::vector<uint16_t> q(static_cast<size_t>(n) * dq), out(static_cast<size_t>(n) * dq, 0);
+            for (auto& e : q) e = f2bf(dist(rng));
+            gqa_attention_host(out.data(), q.data(), kv.data(), n, pos0, nh, nkv, dh, k03, k47, v03, v47);
+
+            const double scale = 1.0 / std::sqrt(static_cast<double>(dh));
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true;
+            for (int t = 0; t < n; ++t) {
+                const int pos = pos0 + t;
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    const uint32_t kh = hd / (nh / nkv);
+                    std::vector<double> sc(static_cast<size_t>(pos + 1));
+                    double mx = -1e300;
+                    for (int j = 0; j <= pos; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            s += static_cast<double>(bf2f(q[static_cast<size_t>(t) * dq + hd * dh + d])) *
+                                 static_cast<double>(bf2f(kv[striped_kv_index(false, kh, static_cast<uint32_t>(j), d, nkv, dh, k03, k47, v03, v47)]));
+                        }
+                        sc[static_cast<size_t>(j)] = s * scale;
+                        mx = std::max(mx, sc[static_cast<size_t>(j)]);
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j <= pos; ++j) {
+                            acc += (sc[static_cast<size_t>(j)] / sum) *
+                                   static_cast<double>(bf2f(kv[striped_kv_index(true, kh, static_cast<uint32_t>(j), d, nkv, dh, k03, k47, v03, v47)]));
+                        }
+                        const uint16_t raw = out[static_cast<size_t>(t) * dq + hd * dh + d];
+                        if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                        const double got = static_cast<double>(bf2f(raw));
+                        dot += got * acc; na += got * got; nb += acc * acc;
+                    }
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && cos >= 0.9999,
+                       "avx512 packed gqa_attention_host dh=" + std::to_string(dh) + " cos=" + std::to_string(cos));
+        }
+
+        // 3. Linear global GQA fast path (n=19, pos0=4, 16Q/2KV, DH=128, odd total=23)
+        {
+            const uint32_t nh = 16, nkv = 2, dh = 128;
+            const int pos0 = 4, n = 19, total = pos0 + n;
+            const uint32_t dq = nh * dh, dk = nkv * dh;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            std::vector<uint16_t> q(static_cast<size_t>(n) * dq);
+            std::vector<uint16_t> kc(static_cast<size_t>(total + 4) * dk, 0x7FC0u);
+            std::vector<uint16_t> vc(static_cast<size_t>(total + 4) * dk, 0x7FC0u);
+            for (auto& e : q) e = f2bf(dist(rng));
+            for (size_t i = 0; i < static_cast<size_t>(total) * dk; ++i) {
+                kc[i] = f2bf(dist(rng));
+                vc[i] = f2bf(dist(rng));
+            }
+            std::vector<uint16_t> out(q.size(), 0);
+            gqa_attention_linear_host(out.data(), q.data(), kc.data(), vc.data(), n, pos0, nh, nkv, dh, scale, 0);
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true;
+            for (int t = 0; t < n; ++t) {
+                const int pos = pos0 + t;
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    const uint32_t kh = hd / (nh / nkv);
+                    std::vector<double> sc(static_cast<size_t>(pos + 1));
+                    double mx = -1e300;
+                    for (int j = 0; j <= pos; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            s += static_cast<double>(bf2f(q[static_cast<size_t>(t) * dq + hd * dh + d])) *
+                                 static_cast<double>(bf2f(kc[static_cast<size_t>(j) * dk + kh * dh + d]));
+                        }
+                        sc[static_cast<size_t>(j)] = s * scale;
+                        mx = std::max(mx, sc[static_cast<size_t>(j)]);
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j <= pos; ++j) {
+                            acc += (sc[static_cast<size_t>(j)] / sum) *
+                                   static_cast<double>(bf2f(vc[static_cast<size_t>(j) * dk + kh * dh + d]));
+                        }
+                        const uint16_t raw = out[static_cast<size_t>(t) * dq + hd * dh + d];
+                        if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                        const double got = static_cast<double>(bf2f(raw));
+                        dot += got * acc; na += got * got; nb += acc * acc;
+                    }
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && cos >= 0.9999,
+                       "avx512 packed gqa_attention_linear_host global cos=" + std::to_string(cos));
         }
     }
 
