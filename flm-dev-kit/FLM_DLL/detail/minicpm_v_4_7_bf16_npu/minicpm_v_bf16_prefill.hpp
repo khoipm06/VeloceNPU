@@ -133,9 +133,11 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     buffer<u8>* mmw = nullptr;   //!< this layer's packed weights, set by minicpm_v_bf16_prefill_context::forward()
 #endif
 #if MINICPM_V_CONV_ON_NPU
+    bool has_conv = false;
     npu_app conv1d;
 #endif
 #if MINICPM_V_GDN_ON_NPU
+    bool has_gdn = false;
     npu_app deltanet;
 #endif
 
@@ -159,10 +161,16 @@ struct minicpm_v_bf16_linear_block_prefill_context{
         (void)mm_npu;
 #endif
 #if MINICPM_V_CONV_ON_NPU
-        this->conv1d = conv1d_app_manager->create_app();
+        if (conv1d_app_manager != nullptr) {
+            this->has_conv = true;
+            this->conv1d = conv1d_app_manager->create_app();
+        }
 #endif
 #if MINICPM_V_GDN_ON_NPU
-        this->deltanet = gate_delta_net_manager->create_app();
+        if (gate_delta_net_manager != nullptr) {
+            this->has_gdn = true;
+            this->deltanet = gate_delta_net_manager->create_app();
+        }
 #endif
     }
 
@@ -173,7 +181,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     /// @brief grow the scratch and regenerate the array sequences for this L
     void reserve(int L, int L_padded) {
 #if MINICPM_V_CONV_ON_NPU
-        if (seq_padded_old != L_padded){
+        if (has_conv && seq_padded_old != L_padded){
             seq_gen->gen_seq_conv1d(
                 this->conv1d.seq(),
                 L_padded + (desc->conv_kernel_size - 1),  desc->Linear_DQKV , L_padded, 0
@@ -189,7 +197,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
             minicpm_v_bf16_cpu::scratch_push(alpha_beta);
         }
 #if MINICPM_V_GDN_ON_NPU
-        if (L_old != L) {
+        if (has_gdn && L_old != L) {
             generate_gate_delta_net_prefill_sequence(
                 *deltanet.seq(),
                 8, 4,
@@ -212,6 +220,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     ///        the silu applied (on the host after the array run)
     bool _in_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         (void)proj_weights;
         const size_t pad = desc->conv_kernel_size - 1;
         mm->pack_x(minicpm_v_bf16_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
@@ -247,6 +256,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     ///        and k heads
     bool _conv_npu(int L, buffer<bf16>& ssm_weights) {
 #if MINICPM_V_CONV_ON_NPU
+        if (!has_conv) return false;
         conv1d(conv_qkv, qkv, ssm_weights);
 
         minicpm_v_bf16_cpu::scratch_pull_rows(conv_qkv, 0, L, desc->Linear_DQKV);
@@ -284,6 +294,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     ///        recurrent state that sits behind the conv state in the cache slot
     bool _gdn_npu(int L, buffer<bf16>& cache) {
 #if MINICPM_V_GDN_ON_NPU
+        if (!has_gdn) return false;
         deltanet(
             cache,
             conv_qkv,
@@ -321,6 +332,7 @@ struct minicpm_v_bf16_linear_block_prefill_context{
     /// @brief out_proj of after_mix into common x
     bool _o_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         (void)proj_weights;
         mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MIX, common_bufs->after_mix.data(), desc->Linear_DV, 0, L, desc->Linear_DV);
         mm->run(minicpm_v_bf16_mm_bfp16::LIN_O, *mmw, common_bufs->x, 0, desc->D, 0, L, "linear_o");
@@ -529,28 +541,34 @@ struct minicpm_v_bf16_linear_block_prefill_context{
 
         PREFILL_PROF_TICK("linear:seq_gen+alloc");
 
+        bool used_async_z = false;
 #if LINEAR_ASYNC_Z
-        // The three host-only inputs are independent of the array's work: alpha/beta need only x,
-        // so they run while the qkv projection does, and the z projection (consumed by the gated
-        // norm at the very end) runs while the host does the conv and the delta rule.
-        mm->pack_x(minicpm_v_bf16_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
-        auto qkv_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_QKV, *mmw, qkv, (size_t)pad * DQKV, DQKV, 0, L);
-        _alpha_beta(L, ssm_weights, alpha_proj_cpu, beta_proj_cpu);
-        PREFILL_PROF_TICK("linear:alpha_beta");
-        mm->wait(qkv_run, "qkv_run");
-        minicpm_v_bf16_cpu::scratch_pull_rows(qkv, pad, L, DQKV);
-        auto g_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_Z, *mmw, common_bufs->gate, 0, desc->Linear_DV, 0, L);
-        PREFILL_PROF_TICK("linear:qkv_proj");
-#else
-        if (!_in_proj_npu(L, proj_weights)) {
-            _in_proj_host(L, proj_weights);
+        minicpm_v_bf16_mm_bfp16::pending_t g_run{};
+        if (mm != nullptr && mmw != nullptr) {
+            used_async_z = true;
+            // The three host-only inputs are independent of the array's work: alpha/beta need only x,
+            // so they run while the qkv projection does, and the z projection (consumed by the gated
+            // norm at the very end) runs while the host does the conv and the delta rule.
+            mm->pack_x(minicpm_v_bf16_mm_bfp16::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
+            auto qkv_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_QKV, *mmw, qkv, (size_t)pad * DQKV, DQKV, 0, L);
+            _alpha_beta(L, ssm_weights, alpha_proj_cpu, beta_proj_cpu);
+            PREFILL_PROF_TICK("linear:alpha_beta");
+            mm->wait(qkv_run, "qkv_run");
+            minicpm_v_bf16_cpu::scratch_pull_rows(qkv, pad, L, DQKV);
+            g_run = mm->start(minicpm_v_bf16_mm_bfp16::LIN_Z, *mmw, common_bufs->gate, 0, desc->Linear_DV, 0, L);
+            PREFILL_PROF_TICK("linear:qkv_proj");
         }
-        MINICPM_V_DUMP("linear_qkv", qkv.data() + (size_t)pad * DQKV, L, DQKV);
+#endif
+        if (!used_async_z) {
+            if (!_in_proj_npu(L, proj_weights)) {
+                _in_proj_host(L, proj_weights);
+            }
+            MINICPM_V_DUMP("linear_qkv", qkv.data() + (size_t)pad * DQKV, L, DQKV);
 #ifdef ENABLE_DEBUG
-        _xref_in_proj(L, proj_weights);
+            _xref_in_proj(L, proj_weights);
 #endif
-        PREFILL_PROF_TICK("linear:qkv+g_proj");
-#endif
+            PREFILL_PROF_TICK("linear:qkv+g_proj");
+        }
 
         // copy cache back
         PREFILL_PROF_TICK("linear:pre_carry");
@@ -572,9 +590,9 @@ struct minicpm_v_bf16_linear_block_prefill_context{
 #endif
         PREFILL_PROF_TICK("linear:conv1d");
 
-#if !LINEAR_ASYNC_Z
-        _alpha_beta(L, ssm_weights, alpha_proj_cpu, beta_proj_cpu);
-#endif
+        if (!used_async_z) {
+            _alpha_beta(L, ssm_weights, alpha_proj_cpu, beta_proj_cpu);
+        }
         PREFILL_PROF_TICK("linear:alpha_beta");
 
 #ifdef ENABLE_DEBUG
@@ -597,11 +615,13 @@ struct minicpm_v_bf16_linear_block_prefill_context{
         _xref_gdn(L, cache, S_before);
 #endif
 #if LINEAR_ASYNC_Z
-        mm->wait(g_run, "g_run");
-        minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->gate, 0, L, desc->Linear_DV);
-        minicpm_v_bf16_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
-        minicpm_v_bf16_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);
-        PREFILL_PROF_TICK("linear:wait_z");
+        if (used_async_z) {
+            mm->wait(g_run, "g_run");
+            minicpm_v_bf16_cpu::scratch_pull_rows(common_bufs->gate, 0, L, desc->Linear_DV);
+            minicpm_v_bf16_cpu::silu_inplace(common_bufs->gate.data(), (size_t)L * desc->Linear_DV);
+            minicpm_v_bf16_cpu::scratch_push_rows(common_bufs->gate, 0, L, desc->Linear_DV);
+            PREFILL_PROF_TICK("linear:wait_z");
+        }
 #endif
         MINICPM_V_DUMP("linear_core", common_bufs->after_mix.data(), L, desc->Linear_DV);
         MINICPM_V_DUMP3("linear_state", reinterpret_cast<const float*>(cache.data() + desc->get_s_offset()),
@@ -728,6 +748,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     buffer<bf16> kv;             //!< [L][DK + DV]: the fused k + v projection, copied into k and v
 #endif
 #if MINICPM_V_ATTN_ON_NPU
+    bool has_mha = false;
     npu_app mha;
 #endif
 #if MINICPM_V_ATTN_BFP16
@@ -779,7 +800,10 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         (void)mm_npu;
 #endif
 #if MINICPM_V_ATTN_ON_NPU
-        this->mha = mha_app_manager->create_app();
+        if (mha_app_manager != nullptr) {
+            this->has_mha = true;
+            this->mha = mha_app_manager->create_app();
+        }
 #else
         (void)mha_app_manager;
 #endif
@@ -790,7 +814,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
         (void)L;
         if (L_padded_old != L_padded){
 #if MINICPM_V_MM_ON_NPU
-            kv = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * (desc->DK + desc->DV));
+            if (mm != nullptr) kv = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * (desc->DK + desc->DV));
 #endif
             q  = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->DQ);
             k  = minicpm_v_bf16_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->DK);
@@ -799,7 +823,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
             g_sigmoid  = buffer<bf16>((size_t)L_padded * desc->DQ);
         }
 #if MINICPM_V_ATTN_ON_NPU
-        if (!attn_bfp16_now() && ((mha_seq_begin != L_begin) || (mha_seq_padded != L_padded))) {
+        if (has_mha && !attn_bfp16_now() && ((mha_seq_begin != L_begin) || (mha_seq_padded != L_padded))) {
             seq_gen->gen_mha_engine_seq(mha.seq(), L_begin, L_padded);
             mha_seq_begin = L_begin;
             mha_seq_padded = L_padded;
@@ -813,6 +837,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     ///        the gate into g_sigmoid. On the array the host stages overlap the next run.
     bool _qkvg_proj_npu(int L, buffer<u8>& proj_weights, bf16* q_norm_weight, bf16* k_norm_weight, std::vector<int>& input_idx) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         using mmb = minicpm_v_bf16_mm_bfp16;
         mm->pack_x(mmb::X_IN, common_bufs->x.data(), desc->D, 0, L, desc->D);
         mm->run(mmb::ATT_Q, *mmw, q, 0, desc->DQ, 0, L, "attn_q");
@@ -1041,6 +1066,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     /// @brief causal attention of q against cache rows [0, L_begin + L) into common after_mix
     bool _attend_npu(int L, buffer<bf16>& cache, int layer_idx = 0) {
 #if MINICPM_V_ATTN_ON_NPU
+        if (!has_mha) return false;
 #if MINICPM_V_ATTN_BFP16
         if (mha_bfp16) {
             mha(common_bufs->after_mix, qb, kv_bfp16[layer_idx].tiles);
@@ -1075,6 +1101,7 @@ struct minicpm_v_bf16_attn_block_prefill_context{
     /// @brief o_proj of the gated attention (g) into common x
     bool _o_proj_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         (void)proj_weights;
         mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MIX, g.data(), desc->DQ, 0, L, desc->DQ);
         mm->run(minicpm_v_bf16_mm_bfp16::ATT_O, *mmw, common_bufs->x, 0, desc->D, 0, L, "attn_o");
@@ -1227,6 +1254,7 @@ struct minicpm_v_bf16_mlp_prefill_context{
     /// @brief up/gate projection and the glu, into hid
     bool _upgate_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         (void)proj_weights;
         const int IS = desc->intermediate_size;
         mm->pack_x(minicpm_v_bf16_mm_bfp16::X_MLP, common_bufs->x.data(), desc->D, 0, L, desc->D);
@@ -1257,6 +1285,7 @@ struct minicpm_v_bf16_mlp_prefill_context{
     /// @brief down projection of hid into common x
     bool _down_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_V_MM_ON_NPU
+        if (mm == nullptr || mmw == nullptr) return false;
         (void)proj_weights;
         mm->pack_x(minicpm_v_bf16_mm_bfp16::X_HID, hid.data(), desc->intermediate_size, 0, L, desc->intermediate_size);
         mm->run(minicpm_v_bf16_mm_bfp16::DOWN, *mmw, common_bufs->x, 0, desc->D, 0, L, "down");
@@ -1399,8 +1428,10 @@ struct minicpm_v_bf16_prefill_context{
         npu_xclbin_manager* npu,
         minicpm_v_bf16_desc* model_desc,
         minicpm_v_4_7_bf16_npu_sequence* seq_gen,
-        LM_Config& config
+        LM_Config& config,
+        bool aie2_mode = false
     ) : desc(model_desc), seq_gen(seq_gen), npu(npu) {
+        if (!aie2_mode) {
 #if MINICPM_V_MM_ON_NPU
         // FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm: Y = X W^T on bfp16 operands; the weights are packed at load (minicpm_v_bf16_mm_bfp16)
         this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin"));
@@ -1428,16 +1459,18 @@ struct minicpm_v_bf16_prefill_context{
             this->mha_app_manager = npu->register_xclbin(this->mha_xclbin_path);
         }
 #endif
+        }
 
         // this is to ensure they have same out projection
         assert(desc->Linear_DV == desc->DQ);
+        minicpm_v_bf16_mm_bfp16* mm_ptr = aie2_mode ? nullptr : &mm;
 
         this->linear_block = std::make_unique<minicpm_v_bf16_linear_block_prefill_context>(
             desc,
             seq_gen,
             &common_bufs,
             npu,
-            &mm,
+            mm_ptr,
             conv1d_app_manager,
             gate_delta_net_manager
         );
@@ -1447,7 +1480,7 @@ struct minicpm_v_bf16_prefill_context{
             seq_gen,
             &common_bufs,
             npu,
-            &mm,
+            mm_ptr,
             mha_app_manager,
             attn_bfp16,
             attn_chunked
@@ -1458,7 +1491,7 @@ struct minicpm_v_bf16_prefill_context{
             seq_gen,
             &common_bufs,
             npu,
-            &mm
+            mm_ptr
         );
 
 #ifdef ENABLE_DEBUG
@@ -1496,6 +1529,7 @@ struct minicpm_v_bf16_prefill_context{
 
     /// FLM_MCPM_PIPE=0 turns the pipeline off; FLM_MCPM_GROUP = blocks per group (default 1)
     bool pipe_active(int L) {
+        if (gemm_app_manager == nullptr || mm_weights == nullptr) return false;
         auto load = [&](const char* grp, const char* csub, const char* ord, const char* en) {
             pipe_group_blocks = (en && std::atoi(en) == 0) ? 0 : (grp ? std::max(1, std::atoi(grp)) : 1);
             pipe_csub = csub ? std::max(1, std::atoi(csub)) : 2;
@@ -1703,11 +1737,13 @@ struct minicpm_v_bf16_prefill_context{
         this->mlp->layer_idx          = layer_idx;
 #endif
 #if MINICPM_V_MM_ON_NPU
-        if (layer_idx == 0) this->mm.reserve_x(L);
-        this->mm.layer = layer_idx;
-        this->linear_block->mmw = &(*mm_weights)[layer_idx];
-        this->attn_block->mmw   = &(*mm_weights)[layer_idx];
-        this->mlp->mmw          = &(*mm_weights)[layer_idx];
+        if (gemm_app_manager != nullptr && mm_weights != nullptr) {
+            if (layer_idx == 0) this->mm.reserve_x(L);
+            this->mm.layer = layer_idx;
+            this->linear_block->mmw = &(*mm_weights)[layer_idx];
+            this->attn_block->mmw   = &(*mm_weights)[layer_idx];
+            this->mlp->mmw          = &(*mm_weights)[layer_idx];
+        }
 #endif
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;

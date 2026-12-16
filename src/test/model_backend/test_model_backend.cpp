@@ -504,6 +504,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<minicpm_ocr_npu>::windows_module) == "minicpm_ocr_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<minicpm_v_4_7_npu>::flush_symbol) == "minicpm_v_4_7_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<minicpm_v_4_7_npu>::windows_module) == "minicpm_v_4_7_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<minicpm_v_4_7_bf16_npu>::flush_symbol) == "minicpm_v_4_7_bf16_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<minicpm_v_4_7_bf16_npu>::windows_module) == "minicpm_v_4_7_bf16_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::flush_symbol) == "phi4_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<phi4_npu>::windows_module) == "phi4_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<whisper_npu>::flush_symbol) == "whisper_npu_flush_profile");

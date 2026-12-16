@@ -9,6 +9,7 @@
 #include "qwen3vl_npu_aie2.hpp"
 #include "minicpm_ocr_npu_aie2.hpp"
 #include "minicpm_v_4_7_npu_aie2.hpp"
+#include "minicpm_v_4_7_bf16_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -721,6 +722,67 @@ void test_minicpm_v_dequant_and_vision_copy_scalar() {
     check_true(vis_ok, "flm::minicpm_v_aie2::copy_vision_row_major_bf16_tile parity");
 }
 
+void test_minicpm_v_bf16_unpack_scalar() {
+    using namespace flm::minicpm_v_bf16_aie2;
+
+    // Interleaved 32x64 column-major BF16 (BODY_LAYOUT: vblocks=2)
+    constexpr int K = 256;
+    constexpr int N = 128;
+    constexpr int vblocks = 2;
+    constexpr int col_blocks = K / kBf16BlockCols;
+    std::vector<uint16_t> packed(static_cast<size_t>(N) * K, 0);
+    std::vector<uint16_t> ref(static_cast<size_t>(N) * K, 0);
+    for (int rb = 0; rb < N / kBf16BlockRows; ++rb) {
+        const size_t band_base =
+            (static_cast<size_t>(rb / vblocks) * col_blocks * vblocks + (rb % vblocks)) * kBf16BlockElems;
+        for (int cb = 0; cb < col_blocks; ++cb) {
+            uint16_t* blk = packed.data() + band_base + static_cast<size_t>(cb) * vblocks * kBf16BlockElems;
+            for (int c = 0; c < kBf16BlockCols; ++c) {
+                for (int r = 0; r < kBf16BlockRows; ++r) {
+                    const uint16_t v = static_cast<uint16_t>((((rb * 37 + cb * 19 + r * 7 + c * 3) & 0x3fffU) | 0x3800U));
+                    blk[static_cast<size_t>(c) * kBf16BlockRows + r] = v;
+                    ref[static_cast<size_t>(rb * kBf16BlockRows + r) * K + (cb * kBf16BlockCols + c)] = v;
+                }
+            }
+        }
+    }
+    constexpr int n0 = 25, k0 = 55, nv = 45, kv = 80, stride = 96;
+    std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xCAFEU);
+    unpack_bf16_layout_submatrix(
+        reinterpret_cast<const uint8_t*>(packed.data()), K, vblocks, dst.data(), stride, n0, k0, nv, kv);
+    bool body_ok = true;
+    for (int r = 0; r < nv && body_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != ref[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                body_ok = false;
+                break;
+            }
+        }
+        for (int c = kv; c < stride; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != 0xCAFEU) {
+                body_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(body_ok, "flm::minicpm_v_bf16_aie2::unpack_bf16_layout_submatrix vblocks=2 parity");
+
+    // Plain row-major BF16 (LM_HEAD_LAYOUT: vblocks=1)
+    std::vector<uint16_t> dst_rm(static_cast<size_t>(nv) * stride, 0xBEEFU);
+    unpack_bf16_layout_submatrix(
+        reinterpret_cast<const uint8_t*>(ref.data()), K, /*vblocks=*/1, dst_rm.data(), stride, n0, k0, nv, kv);
+    bool rm_ok = true;
+    for (int r = 0; r < nv && rm_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst_rm[static_cast<size_t>(r) * stride + c] != ref[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                rm_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(rm_ok, "flm::minicpm_v_bf16_aie2::unpack_bf16_layout_submatrix vblocks=1 row-major parity");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -781,6 +843,7 @@ int main() {
     test_qwen3vl_tile_mrope_and_deepstack_scalar();
     test_minicpm_ocr_dequant_and_vision_copy_scalar();
     test_minicpm_v_dequant_and_vision_copy_scalar();
+    test_minicpm_v_bf16_unpack_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

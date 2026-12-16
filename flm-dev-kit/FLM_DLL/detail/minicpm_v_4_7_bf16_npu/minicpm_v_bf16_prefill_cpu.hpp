@@ -386,10 +386,40 @@ namespace minicpm_v_bf16_cpu {
     /// \note The host equivalent of one prefill projection. Each band is dequantized
     ///       once and reused across all L rows, so weight traffic is the weight size, not
     ///       L times it. fp32 accumulation, rounded to bf16 once at the end.
+    using dequant_mm_hook_t = bool (*)(void* ctx, bf16* y, int ldy, const u8* w, const bf16* x, int ldx,
+                                       int L, int K, int N, const weight_layout& lay);
+
+    inline dequant_mm_hook_t& tls_dequant_mm_hook() {
+        static thread_local dequant_mm_hook_t fn = nullptr;
+        return fn;
+    }
+
+    inline void*& tls_dequant_mm_ctx() {
+        static thread_local void* ctx = nullptr;
+        return ctx;
+    }
+
+    struct scoped_gemm_override {
+        dequant_mm_hook_t prev_fn;
+        void* prev_ctx;
+        scoped_gemm_override(dequant_mm_hook_t fn, void* ctx)
+            : prev_fn(tls_dequant_mm_hook()), prev_ctx(tls_dequant_mm_ctx()) {
+            tls_dequant_mm_hook() = fn;
+            tls_dequant_mm_ctx() = ctx;
+        }
+        ~scoped_gemm_override() {
+            tls_dequant_mm_hook() = prev_fn;
+            tls_dequant_mm_ctx() = prev_ctx;
+        }
+    };
+
     inline void dequant_mm(bf16* y, int ldy, const u8* w, const bf16* x, int ldx,
                            int L, int K, int N, const weight_layout& lay) {
         assert(K % QB_COLS == 0 && "q4nx needs a 256 element input dimension");
         if (L <= 0 || N <= 0) return;
+        if (auto fn = tls_dequant_mm_hook()) {
+            if (fn(tls_dequant_mm_ctx(), y, ldy, w, x, ldx, L, K, N, lay)) return;
+        }
         const int row_blocks = (N + QB_ROWS - 1) / QB_ROWS;
 
         // activations to fp32 once, shared by every band
