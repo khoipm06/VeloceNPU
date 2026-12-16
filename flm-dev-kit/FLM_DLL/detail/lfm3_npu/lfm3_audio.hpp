@@ -397,41 +397,32 @@ public:
         const int DK = nkv * DH;
         const int rep = nh / nkv;
         const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+        const int chunk = (T <= 4) ? 1 : 8;
         #pragma omp parallel if (static_cast<size_t>(T) * nh >= 8) num_threads(host_threads())
         {
-            std::vector<float> scores(static_cast<size_t>(T));
-            std::vector<float> qf(static_cast<size_t>(DH));
-            std::vector<float> acc(static_cast<size_t>(DH));
-            #pragma omp for schedule(dynamic, 4) collapse(2)
-            for (int t = 0; t < T; ++t) {
-                for (int hd = 0; hd < nh; ++hd) {
+            static thread_local std::vector<float> scores;
+            static thread_local std::vector<float> acc;
+            if (scores.size() < static_cast<size_t>(T)) scores.resize(static_cast<size_t>(T));
+            if (acc.size() < static_cast<size_t>(DH)) acc.resize(static_cast<size_t>(DH));
+            #pragma omp for schedule(dynamic, chunk) collapse(2)
+            for (int hd = 0; hd < nh; ++hd) {
+                for (int t = 0; t < T; ++t) {
                     const int kh = hd / rep;
                     const int lo = (sliding_window > 0) ? std::max(0, t - sliding_window + 1) : 0;
+                    const int count = t - lo + 1;
                     const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
-                    for (int d = 0; d < DH; ++d) qf[static_cast<size_t>(d)] = bf2f(qh[d]);
+                    const uint16_t* k_base = k + static_cast<size_t>(lo) * DK + static_cast<size_t>(kh) * DH;
+                    const uint16_t* v_base = v + static_cast<size_t>(lo) * DK + static_cast<size_t>(kh) * DH;
 
                     float mx = -3.4e38f;
-                    for (int j = lo; j <= t; ++j) {
-                        const uint16_t* kj = k + static_cast<size_t>(j) * DK + static_cast<size_t>(kh) * DH;
-                        const float sc = bf16_dot_f32(qf.data(), kj, DH) * scale;
-                        scores[static_cast<size_t>(j - lo)] = sc;
-                        if (j == lo || sc > mx) mx = sc;
-                    }
-                    float sum = 0.0f;
-                    for (int j = lo; j <= t; ++j) {
-                        const float e = std::exp(scores[static_cast<size_t>(j - lo)] - mx);
-                        scores[static_cast<size_t>(j - lo)] = e;
-                        sum += e;
-                    }
-                    const float inv_sum = 1.0f / sum;
-                    std::fill(acc.begin(), acc.end(), 0.0f);
-                    for (int j = lo; j <= t; ++j) {
-                        const float p = bf2f(f2bf(scores[static_cast<size_t>(j - lo)] * inv_sum));
-                        const uint16_t* vj = v + static_cast<size_t>(j) * DK + static_cast<size_t>(kh) * DH;
-                        bf16_axpy_f32(acc.data(), p, vj, DH);
-                    }
-                    uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
-                    for (int d = 0; d < DH; ++d) oh[d] = f2bf(acc[static_cast<size_t>(d)]);
+                    gqa_scores_strided_run(scores.data(), qh, k_base, static_cast<size_t>(DK),
+                                           count, static_cast<uint32_t>(DH), scale, mx, true);
+                    gqa_softmax_inplace(scores.data(), count, mx);
+                    std::fill_n(acc.data(), static_cast<size_t>(DH), 0.0f);
+                    gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(DK),
+                                            count, static_cast<uint32_t>(DH));
+                    gqa_store_bf16(out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH,
+                                   acc.data(), static_cast<uint32_t>(DH));
                 }
             }
         }

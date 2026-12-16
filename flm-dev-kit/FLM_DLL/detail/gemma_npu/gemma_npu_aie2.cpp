@@ -154,9 +154,10 @@ void siglip_mha_host(uint16_t* out,
 
     #pragma omp parallel num_threads(host_threads())
     {
-        std::vector<float> qf(static_cast<size_t>(head_dim));
-        std::vector<float> acc(static_cast<size_t>(head_dim));
-        std::vector<float> scores(static_cast<size_t>(seq_len));
+        static thread_local std::vector<float> acc;
+        static thread_local std::vector<float> scores;
+        if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
+        if (scores.size() < static_cast<size_t>(seq_len)) scores.resize(static_cast<size_t>(seq_len));
 
         #pragma omp for schedule(static)
         for (int task = 0; task < total_tasks; ++task) {
@@ -168,36 +169,18 @@ void siglip_mha_host(uint16_t* out,
             const size_t img_base = static_cast<size_t>(img) * seq_len * stride;
             const int h_off = h * head_dim;
             const uint16_t* q_row = q + img_base + static_cast<size_t>(qi) * stride + h_off;
-            for (int d = 0; d < head_dim; ++d) {
-                qf[d] = bf2f(q_row[d]);
-            }
-
-            float max_s = -1e30f;
             const uint16_t* k_base = k + img_base + h_off;
-            for (int ki = 0; ki < seq_len; ++ki) {
-                const float s = bf16_dot_f32(qf.data(), k_base + static_cast<size_t>(ki) * stride, head_dim) * scale;
-                scores[ki] = s;
-                if (s > max_s) max_s = s;
-            }
-
-            float sum = 0.0f;
-            for (int ki = 0; ki < seq_len; ++ki) {
-                const float e = std::exp(scores[ki] - max_s);
-                scores[ki] = e;
-                sum += e;
-            }
-            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-
-            std::fill(acc.begin(), acc.end(), 0.0f);
             const uint16_t* v_base = v + img_base + h_off;
-            for (int ki = 0; ki < seq_len; ++ki) {
-                bf16_axpy_f32(acc.data(), scores[ki] * inv_sum, v_base + static_cast<size_t>(ki) * stride, head_dim);
-            }
 
-            uint16_t* o_row = out + img_base + static_cast<size_t>(qi) * stride + h_off;
-            for (int d = 0; d < head_dim; ++d) {
-                o_row[d] = f2bf(acc[d]);
-            }
+            float max_s = -3.4e38f;
+            gqa_scores_strided_run(scores.data(), q_row, k_base, static_cast<size_t>(stride),
+                                   seq_len, static_cast<uint32_t>(head_dim), scale, max_s, true);
+            gqa_softmax_inplace(scores.data(), seq_len, max_s);
+            std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
+            gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(stride),
+                                    seq_len, static_cast<uint32_t>(head_dim));
+            gqa_store_bf16(out + img_base + static_cast<size_t>(qi) * stride + h_off,
+                           acc.data(), static_cast<uint32_t>(head_dim));
         }
     }
 

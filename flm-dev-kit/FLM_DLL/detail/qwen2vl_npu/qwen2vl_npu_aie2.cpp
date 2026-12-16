@@ -170,33 +170,19 @@ void vision_segmented_mha_host(uint16_t* out,
             const int len = s1 - s0;
             if (static_cast<int>(scores.size()) < len) scores.resize(static_cast<size_t>(len));
 
+            const uint16_t* k_base = k + static_cast<size_t>(s0) * hidden + static_cast<size_t>(h) * head_dim;
+            const uint16_t* v_base = v + static_cast<size_t>(s0) * hidden + static_cast<size_t>(h) * head_dim;
             for (int qi = 0; qi < len; ++qi) {
                 const uint16_t* qh = q + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim;
-                float mx = -INFINITY;
-                for (int ki = 0; ki < len; ++ki) {
-                    const uint16_t* kh = k + static_cast<size_t>(s0 + ki) * hidden + static_cast<size_t>(h) * head_dim;
-                    const float sc = bf16_dot_bf16(qh, kh, head_dim) * scale;
-                    scores[static_cast<size_t>(ki)] = sc;
-                    mx = std::max(mx, sc);
-                }
-                float sum = 0.0f;
-                for (int ki = 0; ki < len; ++ki) {
-                    const float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
-                    scores[static_cast<size_t>(ki)] = e;
-                    sum += e;
-                }
-                const float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+                float mx = -3.4e38f;
+                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k_base, static_cast<size_t>(hidden),
+                                                  len, static_cast<uint32_t>(head_dim), scale, mx, true);
+                flm::q4nx::gqa_softmax_inplace(scores.data(), len, mx);
                 std::fill(acc.begin(), acc.end(), 0.0f);
-                for (int ki = 0; ki < len; ++ki) {
-                    const float p = scores[static_cast<size_t>(ki)] * inv;
-                    if (p == 0.0f) continue;
-                    const uint16_t* vh = v + static_cast<size_t>(s0 + ki) * hidden + static_cast<size_t>(h) * head_dim;
-                    flm::q4nx::bf16_axpy_f32(acc.data(), p, vh, head_dim);
-                }
-                uint16_t* oh = out + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim;
-                for (int d = 0; d < head_dim; ++d) {
-                    oh[d] = flm::q4nx::f2bf(acc[static_cast<size_t>(d)]);
-                }
+                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(hidden),
+                                                   len, static_cast<uint32_t>(head_dim));
+                flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim,
+                                          acc.data(), static_cast<uint32_t>(head_dim));
             }
         }
     }
