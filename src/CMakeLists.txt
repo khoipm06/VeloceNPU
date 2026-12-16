@@ -207,6 +207,7 @@ if(NOT WIN32 AND NOT FLM_USE_HRX
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/nanbeige_npu/nanbeige_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/hunyuan_npu/hunyuan_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/minicpm_ocr_npu/minicpm_ocr_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/minicpm_v_4_7_npu/minicpm_v_4_7_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/parakeet_tdt_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/cohere_asr_npu/cohere_asr_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/qwen3_asr_npu.cpp")
@@ -693,6 +694,7 @@ if(FLM_BUILD_AIE2_ENGINES)
     flm_add_devkit_engine(nanbeige_npu)
     flm_add_devkit_engine(hunyuan_npu)
     flm_add_devkit_engine(minicpm_ocr_npu)
+    flm_add_devkit_engine(minicpm_v_4_7_npu)
     if(FLM_ENABLE_AUDIO)
         flm_add_devkit_engine(parakeet_tdt_npu)
         flm_add_devkit_engine(cohere_asr_npu)
@@ -1071,7 +1073,7 @@ else()
         install(TARGETS lfm3_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     endif()
     if(FLM_BUILD_AIE2_ENGINES)
-        set(_flm_aie2_install_engines lfm2_npu llama_npu qwen3_npu qwen3_rerank_npu qwen3vl_npu gemma_embedding whisper_npu qwen2_npu qwen2vl_npu phi4_npu gemma_text_npu gemma_npu nanbeige_npu hunyuan_npu minicpm_ocr_npu)
+        set(_flm_aie2_install_engines lfm2_npu llama_npu qwen3_npu qwen3_rerank_npu qwen3vl_npu gemma_embedding whisper_npu qwen2_npu qwen2vl_npu phi4_npu gemma_text_npu gemma_npu nanbeige_npu hunyuan_npu minicpm_ocr_npu minicpm_v_4_7_npu)
         if(FLM_ENABLE_AUDIO)
             list(APPEND _flm_aie2_install_engines parakeet_tdt_npu cohere_asr_npu qwen3_asr_npu)
         endif()

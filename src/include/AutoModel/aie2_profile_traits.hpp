@@ -14,6 +14,7 @@ class lfm2_npu;
 class lfm3_npu;
 class llama_npu;
 class minicpm_ocr_npu;
+class minicpm_v_4_7_npu;
 class nanbeige_npu;
 class phi4_npu;
 class qwen2_npu;
@@ -42,6 +43,12 @@ template <>
 struct EngineProfileTraits<minicpm_ocr_npu> {
     static constexpr const char* flush_symbol = "minicpm_ocr_npu_flush_profile";
     static constexpr const char* windows_module = "minicpm_ocr_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<minicpm_v_4_7_npu> {
+    static constexpr const char* flush_symbol = "minicpm_v_4_7_npu_flush_profile";
+    static constexpr const char* windows_module = "minicpm_v_4_7_npu.dll";
 };
 
 template <>

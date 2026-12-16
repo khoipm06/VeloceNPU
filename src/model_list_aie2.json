@@ -40,7 +40,8 @@
             "nanbeige4.1:3b",
             "hy-mt2-flash:1.8b",
             "hy-mt3-flash:1.8b",
-            "minicpm-ocr:1.0"
+            "minicpm-ocr:1.0",
+            "minicpm-v-4.7:1b"
         ]
     },
     "field_patches": {
