@@ -95,6 +95,25 @@ struct qwen3_rerank_npu::Impl{
     int current_context_length;
     /// @brief highest context length reached since the K/V rows past it were last zero (see kv_rows_zero)
     size_t dirty_rows = 0;
+
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_load_weights(Q4NX& q4nx);
+    void _aie2_build_views();
+    buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids);
+    std::vector<std::vector<float>> _aie2_prefill_batch(const std::vector<int>& shared,
+                                                        const std::vector<std::vector<int>>& prompts,
+                                                        const std::vector<int>& pick);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    void _aie2_clear_context();
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_update_max_length(uint32_t MAX_L);
+    void _aie2_register(const void* engine);
+    static void _aie2_unregister(const void* engine);
 };
 
 #endif

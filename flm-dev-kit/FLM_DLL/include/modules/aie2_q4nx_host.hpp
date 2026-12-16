@@ -1864,6 +1864,83 @@ FLM_Q4NX_HIDDEN inline void matmul(uint16_t* y, int ldy, const qmat& W, const ui
 }
 #endif
 
+/// Evaluate only the selected output rows `pick_ids[0..num_pick-1]` of `W @ x`, rounding each result
+/// through BF16 (`bf2f(f2bf(...))`) to match `static_cast<float>(logits[id])` from full `matmul_vec_fused`
+/// while avoiding full-vocabulary LM head scans (e.g. scoring `{yes, no}` in Qwen3-Reranker).
+FLM_Q4NX_HIDDEN inline void matmul_vec_pick_bf16(float* out,
+                                                 const qmat& W,
+                                                 const uint16_t* x,
+                                                 const int* pick_ids,
+                                                 int num_pick) {
+    if (!out || !x || !pick_ids || num_pick <= 0 || !W.valid()) return;
+    std::vector<int> unique_rbs;
+    unique_rbs.reserve(static_cast<size_t>(num_pick));
+    for (int i = 0; i < num_pick; ++i) {
+        const int id = pick_ids[i];
+        if (id < 0 || id >= W.rows) {
+            out[i] = 0.0f;
+            continue;
+        }
+        const int rb = id / QB_ROWS;
+        if (std::find(unique_rbs.begin(), unique_rbs.end(), rb) == unique_rbs.end()) {
+            unique_rbs.push_back(rb);
+        }
+    }
+    if (unique_rbs.empty()) return;
+
+    const int K = W.cols;
+#if FLM_Q4NX_HAS_AVX512
+    const bool use_bf16 = host_has_avx512_bf16();
+    static thread_local std::vector<float> xf;
+    static thread_local std::vector<float> x_gsum;
+    if (use_bf16) {
+        if (!W.is_signed) prep_x_gsums_bf16(x_gsum, x, K);
+    } else {
+        prep_x_f32_and_gsums(xf, x_gsum, x, K, true);
+    }
+    const float* xr = xf.data();
+    const float* gs = x_gsum.data();
+    for (int rb : unique_rbs) {
+        __m512 a0, a1;
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+        if (use_bf16) {
+            matmul_vec_row_block_bf16(W, rb, x, gs, a0, a1);
+        } else
+#endif
+        {
+            matmul_vec_row_block_avx512(W, rb, xr, gs, a0, a1);
+        }
+        alignas(32) uint16_t blk_bf16[QB_ROWS];
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(blk_bf16), f2bf_512(a0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(blk_bf16 + 16), f2bf_512(a1));
+        for (int i = 0; i < num_pick; ++i) {
+            const int id = pick_ids[i];
+            if (id >= 0 && id < W.rows && (id / QB_ROWS) == rb) {
+                out[i] = bf2f(blk_bf16[id % QB_ROWS]);
+            }
+        }
+    }
+#else
+    std::vector<float> xf(static_cast<size_t>(K));
+    for (int k = 0; k < K; ++k) xf[k] = bf2f(x[k]);
+    std::vector<float> dst(static_cast<size_t>(K) * QB_ROWS);
+    for (int rb : unique_rbs) {
+        dequant_block_row(dst.data(), W, rb);
+        for (int i = 0; i < num_pick; ++i) {
+            const int id = pick_ids[i];
+            if (id >= 0 && id < W.rows && (id / QB_ROWS) == rb) {
+                const int r = id % QB_ROWS;
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    acc += xf[k] * dst[static_cast<size_t>(k) * QB_ROWS + r];
+                }
+                out[i] = bf2f(f2bf(acc));
+            }
+        }
+    }
+#endif
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Element-wise, RoPE, SIMD BF16 Vector Ops, Fused SwiGLU, Dense BF16 GEMM, and GQA Attention primitives
 // ---------------------------------------------------------------------------------------------------------------
@@ -2459,6 +2536,104 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
                     bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
                 }
                 uint16_t* oh = out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; d + 16 <= DH; d += 16) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), f2bf_512(_mm512_loadu_ps(acc.data() + d)));
+                }
+#endif
+                for (; d < DH; d++) oh[d] = f2bf(acc[d]);
+            }
+        }
+    }
+}
+
+/// Causal GQA attention for one segment (`seg_len` tokens starting at row `seg_row0` in `q`/`k_seg`/`v_seg`/`out`)
+/// attending to cached prefix positions `[0, prefix_len)` in the striped 4-band `kv_prefix` buffer followed by
+/// its own segment-local positions `[0, t]` in contiguous `k_seg`/`v_seg`.
+/// Used by batched reranker scoring so independent document prompts share a cached prefix without writing
+/// ephemeral prompt keys/values into the shared KV cache or leaking across prompts.
+FLM_Q4NX_HIDDEN inline void gqa_attention_striped_segmented_host(uint16_t* out,
+                                                                 const uint16_t* q,
+                                                                 const uint16_t* k_seg,
+                                                                 const uint16_t* v_seg,
+                                                                 const uint16_t* kv_prefix,
+                                                                 int seg_row0,
+                                                                 int seg_len,
+                                                                 int prefix_len,
+                                                                 uint32_t num_heads,
+                                                                 uint32_t num_kv_heads,
+                                                                 uint32_t DH,
+                                                                 size_t K03_off,
+                                                                 size_t K47_off,
+                                                                 size_t V03_off,
+                                                                 size_t V47_off) {
+    if (!out || !q || !k_seg || !v_seg || seg_row0 < 0 || seg_len <= 0 || prefix_len < 0 ||
+        (prefix_len > 0 && !kv_prefix) ||
+        static_cast<int64_t>(prefix_len) + static_cast<int64_t>(seg_len) > std::numeric_limits<int>::max() ||
+        num_heads == 0 || num_kv_heads < 2 || (num_kv_heads % 2) != 0 || DH == 0 ||
+        num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0) {
+        return;
+    }
+    const uint32_t DQ = num_heads * DH;
+    const uint32_t DK = num_kv_heads * DH;
+    const uint32_t rep = num_heads / num_kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+    const size_t score_cap = static_cast<size_t>(static_cast<int64_t>(prefix_len) + static_cast<int64_t>(seg_len));
+    const bool use_omp = (static_cast<size_t>(seg_len) * num_heads * score_cap) >= 1024;
+    #pragma omp parallel if(use_omp) num_threads(host_threads())
+    {
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> qf;
+        static thread_local std::vector<float> acc;
+        if (scores.size() < score_cap) scores.resize(score_cap);
+        if (qf.size() < DH) qf.resize(DH);
+        if (acc.size() < DH) acc.resize(DH);
+        #pragma omp for schedule(dynamic, 4) collapse(2)
+        for (int t = 0; t < seg_len; t++) {
+            for (uint32_t hd = 0; hd < num_heads; hd++) {
+                const int pos = prefix_len + t;
+                const uint32_t kh = hd / rep;
+                const uint16_t* qh = q + static_cast<size_t>(seg_row0 + t) * DQ + static_cast<size_t>(hd) * DH;
+                for (uint32_t d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
+
+                float mx = -3.4e38f;
+                for (int j = 0; j < prefix_len; j++) {
+                    const uint16_t* kj = kv_prefix + striped_kv_index(false, kh, static_cast<uint32_t>(j), 0,
+                                                                      num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+                    const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
+                    scores[static_cast<size_t>(j)] = sc;
+                    if (j == 0 || sc > mx) mx = sc;
+                }
+                for (int u = 0; u <= t; u++) {
+                    const int j = prefix_len + u;
+                    const uint16_t* kj = k_seg + static_cast<size_t>(seg_row0 + u) * DK + static_cast<size_t>(kh) * DH;
+                    const float sc = bf16_dot_f32(qf.data(), kj, static_cast<int>(DH)) * scale;
+                    scores[static_cast<size_t>(j)] = sc;
+                    if (j == 0 || sc > mx) mx = sc;
+                }
+
+                float sum = 0.0f;
+                for (int j = 0; j <= pos; j++) {
+                    const float e = std::exp(scores[static_cast<size_t>(j)] - mx);
+                    scores[static_cast<size_t>(j)] = e;
+                    sum += e;
+                }
+                const float inv_sum = 1.0f / sum;
+                std::fill_n(acc.data(), DH, 0.0f);
+                for (int j = 0; j < prefix_len; j++) {
+                    const float p = bf2f(f2bf(scores[static_cast<size_t>(j)] * inv_sum));
+                    const uint16_t* vj = kv_prefix + striped_kv_index(true, kh, static_cast<uint32_t>(j), 0,
+                                                                      num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+                    bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
+                }
+                for (int u = 0; u <= t; u++) {
+                    const int j = prefix_len + u;
+                    const float p = bf2f(f2bf(scores[static_cast<size_t>(j)] * inv_sum));
+                    const uint16_t* vj = v_seg + static_cast<size_t>(seg_row0 + u) * DK + static_cast<size_t>(kh) * DH;
+                    bf16_axpy_f32(acc.data(), p, vj, static_cast<int>(DH));
+                }
+                uint16_t* oh = out + static_cast<size_t>(seg_row0 + t) * DQ + static_cast<size_t>(hd) * DH;
                 uint32_t d = 0;
 #if FLM_Q4NX_HAS_AVX512
                 for (; d + 16 <= DH; d += 16) {

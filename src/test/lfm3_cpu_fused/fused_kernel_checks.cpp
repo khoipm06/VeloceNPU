@@ -359,3 +359,7 @@ int run_lfm3_fused_avx512_tests() {
     std::cout << "test_lfm3_cpu_fused: all checks passed\n";
     return EXIT_SUCCESS;
 }
+
+int main() {
+    return run_lfm3_fused_avx512_tests();
+}

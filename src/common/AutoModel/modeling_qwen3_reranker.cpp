@@ -84,6 +84,7 @@ RerankResult Qwen3_Reranker::score(const std::string& instruction, const std::st
     if (!this->is_model_loaded || this->lm_engine == nullptr) {
         throw std::runtime_error("The reranking model is not loaded");
     }
+    ProfileFlushGuard profile_flush_guard{this};
     const std::vector<int> shared = this->encode_shared(instruction, query);
     const size_t limit = this->MAX_L;
     const size_t fixed = shared.size() + this->suffix_ids.size();

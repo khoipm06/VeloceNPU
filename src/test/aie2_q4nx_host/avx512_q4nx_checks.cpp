@@ -491,7 +491,31 @@ int run_aie2_q4nx_avx512_tests() {
             if (out_rng[i] != exp) rng_ok = false;
         }
         check_true(rng_ok, tag + ": AVX-512 matmul_vec_geglu_fused + range bit-exact vs unfused");
+
+        // AVX-512 matmul_vec_pick_bf16 bit-exact vs full matmul_vec_fused across unique/duplicate/same-block/oob IDs.
+        {
+            const int picks[] = {0, 31, 32, 33, 127, 32, -1, 128};
+            float got_pick[8];
+            std::fill_n(got_pick, 8, -123.0f);
+            matmul_vec_pick_bf16(got_pick, W, x.data(), picks, 8);
+            bool pick_ok = true;
+            for (int i = 0; i < 8; ++i) {
+                const int pid = picks[i];
+                const float exp = (pid >= 0 && static_cast<size_t>(pid) < u_ref.size())
+                    ? bf2f(u_ref[static_cast<size_t>(pid)])
+                    : 0.0f;
+                if (got_pick[i] != exp) {
+                    pick_ok = false;
+                    break;
+                }
+            }
+            check_true(pick_ok, tag + ": AVX-512 matmul_vec_pick_bf16 bit-exact vs full matmul_vec_fused");
+        }
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int main() {
+    return run_aie2_q4nx_avx512_tests();
 }

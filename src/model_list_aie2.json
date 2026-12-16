@@ -24,6 +24,7 @@
             "qwen3:8b",
             "qwen3-tk:4b",
             "qwen3-it:4b",
+            "qwen3-reranker:8b",
             "qwen2.5-it:3b"
         ]
     },

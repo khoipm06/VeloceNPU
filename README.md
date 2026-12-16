@@ -1,12 +1,12 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM, multimodal, ASR, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **26 models** across nine engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, `Qwen 2.5`, `Phi-4-mini`, `Gemma 3 Text`, `Whisper V3 Turbo / Medium` ASR, and `EmbeddingGemma`).
+VeloceNPU is a C++20 local LLM, multimodal, ASR, reranking, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **27 models** across ten engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, `Qwen3-Reranker-8B`, `Qwen 2.5`, `Phi-4-mini`, `Gemma 3 Text`, `Whisper V3 Turbo / Medium` ASR, and `EmbeddingGemma`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 26 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`, `whisper` (`whisper-v3:turbo`, `whisper:medium` ASR), and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill/encode + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` weight/embedding loaders + multi-slot & content-hashed media prefix caching + 3-way co-loaded chat, embeddings, and ASR within 6 hardware contexts) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 27 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, `qwen3-reranker` (`qwen3-reranker:8b` batched scoring), `qwen2`, `phi4`, `gemma3-text`, `whisper` (`whisper-v3:turbo`, `whisper:medium` ASR), and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill/encode + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` weight/embedding loaders + multi-slot & content-hashed media prefix caching + 3-way co-loaded chat, embeddings, and ASR within 6 hardware contexts) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 
@@ -21,7 +21,7 @@ See [docs/aie2-architecture.md](docs/aie2-architecture.md) for hardware architec
 
 ### Build
 
-Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `gemma_embedding`, `whisper_npu`, `qwen2_npu`, `phi4_npu`, `gemma_text_npu` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and stage `model_list.json`, `model_info.json`, and `xclbins_aie2/` alongside `flm` so both build-tree (`./build-xrt/flm`) and installed (`./dist-xrt/bin/flm`) binaries work out of the box:
+Linux XRT builds automatically compile the in-tree AIE2-capable engines (`lfm3_npu`, `lfm2_npu`, `llama_npu`, `qwen3_npu`, `qwen3_rerank_npu`, `gemma_embedding`, `whisper_npu`, `qwen2_npu`, `phi4_npu`, `gemma_text_npu` via `-DFLM_BUILD_LFM3=ON` and `-DFLM_BUILD_AIE2_ENGINES=ON` by default) and stage `model_list.json`, `model_info.json`, and `xclbins_aie2/` alongside `flm` so both build-tree (`./build-xrt/flm`) and installed (`./dist-xrt/bin/flm`) binaries work out of the box:
 
 ```bash
 git clone --recursive https://github.com/khoipm06/VeloceNPU.git

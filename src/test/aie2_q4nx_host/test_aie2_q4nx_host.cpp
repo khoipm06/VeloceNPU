@@ -14,7 +14,13 @@
 #include <string>
 #include <vector>
 
-int run_aie2_q4nx_avx512_tests();
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -36,12 +42,45 @@ bool host_has_avx512() {
     return __builtin_cpu_supports("avx512f") &&
            __builtin_cpu_supports("avx512vl") &&
            __builtin_cpu_supports("avx512bw") &&
-           __builtin_cpu_supports("avx512dq");
+           __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("fma");
 #else
     return false;
 #endif
 #else
     return false;
+#endif
+}
+
+int run_avx512_helper_process() {
+#ifndef FLM_AVX512_HELPER_EXE
+    std::cerr << "FAIL [FLM_AVX512_HELPER_EXE macro not defined]\n";
+    return EXIT_FAILURE;
+#else
+    const char* exe = FLM_AVX512_HELPER_EXE;
+    std::cout.flush();
+    std::cerr.flush();
+#ifdef _WIN32
+    const char* const argv[] = {exe, nullptr};
+    const intptr_t rc = _spawnv(_P_WAIT, exe, argv);
+    return (rc == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        std::cerr << "FAIL [fork for AVX-512 helper failed]\n";
+        return EXIT_FAILURE;
+    }
+    if (pid == 0) {
+        char* const argv[] = {const_cast<char*>(exe), nullptr};
+        execv(exe, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return EXIT_FAILURE;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
+#endif
 #endif
 }
 
@@ -520,6 +559,20 @@ void test_scalar_q4nx_fallbacks() {
             }
         }
         check_true(rng_ok, kind + ": scalar range helpers match full + preserve canaries");
+
+        // 5. Scalar matmul_vec_pick_bf16 bit-exact parity vs full matmul_vec_fused
+        {
+            const int picks[] = {0, 15, 31, 64, rows - 1, 15, -3, rows};
+            float got_pick[8];
+            std::fill_n(got_pick, 8, -123.0f);
+            matmul_vec_pick_bf16(got_pick, W, x1.data(), picks, 8);
+            bool pick_ok = true;
+            for (int i = 0; i < 8; ++i) {
+                const float exp = (picks[i] >= 0 && picks[i] < rows) ? bf2f(u_ref[picks[i]]) : 0.0f;
+                if (got_pick[i] != exp) pick_ok = false;
+            }
+            check_true(pick_ok, kind + ": scalar matmul_vec_pick_bf16 bit-exact vs full matmul_vec_fused");
+        }
     }
 }
 
@@ -1225,6 +1278,7 @@ int main() {
         {
             const int near_max = std::numeric_limits<int>::max() - 1;
             gqa_attention_host(dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0, 16, 32, 48);
+            gqa_attention_striped_segmented_host(dummy, dummy, dummy, dummy, dummy, 0, 4, near_max, 2, 2, 4, 0, 16, 32, 48);
             gqa_attention_linear_host(dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 0);
             gqa_attention_linear_host(dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 8);
             gqa_attention_sliding_prefill_host(dummy, dummy, dummy, dummy, dummy, dummy, 4, near_max, 2, 2, 4, 0.5f, 8);
@@ -1232,10 +1286,76 @@ int main() {
             dense_bf16_matmul(dummy, 2, dummy, 4, dummy, 4, 1, 4, 4);
             check_true(true, "GQA pos0+n overflow and dense_bf16_matmul null/stride safely rejected");
         }
+
+        // Segmented causal GQA: bit-exact match vs standalone gqa_attention_host + zero cross-prompt leakage.
+        {
+            const uint32_t nh = 8, nkv = 4, dh = 16;
+            const uint32_t dq = nh * dh, dk = nkv * dh;
+            const int prefix_len = 5;
+            const int len_a = 4, len_b = 6;
+            const int max_l = 32;
+            const size_t band = static_cast<size_t>(max_l) * (dk / 2);
+            const size_t k03 = 0, k47 = band, v03 = band * 2, v47 = band * 3;
+            std::vector<uint16_t> kv_prefix(band * 4, 0);
+
+            std::mt19937 rng(7331);
+            std::normal_distribution<float> dist(0.0f, 0.6f);
+            auto rand_buf = [&](size_t n) {
+                std::vector<uint16_t> v(n);
+                for (auto& e : v) e = f2bf(dist(rng));
+                return v;
+            };
+            // Populate shared prefix [0, prefix_len) into kv_prefix.
+            auto k_pre = rand_buf(static_cast<size_t>(prefix_len) * dk);
+            auto v_pre = rand_buf(static_cast<size_t>(prefix_len) * dk);
+            for (int p = 0; p < prefix_len; ++p) {
+                for (uint32_t kh = 0; kh < nkv; ++kh) {
+                    const size_t ko = striped_kv_index(false, kh, static_cast<uint32_t>(p), 0, nkv, dh, k03, k47, v03, v47);
+                    const size_t vo = striped_kv_index(true, kh, static_cast<uint32_t>(p), 0, nkv, dh, k03, k47, v03, v47);
+                    std::memcpy(kv_prefix.data() + ko, k_pre.data() + static_cast<size_t>(p) * dk + kh * dh, dh * sizeof(uint16_t));
+                    std::memcpy(kv_prefix.data() + vo, v_pre.data() + static_cast<size_t>(p) * dk + kh * dh, dh * sizeof(uint16_t));
+                }
+            }
+            const int total_rows = len_a + len_b;
+            auto q_all = rand_buf(static_cast<size_t>(total_rows) * dq);
+            auto k_all = rand_buf(static_cast<size_t>(total_rows) * dk);
+            auto v_all = rand_buf(static_cast<size_t>(total_rows) * dk);
+
+            // Batched segmented outputs for prompt A (rows 0..len_a) and prompt B (rows len_a..total_rows).
+            std::vector<uint16_t> out_batch(static_cast<size_t>(total_rows) * dq, 0);
+            gqa_attention_striped_segmented_host(out_batch.data(), q_all.data(), k_all.data(), v_all.data(),
+                                                 kv_prefix.data(), 0, len_a, prefix_len, nh, nkv, dh, k03, k47, v03, v47);
+            gqa_attention_striped_segmented_host(out_batch.data(), q_all.data(), k_all.data(), v_all.data(),
+                                                 kv_prefix.data(), len_a, len_b, prefix_len, nh, nkv, dh, k03, k47, v03, v47);
+
+            // Standalone reference for prompt A and prompt B independently on copies of kv_prefix.
+            auto run_ref = [&](int row0, int seg_len) {
+                std::vector<uint16_t> kv_copy = kv_prefix;
+                for (int t = 0; t < seg_len; ++t) {
+                    const uint32_t pos = static_cast<uint32_t>(prefix_len + t);
+                    for (uint32_t kh = 0; kh < nkv; ++kh) {
+                        const size_t ko = striped_kv_index(false, kh, pos, 0, nkv, dh, k03, k47, v03, v47);
+                        const size_t vo = striped_kv_index(true, kh, pos, 0, nkv, dh, k03, k47, v03, v47);
+                        std::memcpy(kv_copy.data() + ko, k_all.data() + static_cast<size_t>(row0 + t) * dk + kh * dh, dh * sizeof(uint16_t));
+                        std::memcpy(kv_copy.data() + vo, v_all.data() + static_cast<size_t>(row0 + t) * dk + kh * dh, dh * sizeof(uint16_t));
+                    }
+                }
+                std::vector<uint16_t> out_ref(static_cast<size_t>(seg_len) * dq, 0);
+                gqa_attention_host(out_ref.data(), q_all.data() + static_cast<size_t>(row0) * dq,
+                                   kv_copy.data(), seg_len, prefix_len, nh, nkv, dh, k03, k47, v03, v47);
+                return out_ref;
+            };
+            const auto ref_a = run_ref(0, len_a);
+            const auto ref_b = run_ref(len_a, len_b);
+            check_true(std::memcmp(out_batch.data(), ref_a.data(), ref_a.size() * sizeof(uint16_t)) == 0,
+                       "gqa_attention_striped_segmented_host prompt A bit-exact vs standalone");
+            check_true(std::memcmp(out_batch.data() + static_cast<size_t>(len_a) * dq, ref_b.data(), ref_b.size() * sizeof(uint16_t)) == 0,
+                       "gqa_attention_striped_segmented_host prompt B bit-exact vs standalone (no prompt A leakage)");
+        }
     }
 
     if (host_has_avx512()) {
-        if (run_aie2_q4nx_avx512_tests() != EXIT_SUCCESS) {
+        if (run_avx512_helper_process() != EXIT_SUCCESS) {
             ++g_failures;
         }
     } else {
