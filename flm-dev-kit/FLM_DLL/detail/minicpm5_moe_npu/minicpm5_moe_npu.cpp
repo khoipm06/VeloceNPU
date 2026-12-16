@@ -28,6 +28,38 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     pctx = std::make_unique<minicpm5_moe_prefill_context>(desc);
     this->MAX_L = _normalize_max_length(MAX_L > 0 ? (uint32_t)MAX_L : 0);
 
+    is_aie2 = (npu != nullptr && npu->get_device_gen() == npu_device::device_npu1);
+    const uint32_t N = desc.num_hidden_layers;
+    proj_weights.resize(N);
+    rms_weights.resize(N);
+    rope_rms_weights.resize(N);
+    kv_caches.resize(N);
+    router_bias.resize(N);
+    const size_t kv_elems = desc.get_kv_cache_alloc_elems(this->MAX_L);
+
+    if (is_aie2) {
+        aie2_bridge = std::make_unique<flm::minicpm5_moe_aie2::Aie2Bridge>(npu, config.exec_path, 4096, 9216);
+        pctx->set_aie2_bridge(aie2_bridge.get());
+        for (uint32_t l = 0; l < N; l++) {
+            const minicpm5_moe_layer_def& W = desc.layer_def(l);
+            proj_weights[l] = buffer<u8>(W.proj_bytes);
+            rms_weights[l] = buffer<bf16>(W.rms_bytes / sizeof(bf16));
+            rope_rms_weights[l] = buffer<bf16>(desc.get_rope_rms_elems());
+            kv_caches[l] = npu->create_bo_buffer<bf16>(kv_elems);
+            kv_caches[l].memset((bf16)0.0f);
+            kv_caches[l].sync_to_device();
+        }
+        x = buffer<bf16>(X_ELEMS);
+        assert(desc.D + desc.DQ <= X_ELEMS);
+        x.memset((bf16)0.0f);
+        lm_x = buffer<bf16>(desc.D * 2);
+        lm_head_weights = buffer<u8>(desc.get_lm_head_w_size());
+        logits = buffer<bf16>(desc.vocab_size_padded);
+        logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
+        embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+        return;
+    }
+
     // Two decode bitstreams (+ the prefill overlay). The layer overlay's RTP addresses
     // are constants in minicpm5_moe_npu_sequence.hpp, which has the note about
     // re-checking them after a kernel rebuild.
@@ -51,13 +83,6 @@ minicpm5_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     layer_runlist = layer_app_manager->create_runlist();
 
     // ---- per-layer buffers; sizes come from desc only ----
-    const uint32_t N = desc.num_hidden_layers;
-    proj_weights.resize(N);
-    rms_weights.resize(N);
-    rope_rms_weights.resize(N);
-    kv_caches.resize(N);
-    router_bias.resize(N);
-    const size_t kv_elems = desc.get_kv_cache_alloc_elems(this->MAX_L);
     size_t weight_bytes = 0;
     for (uint32_t l = 0; l < N; l++) {
         npu_app& app = _layer_app(l);
@@ -109,8 +134,10 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
 
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
         desc.load_layer(l, q4nx, proj_weights[l], rms_weights[l], router_bias[l]);
-        // never changes, so this sequence is built once
-        sequence->gen_router_rtp_seq(router_rtp[l].seq(), l, router_bias[l]);
+        if (!is_aie2) {
+            // never changes, so this sequence is built once
+            sequence->gen_router_rtp_seq(router_rtp[l].seq(), l, router_bias[l]);
+        }
         // MC5_CHECK_LAYOUT=1: the prefill's weight views against model.q4nx, byte for byte
         if (check_layout) {
             const size_t bad = pctx->check_layout(l, q4nx, proj_weights[l]);
@@ -118,9 +145,11 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
             header_print(tag, "layout check, layer " << l << ": " << bad << " blocks differ");
             if (bad) throw std::runtime_error("minicpm5_moe_npu: the prefill weight views do not match the decode layout");
         }
-        proj_weights[l].sync_to_device();
-        rms_weights[l].sync_to_device();
-        rope_rms_weights[l].sync_to_device();
+        if (!is_aie2) {
+            proj_weights[l].sync_to_device();
+            rms_weights[l].sync_to_device();
+            rope_rms_weights[l].sync_to_device();
+        }
     }
 
     // the lm_head kernel reads the final norm weight from the second half of its x buffer
@@ -128,10 +157,10 @@ void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
         buffer<bf16> final_norm;
         q4nx.load_weights(final_norm, "model.norm.weight");
         memcpy(lm_x.data() + desc.D, final_norm.data(), desc.D * sizeof(bf16));
-        lm_x.sync_to_device();
+        if (!is_aie2) lm_x.sync_to_device();
     }
     desc.load_lm_head(q4nx, lm_head_weights);
-    lm_head_weights.sync_to_device();
+    if (!is_aie2) lm_head_weights.sync_to_device();
 
     // the prefill's buffers and threads now, not in the first prompt's time to first token
     const host_clock::time_point t0 = host_clock::now();
@@ -178,7 +207,7 @@ void minicpm5_moe_npu::Impl::set_context_length(int L) {
     dirty_rows = want;
     // a full cache has no next call to prepare: that call would write row L, past
     // the cache. forward() / prefill() refuse to run then.
-    if (L >= (int)MAX_L) return;
+    if (is_aie2 || L >= (int)MAX_L) return;
 
     const host_clock::time_point t0 = host_clock::now();
     sequence->gen_layer_seq(dense_layer.seq(), L + 1, desc.dense);
@@ -229,6 +258,13 @@ void minicpm5_moe_npu::Impl::_finish_lm_head() {
 }
 
 buffer<bf16> minicpm5_moe_npu::Impl::forward(int id) {
+    if (is_aie2) {
+        if (current_context_length >= (int)MAX_L) {
+            throw std::runtime_error("minicpm5_moe_npu: the KV cache is full (" + std::to_string(MAX_L) + " tokens)");
+        }
+        std::vector<int> one(1, id);
+        return _prefill_batched(one);
+    }
     _run_layers(id);
     const host_clock::time_point t0 = host_clock::now();
     _start_lm_head();
@@ -255,10 +291,9 @@ buffer<bf16> minicpm5_moe_npu::Impl::prefill(std::vector<int>& ids, void* payloa
                                  + std::to_string(current_context_length) + " of " + std::to_string(MAX_L) + " used)");
     }
 #ifdef PREFILL_WITH_MV
-    return _prefill_with_mv(ids);
-#else
-    return _prefill_batched(ids);
+    if (!is_aie2) return _prefill_with_mv(ids);
 #endif
+    return _prefill_batched(ids);
 }
 
 buffer<bf16> minicpm5_moe_npu::Impl::_prefill_with_mv(std::vector<int>& ids) {
@@ -299,6 +334,14 @@ buffer<bf16> minicpm5_moe_npu::Impl::_prefill_batched(std::vector<int>& ids) {
 
     // the last token's hidden state -> lm_head; the decode sequences for the next
     // position are built while it runs
+    if (is_aie2) {
+        aie2_bridge->lm_head_q80(logits.data(), lm_head_weights.data(),
+                                 x.data() + (size_t)(last_rows - 1) * D,
+                                 lm_x.data() + desc.D,
+                                 desc.D, desc.vocab_size, desc.vocab_size_padded, desc.rms_norm_eps);
+        set_context_length(current_context_length);
+        return logits_valid;
+    }
     memcpy(lm_x.data(), x.data() + (size_t)(last_rows - 1) * D, D * sizeof(bf16));
     lm_x.sync_to_device();
     lm_head_run.start();
@@ -411,8 +454,9 @@ void minicpm5_moe_npu::Impl::update_max_length(uint32_t new_max) {
     for (uint32_t l = 0; l < desc.num_hidden_layers; l++) {
         buffer<bf16>& old_cache = kv_caches[l];
         old_cache.sync_from_device();
-        npu_app& app = _layer_app(l);
-        buffer<bf16> new_cache = app.create_bo_buffer<bf16>(desc.get_kv_cache_alloc_elems(new_max));
+        buffer<bf16> new_cache = is_aie2
+            ? npu->create_bo_buffer<bf16>(desc.get_kv_cache_alloc_elems(new_max))
+            : _layer_app(l).create_bo_buffer<bf16>(desc.get_kv_cache_alloc_elems(new_max));
         new_cache.memset((bf16)0.0f);
         for (int col = 0; col < minicpm5_moe_desc::ATTN_COLS; col++) {
             for (int kv = 0; kv < 2; kv++) {
@@ -425,7 +469,7 @@ void minicpm5_moe_npu::Impl::update_max_length(uint32_t new_max) {
         kv_caches[l] = new_cache;
     }
     MAX_L = new_max;
-    sequence->set_max_length(MAX_L);
+    if (!is_aie2) sequence->set_max_length(MAX_L);
     set_context_length(current_context_length);   // new sequences, runs bound to the new caches
 }
 

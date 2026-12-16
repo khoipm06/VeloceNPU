@@ -989,6 +989,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "hy-memory:30b-a3b",
         "inkling-2:mini",
         "inkling-2-dflash2:mini",
+        "minicpm5:15b-a2.5b",
         "minicpm-ocr:1.0",
         "minicpm-v-4.7:1b",
         "minicpm-v-4.7-bf16:1b",
@@ -1025,6 +1026,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "hy-memory",
         "inkling-2",
         "inkling-2-dflash2",
+        "minicpm5",
         "minicpm-ocr",
         "minicpm-v-4.7",
         "minicpm-v-4.7-bf16",
@@ -1054,6 +1056,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("hy-memory:30b-a3b"));
     TEST_REQUIRE(models.is_model_supported("inkling-2:mini"));
     TEST_REQUIRE(models.is_model_supported("inkling-2-dflash2:mini"));
+    TEST_REQUIRE(models.is_model_supported("minicpm5:15b-a2.5b"));
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported("qwen3.8-dflash2:27b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3.5-dflash2:4b"));

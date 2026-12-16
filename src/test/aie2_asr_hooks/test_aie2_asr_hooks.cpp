@@ -19,6 +19,7 @@
 #include "qwen3_8mtp_npu_aie2.hpp"
 #include "hy_mem_npu_aie2.hpp"
 #include "inkling2_npu_aie2.hpp"
+#include "minicpm5_moe_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1610,6 +1611,72 @@ void test_inkling2_qmat_vision_tile_and_situ_scalar() {
     check_true(std::fabs(gelu_erf_scalar(0.5f) - 0.34573123f) < 1e-5f, "inkling2 vision gelu_erf(0.5)");
 }
 
+void test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar() {
+    using namespace flm::minicpm5_moe_aie2;
+
+    // 1. Roundtrip unrelayout_q4k_block against forward relayout formula.
+    std::vector<uint8_t> plain(kQ4kBlockBytes);
+    for (size_t i = 0; i < plain.size(); ++i) {
+        plain[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+    }
+    std::vector<uint8_t> relaid(kQ4kBlockBytes, 0);
+    std::memcpy(relaid.data() + 256, plain.data() + 256, 256);
+    std::memcpy(relaid.data() + 4608, plain.data() + 4608, kQ4kBlockBytes - 4608);
+    for (int k = 0; k < 16; ++k) {
+        for (int t = 0; t < 2; ++t) {
+            for (int c = 0; c < 16; ++c) {
+                std::memcpy(relaid.data() + 512 + (k * 2 + t) * 128 + c * 8,
+                            plain.data() + 512 + (k * 16 + c) * 16 + t * 8,
+                            8);
+            }
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        for (int t = 0; t < 2; ++t) {
+            for (int a = 0; a < 4; ++a) {
+                std::memcpy(relaid.data() + ((h * 2 + t) * 4 + a) * 16,
+                            plain.data() + (4 * h + a) * 32 + 16 * t,
+                            16);
+            }
+        }
+    }
+    std::vector<uint8_t> recovered(kQ4kBlockBytes, 0);
+    unrelayout_q4k_block(recovered.data(), relaid.data());
+    check_true(recovered == plain, "minicpm5_moe unrelayout_q4k_block exact inverse");
+
+    // 2. Expert-channel Q4_K submatrix dequant with part_offset and OOB zeroing.
+    constexpr int K = 512;
+    constexpr int N = 128;
+    constexpr size_t kPartOffset = 2 * kQ4kBlockBytes;
+    constexpr size_t kChannelBytes = kPartOffset + 4 * kQ4kBlockBytes;
+    std::vector<uint8_t> exp_buf(2 * kChannelBytes, 0);
+    std::vector<uint8_t> blk(kQ4kBlockBytes, 0);
+    const uint16_t bf_half = f32_to_bf16_rne(0.5f);
+    const uint16_t bf_neg1 = f32_to_bf16_rne(-1.0f);
+    for (int r = 0; r < 32; ++r) {
+        std::memcpy(blk.data() + 4608 + r * 2, &bf_half, 2);
+        std::memcpy(blk.data() + 4672 + r * 2, &bf_neg1, 2);
+        blk[3 * 32 + r] = 2;       // group 3 -> sc = 1.0
+        blk[256 + 3 * 32 + r] = 1; // mn = -1.0
+    }
+    // c = 100 (group 3), r = 7 (high nibble) -> nib = 5 -> 1.0 * 5 - 1.0 = 4.0
+    blk[512 + 100 * 16 + (7 >> 1)] = static_cast<uint8_t>(5U << 4);
+    const size_t off = minicpm5_q4k_block_offset(3, 1, K / kQ4kCols, true, kChannelBytes, kPartOffset);
+    std::memcpy(exp_buf.data() + off, blk.data(), kQ4kBlockBytes);
+
+    std::vector<uint16_t> dst(4 * 4, 0xFFFF);
+    dequant_minicpm5_q4k_submatrix_bf16(exp_buf.data(), K, N, true, false, kChannelBytes, kPartOffset,
+                                        dst.data(), 4, 3 * 32 + 7, 256 + 100, 1, 1);
+    check_true(dst[0] == f32_to_bf16_rne(4.0f), "minicpm5_moe expert_channels Q4_K submatrix dequant");
+
+    // 3. LM-head Q8_0 2-stream block offset mapping.
+    check_true(minicpm5_lm_head_block_offset(0, 0, 16) == 0, "minicpm5_moe lm_head offset(0,0)");
+    check_true(minicpm5_lm_head_block_offset(2, 3, 16) == (32 + 6) * kQ80BlockBytes,
+               "minicpm5_moe lm_head offset(2,3)");
+    check_true(minicpm5_lm_head_block_offset(5, 1, 16) == (64 + 2 + 1) * kQ80BlockBytes,
+               "minicpm5_moe lm_head offset(5,1)");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1680,6 +1747,7 @@ int main() {
     test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar();
     test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar();
     test_inkling2_qmat_vision_tile_and_situ_scalar();
+    test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

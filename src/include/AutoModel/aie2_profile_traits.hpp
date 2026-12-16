@@ -19,6 +19,7 @@ class inkling2_npu;
 class lfm2_npu;
 class lfm3_npu;
 class llama_npu;
+class minicpm5_moe_npu;
 class minicpm_ocr_npu;
 class minicpm_v_4_7_npu;
 class minicpm_v_4_7_bf16_npu;
@@ -179,6 +180,12 @@ template <>
 struct EngineProfileTraits<inkling2_npu> {
     static constexpr const char* flush_symbol = "inkling2_npu_flush_profile";
     static constexpr const char* windows_module = "inkling2_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<minicpm5_moe_npu> {
+    static constexpr const char* flush_symbol = "minicpm5_moe_npu_flush_profile";
+    static constexpr const char* windows_module = "minicpm5_moe_npu.dll";
 };
 
 template <>

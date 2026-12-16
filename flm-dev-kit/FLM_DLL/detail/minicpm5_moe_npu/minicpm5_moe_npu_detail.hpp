@@ -6,6 +6,7 @@
 #include "minicpm5_moe_model_def.hpp"
 #include "minicpm5_moe_npu_sequence.hpp"
 #include "minicpm5_moe_prefill.hpp"
+#include "minicpm5_moe_npu_aie2.hpp"
 #include "utils/kv_rows_state.hpp"
 
 /// @brief everything the engine owns
@@ -21,6 +22,8 @@ struct minicpm5_moe_npu::Impl{
     std::unique_ptr<minicpm5_moe_npu_sequence> sequence;
     std::unique_ptr<minicpm5_moe_prefill_context> pctx;   // the batched prefill
     std::unique_ptr<minicpm5_moe_prefill_overlay> overlay; // its NPU stages (prefill_overlay.xclbin)
+    bool is_aie2 = false;
+    std::unique_ptr<flm::minicpm5_moe_aie2::Aie2Bridge> aie2_bridge;
     uint32_t MAX_L;
     // tokens per batched prefill chunk: bounds the scratch (~100 KB a token, ~400 MB a chunk)
     static constexpr int PREFILL_CHUNK = 4096;

@@ -132,6 +132,14 @@ function(flm_add_devkit_engine target_name)
         if(NOT MSVC)
             target_compile_options("${target_name}" PRIVATE -mavx512bf16 -mavx512vnni -mf16c)
         endif()
+    elseif(target_name STREQUAL "minicpm5_moe_npu")
+        target_include_directories("${target_name}" PRIVATE
+            "${_devkit_root}/detail/q4nx"
+            "${_devkit_root}/../aie2p-launchlib/launchlib/include"
+        )
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
     elseif(target_name STREQUAL "qwen2vl_npu")
         target_sources("${target_name}" PRIVATE
             "${_devkit_root}/detail/vision_common/conv3dPatchEmbedding.cpp"

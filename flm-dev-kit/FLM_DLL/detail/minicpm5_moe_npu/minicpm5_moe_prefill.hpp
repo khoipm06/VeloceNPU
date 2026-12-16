@@ -30,6 +30,7 @@
 #include "minicpm5_moe_prefill_ops.hpp"
 #include "minicpm5_moe_cpu_functions.hpp"
 #include "minicpm5_moe_prefill_overlay.hpp"
+#include "minicpm5_moe_npu_aie2.hpp"
 
 // Where the two heavy prefill stages run (1 = the prefill overlay, 0 = the host).
 // A chunk is zero-padded to a whole number of rounds: 128 rows for the attention,
@@ -59,6 +60,7 @@ public:
 
     /// \brief the prefill overlay the NPU stages run on (nullptr: all on the host)
     void set_overlay(minicpm5_moe_prefill_overlay* ovl) { overlay = ovl; }
+    void set_aie2_bridge(flm::minicpm5_moe_aie2::Aie2Bridge* bridge) { aie2_bridge = bridge; }
 
     /// \brief L tokens at positions pos0 .. pos0 + L - 1 through every layer
     /// \param x in: the embeddings [L][D]; out: the last layer's output [L][D]
@@ -90,6 +92,7 @@ public:
 private:
     minicpm5_moe_desc& desc;
     minicpm5_moe_prefill_overlay* overlay = nullptr;
+    flm::minicpm5_moe_aie2::Aie2Bridge* aie2_bridge = nullptr;
     bool attn_on_npu = false;   // this forward()'s attention runs on the overlay
     bool mm_on_npu = false;     // ... and so do its dequant_mm calls
     bool experts_on_npu = false;// ... including the routed experts (long chunks only)
