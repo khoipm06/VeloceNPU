@@ -102,6 +102,10 @@ struct chat_meta_info_t {
 	/// \brief Decoded tail of the prompt as fed to the model; the output parser
 	///        reads it to tell whether generation starts inside a reasoning block
 	std::string prompt_tail;
+	/// \brief The prompt ends with a reasoning block the template closed empty
+	///        (chat_format_reasoning_closed): thinking is off this turn, so the
+	///        sampler takes the block's opener out of the allowed tokens
+	bool reasoning_closed = false;
 	/// \brief How many alternatives the request wants per token; -1 when it wants no logprobs
 	int logprobs_top_n = -1;
 	/// \brief One entry per sampled token that reaches the output, in order
@@ -349,9 +353,10 @@ protected:
 	/// \param tokens the prompt without its last generation-prompt tokens (what is prefilled)
 	/// \param full_tokens the same tokens, kept intact: _shared_insert erases the part the engine already holds from `tokens`
 	/// \param match_len what _prefix_resume returned
-	/// \param boundary_marker the text that opens the first user turn, e.g. "<|im_start|>user": everything before it is
-	///        the shared head (system + tools), saved as its own slot while prefilling when it is long enough
-	/// \param payload image payload or nullptr; a prompt with images is not split at the boundary
+	/// \param boundary_marker the text that opens a user turn, e.g. "<|im_start|>user": everything before the first one is
+	///        the shared head (system + tools), saved as its own slot while prefilling when it is long enough, and everything
+	///        before the last one the history, saved as well when the prompt before this one shared it
+	/// \param payload image payload or nullptr; a prompt with images is not split at the boundary or the history
 	/// \param last_image_token_index as _shared_insert's first_len_run
 	bool _prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_info, std::vector<int>& tokens, const std::vector<int>& full_tokens,
 	                    const std::vector<uint64_t>& image_hashes, size_t match_len, const std::string& boundary_marker,
@@ -363,6 +368,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
 	/// \param api the library's `<engine>_state_api(engine)`, nullptr if the engine cannot save its context
@@ -379,7 +385,7 @@ protected:
 
 	/// \brief insert a text-only prompt through the slots (use when _prefix_slot_mode() said yes)
 	/// \param tokens the whole rendered prompt; its last `trim` tokens are left out of the prefill
-	/// \param boundary_marker the text that opens the first user turn (see _prefix_insert)
+	/// \param boundary_marker the text that opens a user turn (see _prefix_insert)
 	bool _prefix_text_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, size_t trim, const std::string& boundary_marker,
 	                         std::function<bool()> is_cancelled, std::optional<int> requested_max_new_tokens = std::nullopt);
 
@@ -396,8 +402,17 @@ protected:
 	void _shared_validate_capacity(std::size_t rendered_tokens, std::optional<int> requested) const;
 	buffer<bf16> _chunked_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled = [] { return false; }, void* payload = nullptr, int first_len_run = 0);
 	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled = [] { return false; });
+	/// \brief Use the normal streaming loop with an optional batched decoder.
+	/// \note The callback can decline with an empty result. It stops at EOS or the token budget
+	///       and leaves only its final sample pending in the engine.
+	std::string _shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+	                            std::function<bool()> is_cancelled,
+	                            const std::function<std::vector<int>(int, int)>& decode_batch);
 
 	/// \brief asked by _shared_generate after every decoded token; true ends the reply as a length stop
+	/// \note When _shared_generate runs with a decode_batch callback, this hook is only consulted at
+	///       batch boundaries after the committed batch drains; models requiring per-token stop checks
+	///       must not combine _stop_generation() with decode_batch.
 	virtual bool _stop_generation(const chat_meta_info_t& meta_info) const { (void)meta_info; return false; }
 
 	/// \brief Render the chat template for a request
@@ -475,6 +490,12 @@ protected:
 	/// \brief Grammar compiler over this model's vocabulary, built on first use
 	std::unique_ptr<chat_grammar_engine> grammar_engine_;
 	std::string grammar_engine_path_;
+	/// \brief The token that opens a reasoning block (chat_format.reasoning_start), looked
+	///        up when that marker changes: -1 when it is not a single token
+	int reasoning_open_id_ = -1;
+	std::string reasoning_open_for_;
+	bool reasoning_open_known_ = false;
+	int reasoning_open_id();
 
 public:
 	//************ Shared by all models *************/
@@ -539,6 +560,33 @@ public:
 	/// \brief Get the max length
 	/// \return the max length
 	unsigned int get_max_length() const { return MAX_L; }
+
+	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
+	uint32_t get_decode_cap() const { return this->decode_cap(); }
+
+	/// \brief Whether the loaded backend rejects prompt + requested output > decode_cap with HTTP 400
+	/// \note Mirrors AutoModel::_shared_validate_capacity(); backends with max_decode_length() == 0 cap decode at MAX_L.
+	bool enforces_output_budget() const {
+		return backend_ && backend_->max_decode_length() > 0;
+	}
+
+	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill
+	virtual size_t prompt_trim_tokens(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Extra tokens generate() runs ahead of prefill total_tokens inside MAX_L
+	virtual size_t generate_engine_lead(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
 
 	/// \brief Show the model info
 	/// \return the model info
@@ -629,7 +677,12 @@ public:
 
 	/// \brief Restart sampling from a seed, with an empty penalty window
 	/// \param seed the seed
+	/// \note Marks the request as seeded (see seeded_request()) until the next restore_request_settings().
 	void set_seed(uint64_t seed);
+
+	/// \brief Whether the current request set a seed
+	/// \note Speculative engines then decide when to speculate from the tokens alone, so the same seed gives the same text.
+	bool seeded_request() const { return this->seeded_request_; }
 
 	/// \brief Start the ttft timer
 	/// \return the ttft timer

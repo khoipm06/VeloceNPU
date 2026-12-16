@@ -10,6 +10,18 @@ function(flm_add_devkit_engine target_name)
     set(_engine_dir "${_devkit_root}/detail/${target_name}")
 
     file(GLOB _engine_sources CONFIGURE_DEPENDS "${_engine_dir}/*.cpp")
+    file(GLOB _engine_spec_sources CONFIGURE_DEPENDS
+        "${_engine_dir}/verify/*.cpp"
+        "${_engine_dir}/speculate/*.cpp"
+    )
+    if(_engine_spec_sources)
+        list(APPEND _engine_sources ${_engine_spec_sources})
+        if(MSVC)
+            set_source_files_properties(${_engine_spec_sources} PROPERTIES COMPILE_OPTIONS /fp:precise)
+        else()
+            set_source_files_properties(${_engine_spec_sources} PROPERTIES COMPILE_OPTIONS -fno-fast-math)
+        endif()
+    endif()
     add_library("${target_name}" SHARED ${_engine_sources})
 
     if(MSVC)

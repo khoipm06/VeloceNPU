@@ -12,8 +12,9 @@ whisper_npu::Impl::Impl(Whisper_Config config, npu_xclbin_manager *npu_instance,
     this->decoder = std::make_unique<WhisperDecoder>(config, npu_instance, this->aie2_runner.get());
     this->lm_head = std::make_unique<WhisperLMHead>(config, npu_instance, this->aie2_runner.get());
 
-    this->final_layer_norm_weights = buffer<bf16>(WHISPER_D);
-    this->final_layer_norm_biases = buffer<bf16>(WHISPER_D);
+    const int d_model = config.get<int>("d_model", 0);
+    this->final_layer_norm_weights = buffer<bf16>(d_model);
+    this->final_layer_norm_biases = buffer<bf16>(d_model);
 }
 
 void whisper_npu::Impl::load_weights(Q4NX& q4nx){

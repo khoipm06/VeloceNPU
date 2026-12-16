@@ -40,8 +40,8 @@ bool WhisperEncoder::_aie2_try_init(npu_xclbin_manager* npu_instance, flm::q4nx:
     this->o_biases.resize(num_hidden_layers);
     this->fc1_biases.resize(num_hidden_layers);
     this->fc2_biases.resize(num_hidden_layers);
-    this->cross_attn_v_proj_biases.resize(WHISPER_DECODER_LAYERS);
-    for (size_t i = 0; i < num_hidden_layers; i++) {
+    this->cross_attn_v_proj_biases.resize(num_decoder_layers);
+    for (int i = 0; i < num_hidden_layers; i++) {
         this->attn_norm_weights[i] = buffer<bf16>(hidden_size);
         this->attn_norm_biases[i] = buffer<bf16>(hidden_size);
         this->mlp_norm_weights[i] = buffer<bf16>(hidden_size);
@@ -52,21 +52,22 @@ bool WhisperEncoder::_aie2_try_init(npu_xclbin_manager* npu_instance, flm::q4nx:
         this->fc1_biases[i] = buffer<bf16>(intermediate_size);
         this->fc2_biases[i] = buffer<bf16>(hidden_size);
     }
-    for (size_t i = 0; i < WHISPER_DECODER_LAYERS; i++) {
+    for (int i = 0; i < num_decoder_layers; i++) {
         this->cross_attn_v_proj_biases[i] = buffer<bf16>(DV);
     }
-    this->conv1d_1_weight = buffer<bf16>(1280 * 128 * 3);
-    this->conv1d_1_bias   = buffer<bf16>(1280);
-    this->conv1d_2_weight = buffer<bf16>(1280 * 1280 * 3);
-    this->conv1d_2_bias   = buffer<bf16>(1280);
-    this->positional_embedding = buffer<bf16>(1536 * 1280);
+    const int mel_bins = dims.mel_bins;
+    this->conv1d_1_weight = buffer<bf16>(static_cast<size_t>(D) * mel_bins * 3);
+    this->conv1d_1_bias   = buffer<bf16>(D);
+    this->conv1d_2_weight = buffer<bf16>(static_cast<size_t>(D) * D * 3);
+    this->conv1d_2_bias   = buffer<bf16>(D);
+    this->positional_embedding = buffer<bf16>(static_cast<size_t>(L) * D);
     this->encoder_layer_norm_weights = buffer<bf16>(hidden_size);
     this->encoder_layer_norm_biases = buffer<bf16>(hidden_size);
     this->residual_f32.assign(static_cast<size_t>(L) * D, 0.0f);
-    this->KV_CACHE = buffer<bf16>(WHISPER_DECODER_LAYERS * (L * DK + L * DV));
+    this->KV_CACHE = buffer<bf16>(static_cast<size_t>(num_decoder_layers) * (static_cast<size_t>(L) * DK + static_cast<size_t>(L) * DV));
     std::memset(this->KV_CACHE.data(), 0, this->KV_CACHE.size() * sizeof(bf16));
     this->aie2->layers.resize(num_hidden_layers);
-    this->aie2->xattn.resize(WHISPER_DECODER_LAYERS);
+    this->aie2->xattn.resize(num_decoder_layers);
     return true;
 }
 
@@ -127,21 +128,22 @@ void WhisperEncoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
     load_bf16_serial(this->encoder_layer_norm_weights, "model.encoder.layer_norm.weight");
     load_bf16_serial(this->encoder_layer_norm_biases, "model.encoder.layer_norm.bias");
 
-    st.conv1_w.assign(static_cast<size_t>(1280) * (3 * 128), 0);
-    for (int oc = 0; oc < 1280; ++oc) {
-        for (int c = 0; c < 128; ++c) {
+    const int mel_bins = dims.mel_bins;
+    st.conv1_w.assign(static_cast<size_t>(D) * (3 * mel_bins), 0);
+    for (int oc = 0; oc < D; ++oc) {
+        for (int c = 0; c < mel_bins; ++c) {
             for (int k = 0; k < 3; ++k) {
-                st.conv1_w[static_cast<size_t>(oc) * (3 * 128) + k * 128 + c] =
-                    flm::q4nx::u16p(conv1d_1_weight.data())[((static_cast<size_t>(oc) * 128) + c) * 3 + k];
+                st.conv1_w[static_cast<size_t>(oc) * (3 * mel_bins) + k * mel_bins + c] =
+                    flm::q4nx::u16p(conv1d_1_weight.data())[((static_cast<size_t>(oc) * mel_bins) + c) * 3 + k];
             }
         }
     }
-    st.conv2_w.assign(static_cast<size_t>(1280) * (3 * 1280), 0);
-    for (int oc = 0; oc < 1280; ++oc) {
-        for (int ic = 0; ic < 1280; ++ic) {
+    st.conv2_w.assign(static_cast<size_t>(D) * (3 * D), 0);
+    for (int oc = 0; oc < D; ++oc) {
+        for (int ic = 0; ic < D; ++ic) {
             for (int k = 0; k < 3; ++k) {
-                st.conv2_w[static_cast<size_t>(oc) * (3 * 1280) + k * 1280 + ic] =
-                    flm::q4nx::u16p(conv1d_2_weight.data())[((static_cast<size_t>(oc) * 1280) + ic) * 3 + k];
+                st.conv2_w[static_cast<size_t>(oc) * (3 * D) + k * D + ic] =
+                    flm::q4nx::u16p(conv1d_2_weight.data())[((static_cast<size_t>(oc) * D) + ic) * 3 + k];
             }
         }
     }
@@ -228,13 +230,13 @@ void WhisperEncoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
 
     const size_t xk_bytes = static_cast<size_t>(DK) * DK * 5 / 8;
     const size_t xv_bytes = static_cast<size_t>(DV) * DV * 5 / 8;
-    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+    for (int layer_idx = 0; layer_idx < num_decoder_layers; ++layer_idx) {
         st.xattn[layer_idx].storage.resize(xk_bytes + xv_bytes);
     }
-    std::vector<uint8_t> xattn_loaded(WHISPER_DECODER_LAYERS, 0);
+    std::vector<uint8_t> xattn_loaded(num_decoder_layers, 0);
     if (mapped) {
         #pragma omp parallel for num_threads(flm::q4nx::host_threads()) schedule(static)
-        for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+        for (int layer_idx = 0; layer_idx < num_decoder_layers; ++layer_idx) {
             const std::string pfx = "model.decoder.layers." + std::to_string(layer_idx) + ".encoder_attn";
             auto& xw = st.xattn[layer_idx];
             if (try_load_bf16_mapped(this->cross_attn_v_proj_biases[layer_idx], pfx + ".v_proj.bias") &&
@@ -244,7 +246,7 @@ void WhisperEncoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
             }
         }
     }
-    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+    for (int layer_idx = 0; layer_idx < num_decoder_layers; ++layer_idx) {
         if (xattn_loaded[layer_idx]) continue;
         const std::string pfx = "model.decoder.layers." + std::to_string(layer_idx) + ".encoder_attn";
         q4nx.load_weights(this->cross_attn_v_proj_biases[layer_idx], pfx + ".v_proj.bias");
@@ -257,10 +259,12 @@ void WhisperEncoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
 void WhisperEncoder::_aie2_conv_front_end(const buffer<bf16>& mel)
 {
     auto& st = *this->aie2;
-    constexpr int MEL = 128, MEL_FRAMES = 3000, C = 1280;
+    const int MEL = dims.mel_bins;
+    constexpr int MEL_FRAMES = WHISPER_MEL_FRAMES;
+    const int C = D;
     constexpr int n_out = MEL_FRAMES / 2;
     if (mel.size() < static_cast<size_t>(MEL) * static_cast<size_t>(MEL_FRAMES)) {
-        throw std::runtime_error("whisper_npu: mel input buffer smaller than 128x3000");
+        throw std::runtime_error("whisper_npu: mel input buffer smaller than expected");
     }
 
     std::vector<uint16_t> mel_pad(static_cast<size_t>(MEL_FRAMES + 2) * MEL, 0);
@@ -389,7 +393,7 @@ buffer<bf16> WhisperEncoder::_aie2_forward(buffer<bf16>& mel_feature)
 
     std::memset(KV_CACHE.data(), 0, KV_CACHE.size() * sizeof(bf16));
     uint16_t* out_ptr = flm::q4nx::u16p(KV_CACHE.data());
-    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; ++layer_idx) {
+    for (int layer_idx = 0; layer_idx < num_decoder_layers; ++layer_idx) {
         const auto& xw = st.xattn[layer_idx];
         run_linear(out_ptr, DK, xw.w_k, x_buf.data(), D, "xattn_k");
         out_ptr += static_cast<size_t>(L) * DK;

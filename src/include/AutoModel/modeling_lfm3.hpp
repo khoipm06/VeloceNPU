@@ -11,6 +11,8 @@
 
 #include <vector>
 
+class lfm3_npu;
+
 /************              LFM3 family            **************/
 class LFM3 : public AutoModel {
 private:
@@ -59,6 +61,8 @@ private:
     flm::lfm3::AudioClipInput preprocess_audio_pcm(const audio_data_t& audio);
     flm::lfm3::AudioClipInput preprocess_audio_file(const std::string& filename);
     flm::lfm3::AudioClipInput preprocess_audio_base64(const std::string& base64_str);
+    std::string _speculative_generate(lfm3_npu& engine, chat_meta_info_t& meta_info, int length_limit,
+                                      std::ostream& os, std::function<bool()> is_cancelled);
 
 public:
     LFM3(flm_rt::device* npu_device_inst);
