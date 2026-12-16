@@ -25,6 +25,7 @@ function(flm_add_devkit_engine target_name)
     file(GLOB _engine_sub_sources CONFIGURE_DEPENDS
         "${_engine_dir}/audio/*.cpp"
         "${_engine_dir}/decoder/*.cpp"
+        "${_engine_dir}/align/*.cpp"
         "${_engine_dir}/npu/*.cpp"
     )
     if(_engine_sub_sources)
@@ -96,6 +97,13 @@ function(flm_add_devkit_engine target_name)
         )
         if(FLM_ENGINE_NATIVE_ARCH)
             target_compile_options("${target_name}" PRIVATE -march=native)
+        endif()
+    endif()
+    if(target_name STREQUAL "cohere_asr_npu")
+        if(MSVC)
+            target_compile_options("${target_name}" PRIVATE /fp:precise /FIclimits)
+        else()
+            target_compile_options("${target_name}" PRIVATE -fno-fast-math -include climits -mavx512bf16)
         endif()
     endif()
 

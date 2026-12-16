@@ -40,6 +40,7 @@
 #include "npu/cohere_asr_chain.hpp"
 #include "npu/cohere_asr_align_npu.hpp"
 #include "npu/cohere_asr_dec_chain.hpp"
+#include "cohere_asr_npu_aie2.hpp"
 
 namespace {
 using clk = std::chrono::steady_clock;
@@ -199,6 +200,7 @@ int decode_batch() {
 struct cohere_asr_npu::Impl {
     std::mutex npu_mu;   // the encoder chain's and its gemm's calls
     std::unique_ptr<cohere_asr_gemm_npu> gemm;
+    std::unique_ptr<cohere_asr_gemm_aie2> aie2_gemm; // AIE2 (NPU1) 16-core BF16 GEMM encoder backend
     // COHERE_ASR_DECODER=npu: cohere_enc.xclbin's context (ring) or cohere_dec.xclbin; destroyed after the chain, whose ring
     // plans hold runs of its apps and its caches
     std::unique_ptr<cohere_asr_dec_chain> dec_npu;
@@ -589,7 +591,23 @@ cohere_asr_npu::cohere_asr_npu(npu_xclbin_manager* npu, const std::string& model
         if (!fs::exists(p)) throw std::runtime_error("cohere_asr_npu: " + p.string() + " not found");
     auto I = std::make_unique<Impl>();
     npu_app_manager* enc_mgr = nullptr;   // cohere_enc's, when the chain is up
-    if (npu && !gemm_xclbin.empty()) {
+    const bool is_aie2 = cohere_asr_gemm_aie2::is_aie2_device(npu);
+    if (is_aie2) {
+        const std::string mode = part_mode("COHERE_ASR_ENCODER", "pass", "chain");
+        if (mode != "chain" && mode != "pass" && mode != "gemm" && mode != "host")
+            throw std::runtime_error("cohere_asr_npu: COHERE_ASR_ENCODER is chain, pass, gemm or host");
+        if (mode == "host") {
+            I->why_not_chain = "COHERE_ASR_ENCODER=host";
+        } else {
+            I->aie2_gemm = cohere_asr_gemm_aie2::try_create(npu, gemm_xclbin, I->why_not_chain);
+            if (I->aie2_gemm) {
+                I->encoder = "gemm (aie2)";
+                I->why_not_chain.clear();
+            }
+        }
+        I->why_not_npu_aligner = "AIE2 uses host aligner";
+        I->why_not_npu_decoder = "AIE2 uses host AVX-512 decoder";
+    } else if (npu && !gemm_xclbin.empty()) {
         // COHERE_ASR_ENCODER=chain (default): the blocks as one chain in cohere_enc.xclbin's context, the subsampler's
         // products in it too; pass: the encoder side as one NPU pass in that context (cohere_asr_chain::encode: the
         // subsampler to the cross keys / values and the alignment heads' products; the chain when the package cannot);
@@ -667,13 +685,15 @@ cohere_asr_npu::cohere_asr_npu(npu_xclbin_manager* npu, const std::string& model
     } else {
         I->why_not_npu_aligner = "no NPU";
     }
-    I->enc = std::make_unique<cohere_asr_encoder>(weights.string(), cohere_asr_encoder_config{}, I->gemm.get(), false, I->chain.get());
+    cohere_asr_gemm* active_gemm = I->aie2_gemm ? static_cast<cohere_asr_gemm*>(I->aie2_gemm.get())
+                                                : static_cast<cohere_asr_gemm*>(I->gemm.get());
+    I->enc = std::make_unique<cohere_asr_encoder>(weights.string(), cohere_asr_encoder_config{}, active_gemm, false, I->chain.get());
     I->dec = std::make_unique<cohere_asr_decoder>(weights.string());
     // COHERE_ASR_DECODER=npu: the batched decoder's steps on the NPU (cohere_dec.xclbin + cohere_dec.switches beside
     // audio_gemm.xclbin; COHERE_ASR_DECODE_BATCH slots, the control loop on the host); host (default)
     const std::string dec_mode = part_mode("COHERE_ASR_DECODER", "npu", "host");
     if (dec_mode != "host" && dec_mode != "npu") throw std::runtime_error("cohere_asr_npu: COHERE_ASR_DECODER is host or npu");
-    if (dec_mode == "npu") {
+    if (!is_aie2 && dec_mode == "npu") {
         const fs::path dir = fs::path(gemm_xclbin).parent_path();
         const fs::path dec_xclbin = dir / "cohere_dec.xclbin", dec_switches = dir / "cohere_dec.switches";
         // one context: the decoder's apps in cohere_enc, the pass leaves each chunk there (ring slots); else cohere_dec
@@ -716,7 +736,7 @@ cohere_asr_npu::cohere_asr_npu(npu_xclbin_manager* npu, const std::string& model
         }
     }
     I->tok = std::make_unique<cohere_asr_tokenizer>(tokenizer.string());
-    I->heads = std::make_unique<cohere_asr_align_heads>(weights.string(), I->gemm.get());
+    I->heads = std::make_unique<cohere_asr_align_heads>(weights.string(), active_gemm);
     impl_ = I.release();
 }
 
@@ -757,6 +777,11 @@ std::vector<cohere_asr_npu::chunk> cohere_asr_npu::transcribe(const float* sampl
         throw std::invalid_argument("cohere_asr_npu: unsupported language '" + opt.language + "'");
     I.t = {};
     if (opt.timestamps && !opt.ctc_labels) throw std::invalid_argument("cohere_asr_npu: timestamps need options::ctc_labels");
+    struct aie2_profile_guard {
+        cohere_asr_gemm_aie2* g;
+        ~aie2_profile_guard() { if (g) g->flush_profile(); }
+    } aie2_pg{I.aie2_gemm.get()};
+    if (I.aie2_gemm) I.aie2_gemm->begin_transcribe();
     if (decode_batch() > 1 || I.dec_npu) return I.transcribe_batched(samples, n, opt, decode_batch(), on_chunk, cancelled);
     const std::vector<int> prompt = I.tok->prompt(opt.language, opt.punctuation, opt.verbatim);
     const bool timed = opt.timestamps && opt.ctc_labels;

@@ -202,7 +202,8 @@ if(NOT WIN32 AND NOT FLM_USE_HRX
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/phi4_npu/phi4_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/gemma_text_npu/gemma_text_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/nanbeige_npu/nanbeige_npu.cpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/parakeet_tdt_npu.cpp")
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/parakeet_tdt_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/cohere_asr_npu/cohere_asr_npu.cpp")
     set(_flm_build_aie2_engines_default ON)
 endif()
 option(FLM_BUILD_AIE2_ENGINES "Build AIE2-capable engines from flm-dev-kit" ${_flm_build_aie2_engines_default})
@@ -683,6 +684,7 @@ if(FLM_BUILD_AIE2_ENGINES)
     flm_add_devkit_engine(nanbeige_npu)
     if(FLM_ENABLE_AUDIO)
         flm_add_devkit_engine(parakeet_tdt_npu)
+        flm_add_devkit_engine(cohere_asr_npu)
     endif()
 endif()
 
@@ -1059,7 +1061,7 @@ else()
     if(FLM_BUILD_AIE2_ENGINES)
         set(_flm_aie2_install_engines lfm2_npu llama_npu qwen3_npu qwen3_rerank_npu gemma_embedding whisper_npu qwen2_npu phi4_npu gemma_text_npu nanbeige_npu)
         if(FLM_ENABLE_AUDIO)
-            list(APPEND _flm_aie2_install_engines parakeet_tdt_npu)
+            list(APPEND _flm_aie2_install_engines parakeet_tdt_npu cohere_asr_npu)
         endif()
         foreach(_aie2_eng ${_flm_aie2_install_engines})
             list(FILTER _flm_prebuilt_libs EXCLUDE REGEX "/lib${_aie2_eng}\\.so[^/]*$")

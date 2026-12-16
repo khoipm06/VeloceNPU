@@ -15,6 +15,7 @@
             "whisper:medium",
             "parakeet-tdt-v2:0.6b",
             "parakeet-tdt-v3:0.6b",
+            "cohere-transcribe2:nano",
             "gemma3:1b",
             "llama3.2:1b",
             "llama3.2:3b",

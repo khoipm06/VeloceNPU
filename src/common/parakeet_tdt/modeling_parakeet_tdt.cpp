@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <filesystem>
 #include <stdexcept>
 
 #include "audio/audio_reader.hpp"
 #include "npu_utils/npu_utils.hpp"
+#include "utils/npu_platform.hpp"
 #include "utils/utils.hpp"
 #include "whisper/language_table.hpp"
 #include "models/parakeet_tdt/flm/aie2p/parakeet_tdt_npu.hpp"
@@ -51,7 +53,10 @@ void ParakeetASR::load_model(const std::string& model_path, const std::string& x
     if (family != "parakeet-tdt-v2" && family != "parakeet-tdt-v3")
         throw std::runtime_error("Parakeet-TDT: unknown family " + family);
     multilingual_ = family == "parakeet-tdt-v3";
-    if (!xclbin_dir.empty()) {
+    const bool aie2 = utils::is_aie2_host();
+    if (aie2 && device_) {
+        npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu1, device_, preemption_);
+    } else if (!xclbin_dir.empty()) {
         const fs::path xclbin = fs::path(xclbin_dir) / "block_fused.xclbin";
         if (!fs::exists(xclbin)) throw std::runtime_error("Parakeet-TDT: " + xclbin.string() + " not found");
         npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device_, preemption_);

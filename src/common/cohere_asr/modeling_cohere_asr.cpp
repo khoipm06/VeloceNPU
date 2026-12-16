@@ -15,6 +15,7 @@
 #include "nlohmann/json.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tokenizer/tokenizers_cpp.h"
+#include "utils/npu_platform.hpp"
 #include "utils/utils.hpp"
 #include "models/cohere_asr/flm/aie2p/cohere_asr_npu.hpp"
 
@@ -82,7 +83,11 @@ CohereASR::~CohereASR() = default;
 void CohereASR::load_model(const std::string& model_path, const std::string& xclbin_dir) {
     namespace fs = std::filesystem;
     std::string xclbin;
-    if (!xclbin_dir.empty()) {
+    const bool aie2 = utils::is_aie2_host();
+    if (aie2 && device_) {
+        xclbin = xclbin_dir;
+        npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu1, device_, preemption_);
+    } else if (!xclbin_dir.empty()) {
         xclbin = (fs::path(xclbin_dir) / "audio_gemm.xclbin").string();
         if (!fs::exists(xclbin)) throw std::runtime_error("Cohere Transcribe: " + xclbin + " not found");
         npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device_, preemption_);
