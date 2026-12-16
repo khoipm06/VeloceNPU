@@ -12,6 +12,7 @@
 #include "qwen3_5vl_prefill.hpp"
 #include "utils/avx512_util.hpp"
 #include "embedding_q8_0.hpp"
+#include "qwen3_5vl_npu_aie2.hpp"
 
 struct qwen3_5vl_npu::Impl{
     /// @brief constexprs
@@ -30,6 +31,7 @@ struct qwen3_5vl_npu::Impl{
     npu_xclbin_manager *npu;
     bool is_vlm;
     qwen3_5vl_desc desc;
+    std::unique_ptr<flm::qwen3_5vl_aie2::Aie2Bridge> aie2;
     std::unique_ptr<qwen3_5vl_prefill_context> pctx;
     uint32_t MAX_L;
     /// @brief the one copy checkpoint()/restore() keep; saved states of any other kind live with the caller
@@ -132,6 +134,8 @@ struct qwen3_5vl_npu::Impl{
 
     std::vector<int> get_input_idx(std::vector<bool>& vision_mask, std::vector<int>& tokens, qwen3_5vl_image_payload_t* image_payload);
     void _set_rope_rms_weights(int idx);
+    flm::qwen3_5vl_aie2::LayerConfig _aie2_layer_config();
+    std::vector<flm::qwen3_5vl_aie2::LayerBuffers> _aie2_layer_buffers();
     inline bool is_attn_layer(int layer_idx) {return (layer_idx % full_attention_interval) == (full_attention_interval - 1); }
     inline bool is_first_linear_layer(int layer_idx) {return (layer_idx % full_attention_interval) == 0; }
 

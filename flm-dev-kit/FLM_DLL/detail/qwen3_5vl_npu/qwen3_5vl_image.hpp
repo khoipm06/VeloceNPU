@@ -10,6 +10,7 @@
 #include "vision/rot_pos_emb.hpp"
 #include "vision/norm.hpp"
 #include "qwen3_5vl_launch.hpp"
+#include "qwen3_5vl_npu_aie2.hpp"
 
 class Qwen3_5VLImageEncoder{
 
@@ -17,13 +18,15 @@ class Qwen3_5VLImageEncoder{
 
         ~Qwen3_5VLImageEncoder();
         void init_weights(SafeTensors &q4nx);
-        Qwen3_5VLImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, qwen3_5vl_npu* parent_npu_ptr);
+        Qwen3_5VLImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, qwen3_5vl_npu* parent_npu_ptr,
+                              const flm::qwen3_5vl_aie2::Aie2Bridge* aie2_bridge = nullptr);
 
         std::vector<std::vector<bf16>> encode(  void* image_payload_ptr);
 
         LM_Config config;
         npu_xclbin_manager *npu;
         qwen3_5vl_npu* parent_npu_ptr;
+        const flm::qwen3_5vl_aie2::Aie2Bridge* aie2 = nullptr;
 
         unsigned int QWEN3_5_VISION_EMBED_DIM;
         unsigned int QWEN3_5_VISION_NUM_HEADS;

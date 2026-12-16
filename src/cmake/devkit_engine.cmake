@@ -160,6 +160,24 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_minicpm_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
         endif()
         target_sources("${target_name}" PRIVATE ${_minicpm_img} ${_minicpm_dequant})
+    elseif(target_name STREQUAL "qwen3_5vl_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        file(GLOB _qwen3_5vl_extra CONFIGURE_DEPENDS
+            "${_devkit_root}/detail/vision_common/*.cpp"
+            "${_devkit_root}/detail/gemm/*.cpp"
+            "${_devkit_root}/detail/lm_head/*.cpp"
+        )
+        file(GLOB _qwen3_5vl_dequant CONFIGURE_DEPENDS "${_devkit_root}/detail/dequant/*.cpp")
+        if(NOT MSVC AND _qwen3_5vl_dequant)
+            set_source_files_properties(${_qwen3_5vl_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+        if(NOT MSVC)
+            file(GLOB _qwen3_5vl_spec CONFIGURE_DEPENDS "${_engine_dir}/speculate/*.cpp")
+            if(_qwen3_5vl_spec)
+                set_source_files_properties(${_qwen3_5vl_spec} PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-mavx512bf16")
+            endif()
+        endif()
+        target_sources("${target_name}" PRIVATE ${_qwen3_5vl_extra} ${_qwen3_5vl_dequant})
     endif()
 
     find_package(OpenMP REQUIRED)

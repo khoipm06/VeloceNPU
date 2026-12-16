@@ -7,6 +7,7 @@
 #include "hunyuan_npu_aie2.hpp"
 #include "qwen2vl_npu_aie2.hpp"
 #include "qwen3vl_npu_aie2.hpp"
+#include "qwen3_5vl_npu_aie2.hpp"
 #include "minicpm_ocr_npu_aie2.hpp"
 #include "minicpm_v_4_7_npu_aie2.hpp"
 #include "minicpm_v_4_7_bf16_npu_aie2.hpp"
@@ -839,6 +840,146 @@ void test_minicpm_v_q80_dequant_scalar() {
     }
 }
 
+void test_qwen3_5vl_dequant_and_vision_unpack_scalar() {
+    using namespace flm::qwen3_5vl_aie2;
+    auto bf_to_f = [](uint16_t b) -> float {
+        return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+    };
+    auto f_to_bf = [](float f) -> uint16_t {
+        uint32_t u = std::bit_cast<uint32_t>(f);
+        u += 0x7fffU + ((u >> 16) & 1U);
+        return static_cast<uint16_t>(u >> 16);
+    };
+
+    // 1. Q4_K (vblocks=2, streams=1) body weight submatrix parity
+    constexpr int K = 512;
+    constexpr int N = 64;
+    constexpr int blocks_per_row = K / kQbCols;
+    {
+        std::vector<uint8_t> w(static_cast<size_t>((N / kQbRows) * blocks_per_row) * kQ4kChunkBytes, 0);
+        std::vector<float> ref(static_cast<size_t>(N) * K, 0.0f);
+        for (int rb = 0; rb < N / kQbRows; ++rb) {
+            for (int cb = 0; cb < blocks_per_row; ++cb) {
+                uint8_t* blk = w.data() + block_offset(rb, cb, blocks_per_row, kQ4kChunkBytes, /*vblocks=*/2, /*streams=*/1);
+                uint8_t* s8 = blk;
+                uint8_t* m8 = blk + kQbGroups * kQbRows;
+                uint8_t* qs = blk + 2 * kQbGroups * kQbRows;
+                uint16_t* S = reinterpret_cast<uint16_t*>(qs + kQbCols * (kQbRows / 2));
+                uint16_t* negM = S + kQbRows;
+                for (int r = 0; r < kQbRows; ++r) {
+                    S[r] = f_to_bf(0.02f * static_cast<float>(((rb * 5 + r) % 7) + 1));
+                    negM[r] = f_to_bf(-0.01f * static_cast<float>(((cb * 3 + r) % 5) + 1));
+                    for (int g = 0; g < kQbGroups; ++g) {
+                        s8[g * kQbRows + r] = static_cast<uint8_t>((rb + cb + g + r) % 15 + 1);
+                        m8[g * kQbRows + r] = static_cast<uint8_t>((rb * 2 + g + r) % 9);
+                    }
+                }
+                for (int c = 0; c < kQbCols; ++c) {
+                    const int g = c >> 5;
+                    for (int r = 0; r < kQbRows; ++r) {
+                        const uint8_t q = static_cast<uint8_t>((rb * 7 + cb * 3 + r * 5 + c) & 0x0FU);
+                        const size_t idx = static_cast<size_t>(c) * (kQbRows / 2) + (r >> 1);
+                        if ((r & 1) == 0) qs[idx] = static_cast<uint8_t>((qs[idx] & 0xF0U) | q);
+                        else qs[idx] = static_cast<uint8_t>((qs[idx] & 0x0FU) | (q << 4));
+                        const float sc = bf_to_f(S[r]) * static_cast<float>(s8[g * kQbRows + r]);
+                        const float mn = bf_to_f(negM[r]) * static_cast<float>(m8[g * kQbRows + r]);
+                        ref[static_cast<size_t>(rb * kQbRows + r) * K + (cb * kQbCols + c)] =
+                            bf_to_f(f_to_bf(static_cast<float>(q) * sc + mn));
+                    }
+                }
+            }
+        }
+        constexpr int n0 = 17, k0 = 240, nv = 24, kv = 40, stride = 64;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0);
+        dequant_layout_submatrix_bf16(w.data(), K, /*is_q80=*/false, 2, 1, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (bf_to_f(dst[static_cast<size_t>(r) * stride + c]) != ref[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::qwen3_5vl_aie2::dequant_layout_submatrix_bf16 Q4_K vblocks=2 parity");
+    }
+
+    // 2. Q8_0 (vblocks=4, streams=2) lm_head weight submatrix parity
+    {
+        constexpr int N_lm = 128;
+        std::vector<uint8_t> w(static_cast<size_t>((N_lm / kQbRows) * blocks_per_row) * kQ80ChunkBytes, 0);
+        std::vector<float> ref(static_cast<size_t>(N_lm) * K, 0.0f);
+        for (int rb = 0; rb < N_lm / kQbRows; ++rb) {
+            for (int cb = 0; cb < blocks_per_row; ++cb) {
+                uint8_t* blk = w.data() + block_offset(rb, cb, blocks_per_row, kQ80ChunkBytes, /*vblocks=*/4, /*streams=*/2);
+                uint16_t* sc_ptr = reinterpret_cast<uint16_t*>(blk);
+                int8_t* qs = reinterpret_cast<int8_t*>(blk + kQbGroups * kQbRows * sizeof(uint16_t));
+                for (int r = 0; r < kQbRows; ++r) {
+                    for (int g = 0; g < kQbGroups; ++g) {
+                        sc_ptr[g * kQbRows + r] = f_to_bf(0.0125f * static_cast<float>(((rb * 3 + cb + g + r) % 7) + 1));
+                    }
+                }
+                for (int c = 0; c < kQbCols; ++c) {
+                    for (int r = 0; r < kQbRows; ++r) {
+                        const int8_t q = static_cast<int8_t>(((rb * 19 + cb * 13 + r * 3 + c * 7) % 127) - 63);
+                        qs[static_cast<size_t>(c) * kQbRows + r] = q;
+                        const float val = static_cast<float>(q) * bf_to_f(sc_ptr[(c >> 5) * kQbRows + r]);
+                        ref[static_cast<size_t>(rb * kQbRows + r) * K + (cb * kQbCols + c)] = bf_to_f(f_to_bf(val));
+                    }
+                }
+            }
+        }
+        constexpr int n0 = 52, k0 = 248, nv = 30, kv = 32, stride = 48;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0);
+        dequant_layout_submatrix_bf16(w.data(), K, /*is_q80=*/true, 4, 2, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (bf_to_f(dst[static_cast<size_t>(r) * stride + c]) != ref[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::qwen3_5vl_aie2::dequant_layout_submatrix_bf16 Q8_0 lm_head {4,2} parity");
+    }
+
+    // 3. Vision (tile_n, tile_k) blocked BF16 weight unpack parity + stride guard
+    {
+        constexpr int VN = 128, VK = 256, tile_n = 32, tile_k = 64;
+        const int k_blocks = VK / tile_k;
+        std::vector<uint16_t> ref(static_cast<size_t>(VN) * VK, 0);
+        std::vector<uint16_t> blocked(static_cast<size_t>(VN) * VK, 0);
+        for (int r = 0; r < VN; ++r) {
+            for (int c = 0; c < VK; ++c) {
+                const uint16_t v = static_cast<uint16_t>(0x3C00U + ((r * 37 + c * 13) & 0x03FFU));
+                ref[static_cast<size_t>(r) * VK + c] = v;
+                const size_t off = ((static_cast<size_t>(r / tile_n) * k_blocks + (c / tile_k)) * tile_n + (r % tile_n)) * tile_k + (c % tile_k);
+                blocked[off] = v;
+            }
+        }
+        constexpr int n0 = 27, k0 = 58, nv = 41, kv = 75, stride = 96;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xCAFEU);
+        unpack_vision_blocked_bf16_tile(blocked.data(), VK, tile_n, tile_k, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != ref[static_cast<size_t>(n0 + r) * VK + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = kv; c < stride; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != 0xCAFEU) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::qwen3_5vl_aie2::unpack_vision_blocked_bf16_tile parity");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -901,6 +1042,7 @@ int main() {
     test_minicpm_v_dequant_and_vision_copy_scalar();
     test_minicpm_v_bf16_unpack_scalar();
     test_minicpm_v_q80_dequant_scalar();
+    test_qwen3_5vl_dequant_and_vision_unpack_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;
