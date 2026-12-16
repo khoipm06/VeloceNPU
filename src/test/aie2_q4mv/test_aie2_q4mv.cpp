@@ -172,6 +172,18 @@ void test_pack_x_header_and_hybrid_planner() {
     EXPECT_TRUE(unaligned_full >= kQ4MvMinN && unaligned_full <= kQ4MvMaxChunkRows &&
                 (unaligned_full % 1024) == 0,
                 "ratio=1.0 on non-row_align-divisible N must clamp to max_npu_rows");
+
+    // Multi-chunk hybrid planning (max_npu_rows = W.rows) for large-vocab lm_head shapes.
+    const int gemma_lm = compute_hybrid_npu_rows(262144, 1280, 0.42, 6.0, kQ4MvRowGroup, 262144);
+    EXPECT_TRUE(gemma_lm > kQ4MvMaxChunkRows && gemma_lm < 262144 && (gemma_lm % kQ4MvRowGroup) == 0,
+                "Gemma3 262K lm_head multi-chunk hybrid must exceed single-chunk cap");
+    const auto gemma_chunks = plan_q4mv_row_chunks(gemma_lm, kQ4MvMaxChunkRows);
+    EXPECT_TRUE(gemma_chunks.size() == 2, "Gemma3 42% lm_head should split into 2 chunks");
+    const int phi4_lm = compute_hybrid_npu_rows(200064, 3072, 0.42, 6.0, kQ4MvRowGroup, 200064);
+    EXPECT_TRUE(phi4_lm > kQ4MvMaxChunkRows && phi4_lm < 200064 && (phi4_lm % kQ4MvRowGroup) == 0,
+                "Phi-4 200K lm_head multi-chunk hybrid must exceed single-chunk cap");
+    const auto phi4_chunks = plan_q4mv_row_chunks(phi4_lm, kQ4MvMaxChunkRows);
+    EXPECT_TRUE(phi4_chunks.size() == 2, "Phi-4 42% lm_head should split into 2 chunks");
 }
 
 #if FLM_AIE2_HAS_XRT
@@ -413,6 +425,25 @@ void test_live_silicon() {
         const double cos_v = cosine_sim(y_npu.data(), y_ref.data(), N_big);
         std::printf("[aie2_q4mv] live multi-chunk Q4_1 70144x512: cos=%.8f\n", cos_v);
         EXPECT_TRUE(cos_v >= 0.99999, "multi-chunk cosine too low");
+
+        // Case E2: Multi-chunk interleaved async hybrid dispatch on same 70144x512 BO
+        {
+            const auto chunks = plan_q4mv_row_chunks(N_big, kQ4MvMaxChunkRows);
+            EXPECT_TRUE(chunks.size() == 2, "expected 2 chunks for 70144 rows");
+            std::vector<float> y_async(static_cast<size_t>(N_big), 0.0f);
+            const uint64_t bytes_per_64 = q4mv_weight_bytes(kQ4MvRowGroup, K_big);
+            for (const auto& [row0, rows] : chunks) {
+                const uint64_t off = static_cast<uint64_t>(row0 / kQ4MvRowGroup) * bytes_per_64;
+                Q4MatvecEngine::AsyncOp op;
+                EXPECT_TRUE(eng.start_async(op, bo_big, off, rows, K_big, false, x.data()),
+                            "multi-chunk start_async failed");
+                EXPECT_TRUE(eng.finish_async(op, y_async.data() + row0),
+                            "multi-chunk finish_async failed");
+            }
+            const double cos_a = cosine_sim(y_async.data(), y_ref.data(), N_big);
+            std::printf("[aie2_q4mv] live multi-chunk async Q4_1 70144x512: cos=%.8f\n", cos_a);
+            EXPECT_TRUE(cos_a >= 0.99999, "multi-chunk async cosine too low");
+        }
     }
 
     // Case F: K=8192 boundary (Q4_0 + Q4_1)
@@ -477,7 +508,7 @@ void test_live_silicon() {
                 st.sync_ms,
                 st.async_wall_ms,
                 st.wait_ms);
-    EXPECT_TRUE(st.calls >= 7 && st.sync_calls >= 6 && st.async_calls == 1 && st.dispatches >= 8,
+    EXPECT_TRUE(st.calls >= 9 && st.sync_calls >= 6 && st.async_calls == 3 && st.dispatches >= 10,
                 "stats accounting mismatch");
     EXPECT_TRUE(st.sync_ms > 0.0 && st.async_wall_ms > 0.0 && st.sync_bytes > 0,
                 "sync/async telemetry fields must be populated");

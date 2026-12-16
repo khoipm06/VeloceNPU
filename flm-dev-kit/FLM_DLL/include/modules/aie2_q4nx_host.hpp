@@ -4505,10 +4505,10 @@ public:
                 ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
             } else if (decode_mode_ == DecodeMode::Hybrid) {
                 const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
-                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup);
+                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup, W.rows);
                 if (npu_rows == W.rows) {
                     ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
-                } else if (npu_rows > 0) {
+                } else if (npu_rows > 0 && npu_rows <= flm::aie2::kQ4MvMaxChunkRows) {
                     flm::aie2::Q4MatvecEngine::AsyncOp op;
                     if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
                         matmul_vec_fused_range(y, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
@@ -4520,6 +4520,43 @@ public:
                             return;
                         }
                     }
+                } else if (npu_rows > flm::aie2::kQ4MvMaxChunkRows) {
+                    const auto chunks = flm::aie2::plan_q4mv_row_chunks(npu_rows, flm::aie2::kQ4MvMaxChunkRows);
+                    const uint64_t bytes_per_64 = flm::aie2::q4mv_weight_bytes(flm::aie2::kQ4MvRowGroup, W.cols);
+                    const int total_rbs = W.rows / QB_ROWS;
+                    const int host_rb_begin = npu_rows / QB_ROWS;
+                    const int host_rbs_total = total_rbs - host_rb_begin;
+                    int host_rb_cur = host_rb_begin;
+                    bool all_ok = !chunks.empty();
+                    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                        const int row0 = chunks[ci].first;
+                        const int rows = chunks[ci].second;
+                        const uint64_t chunk_off = w_off + static_cast<uint64_t>(row0 / flm::aie2::kQ4MvRowGroup) * bytes_per_64;
+                        const int host_rb_end = (ci + 1 == chunks.size())
+                            ? total_rbs
+                            : std::min(total_rbs, host_rb_cur + static_cast<int>(
+                                  (static_cast<int64_t>(host_rbs_total) * rows + npu_rows / 2) / npu_rows));
+                        flm::aie2::Q4MatvecEngine::AsyncOp op;
+                        if (!q4mv_->start_async(op, bo, chunk_off, rows, W.cols, W.is_signed, x)) {
+                            matmul_vec_fused_range(y, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
+                            if (host_rb_cur < total_rbs) {
+                                matmul_vec_fused_range(y, W, x, host_rb_cur, total_rbs);
+                            }
+                            return;
+                        }
+                        if (host_rb_cur < host_rb_end) {
+                            matmul_vec_fused_range(y, W, x, host_rb_cur, host_rb_end);
+                            host_rb_cur = host_rb_end;
+                        }
+                        if (!q4mv_->finish_async_bf16(op, y + row0)) {
+                            matmul_vec_fused_range(y, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
+                            if (host_rb_cur < total_rbs) {
+                                matmul_vec_fused_range(y, W, x, host_rb_cur, total_rbs);
+                            }
+                            return;
+                        }
+                    }
+                    ran_npu = all_ok;
                 }
             }
         }
@@ -4546,10 +4583,10 @@ public:
                 ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
             } else if (decode_mode_ == DecodeMode::Hybrid) {
                 const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
-                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup);
+                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup, W.rows);
                 if (npu_rows == W.rows) {
                     ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
-                } else if (npu_rows > 0) {
+                } else if (npu_rows > 0 && npu_rows <= flm::aie2::kQ4MvMaxChunkRows) {
                     flm::aie2::Q4MatvecEngine::AsyncOp op;
                     if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
                         matmul_vec_fused_f32_range(y_f32, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
@@ -4560,6 +4597,43 @@ public:
                             return;
                         }
                     }
+                } else if (npu_rows > flm::aie2::kQ4MvMaxChunkRows) {
+                    const auto chunks = flm::aie2::plan_q4mv_row_chunks(npu_rows, flm::aie2::kQ4MvMaxChunkRows);
+                    const uint64_t bytes_per_64 = flm::aie2::q4mv_weight_bytes(flm::aie2::kQ4MvRowGroup, W.cols);
+                    const int total_rbs = W.rows / QB_ROWS;
+                    const int host_rb_begin = npu_rows / QB_ROWS;
+                    const int host_rbs_total = total_rbs - host_rb_begin;
+                    int host_rb_cur = host_rb_begin;
+                    bool all_ok = !chunks.empty();
+                    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                        const int row0 = chunks[ci].first;
+                        const int rows = chunks[ci].second;
+                        const uint64_t chunk_off = w_off + static_cast<uint64_t>(row0 / flm::aie2::kQ4MvRowGroup) * bytes_per_64;
+                        const int host_rb_end = (ci + 1 == chunks.size())
+                            ? total_rbs
+                            : std::min(total_rbs, host_rb_cur + static_cast<int>(
+                                  (static_cast<int64_t>(host_rbs_total) * rows + npu_rows / 2) / npu_rows));
+                        flm::aie2::Q4MatvecEngine::AsyncOp op;
+                        if (!q4mv_->start_async(op, bo, chunk_off, rows, W.cols, W.is_signed, x)) {
+                            matmul_vec_fused_f32_range(y_f32, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
+                            if (host_rb_cur < total_rbs) {
+                                matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, total_rbs);
+                            }
+                            return;
+                        }
+                        if (host_rb_cur < host_rb_end) {
+                            matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, host_rb_end);
+                            host_rb_cur = host_rb_end;
+                        }
+                        if (!q4mv_->finish_async(op, y_f32 + row0)) {
+                            matmul_vec_fused_f32_range(y_f32, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
+                            if (host_rb_cur < total_rbs) {
+                                matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, total_rbs);
+                            }
+                            return;
+                        }
+                    }
+                    ran_npu = all_ok;
                 }
             }
         }

@@ -771,6 +771,8 @@ private:
         const auto t_start = std::chrono::steady_clock::now();
         const uint64_t bytes_per_64_rows = q4mv_weight_bytes(kQ4MvRowGroup, K);
         double wait_accum_ms = 0.0;
+        run_.set_arg(3, w_bo.bo);
+        int prev_rows = -1;
 
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
             const int row0 = chunks[ci].first;
@@ -785,13 +787,15 @@ private:
                 if (!pack_q4mv_x_header(x_map_, x_bf16, rows, K, is_signed)) {
                     return false;
                 }
-            } else {
+                x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+                prev_rows = rows;
+            } else if (rows != prev_rows) {
                 update_q4mv_x_stream_groups(x_map_, rows);
+                x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+                prev_rows = rows;
             }
-            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
             run_.set_arg(1, *instr_bo);
-            run_.set_arg(3, w_bo.bo);
             run_.start();
             const auto tw0 = std::chrono::steady_clock::now();
             const ert_cmd_state state = run_.wait();
