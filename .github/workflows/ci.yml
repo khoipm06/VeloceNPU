@@ -395,6 +395,7 @@ jobs:
             dist-xrt/lib/libminicpm_v_4_7_npu.so \
             dist-xrt/lib/libminicpm_v_4_7_bf16_npu.so \
             dist-xrt/lib/libminicpm_v_4_7_q80_npu.so \
+            dist-xrt/lib/libd1o_npu.so \
             dist-xrt/lib/libparakeet_tdt_npu.so \
             dist-xrt/lib/libcohere_asr_npu.so \
             dist-xrt/lib/libqwen3_asr_npu.so; do

@@ -985,6 +985,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "minicpm-v-4.7:1b",
         "minicpm-v-4.7-bf16:1b",
         "minicpm-v-4.7-q80:1b",
+        "d1-omni:600m",
     };
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
@@ -1008,6 +1009,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "minicpm-v-4.7",
         "minicpm-v-4.7-bf16",
         "minicpm-v-4.7-q80",
+        "d1",
     };
     std::set<std::string> actual_qualified_tags;
     for (const auto& tag : models.all_tags) {
@@ -1019,10 +1021,14 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         TEST_REQUIRE(allowed_aie2_families.count(fam) == 1);
     }
     TEST_REQUIRE(actual_qualified_tags == expected_aie2_tags);
+    TEST_REQUIRE(models.is_model_supported("d1-omni:600m"));
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported("qwen3.5-dflash2:4b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3vl-flash:4b"));
     TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));
+    TEST_REQUIRE(!models.is_model_supported("d1-omni:2b"));
+    TEST_REQUIRE(!models.is_model_supported("d1:2b"));
+    TEST_REQUIRE(!models.is_model_supported("d1:3b"));
 }
 
 void test_aie2_overlay_manifests_and_edge_cases() {

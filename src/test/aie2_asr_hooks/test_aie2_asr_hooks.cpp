@@ -12,6 +12,7 @@
 #include "minicpm_v_4_7_npu_aie2.hpp"
 #include "minicpm_v_4_7_bf16_npu_aie2.hpp"
 #include "minicpm_v_4_7_q80_npu_aie2.hpp"
+#include "d1o_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -980,6 +981,122 @@ void test_qwen3_5vl_dequant_and_vision_unpack_scalar() {
     }
 }
 
+void test_d1o_bfp16_and_exact_split_scalar() {
+    // 1. BFP16 block decode roundtrip (exact inverse of encode_block: mantissa * 2^(exp - 133))
+    {
+        constexpr int K = 32;
+        uint8_t row_bfp16[(K / 8) * 9] = {};
+        std::vector<float> expected(K, 0.0f);
+        // Block 0: exp=133 -> scale=1.0, mantissas [-64, -1, 0, 1, 7, 32, 64, 127]
+        row_bfp16[0] = 133;
+        const int8_t q0[8] = {-64, -1, 0, 1, 7, 32, 64, 127};
+        for (int i = 0; i < 8; ++i) {
+            row_bfp16[1 + i] = static_cast<uint8_t>(q0[i]);
+            expected[i] = static_cast<float>(q0[i]);
+        }
+        // Block 1: exp=127 -> scale=2^-6 = 1/64
+        row_bfp16[9] = 127;
+        for (int i = 0; i < 8; ++i) {
+            const int8_t q = static_cast<int8_t>((i - 3) * 16);
+            row_bfp16[10 + i] = static_cast<uint8_t>(q);
+            expected[8 + i] = std::ldexp(static_cast<float>(q), 127 - 133);
+        }
+        // Block 2: zero block
+        row_bfp16[18] = 0;
+        // Block 3: exp=135 -> scale=4.0
+        row_bfp16[27] = 135;
+        for (int i = 0; i < 8; ++i) {
+            const int8_t q = static_cast<int8_t>(i * 8 - 28);
+            row_bfp16[28 + i] = static_cast<uint8_t>(q);
+            expected[24 + i] = std::ldexp(static_cast<float>(q), 135 - 133);
+        }
+        // Test unscrambling with a non-trivial bijection perm
+        std::vector<int32_t> perm(K);
+        for (int k = 0; k < K; ++k) perm[k] = (k * 7 + 5) % K;
+        std::vector<uint16_t> out(K, 0xBEEFU);
+        flm::d1o_aie2::decode_bfp16_row_to_bf16(row_bfp16, K, perm.data(), out.data());
+        bool ok = true;
+        for (int k = 0; k < K; ++k) {
+            const float got = flm::d1o_aie2::bf16_to_f32_scalar(out[perm[k]]);
+            if (std::fabs(got - expected[k]) > 1e-5f) {
+                ok = false;
+                break;
+            }
+        }
+        check_true(ok, "flm::d1o_aie2::decode_bfp16_row_to_bf16 with perm unscrambling");
+    }
+
+    // 2. Exact FP32 -> (hi_bf16, lo_bf16) split preserves >15 bits precision
+    {
+        constexpr int K = 64;
+        std::vector<float> src(K);
+        for (int k = 0; k < K; ++k) {
+            src[k] = std::sin(0.17f * static_cast<float>(k + 1)) * 0.37f + 0.0012345f * static_cast<float>(k - 32);
+        }
+        std::vector<uint16_t> hi(K), lo(K);
+        flm::d1o_aie2::split_exact_f32_row_bf16(src.data(), K, hi.data(), lo.data());
+        bool ok = true;
+        for (int k = 0; k < K; ++k) {
+            const float recon = flm::d1o_aie2::bf16_to_f32_scalar(hi[k]) + flm::d1o_aie2::bf16_to_f32_scalar(lo[k]);
+            if (std::fabs(recon - src[k]) > 5e-5f * (1.0f + std::fabs(src[k]))) {
+                ok = false;
+                break;
+            }
+        }
+        check_true(ok, "flm::d1o_aie2::split_exact_f32_row_bf16 16-bit reconstruction");
+    }
+
+    // 3. Dual-strip exact BFP16 decode + re-split parity
+    {
+        constexpr int K = 16;
+        uint8_t dual[(2 * K / 8) * 9] = {};
+        // Primary strip: block 0 exp=127 (scale 1/64), q=64 -> 1.0f; block 1 exp=127, q=-32 -> -0.5f
+        dual[0] = 127;
+        for (int i = 0; i < 8; ++i) dual[1 + i] = static_cast<uint8_t>(int8_t{64});
+        dual[9] = 127;
+        for (int i = 0; i < 8; ++i) dual[10 + i] = static_cast<uint8_t>(int8_t{-32});
+        // Residual strip: block 0 exp=119 (scale 2^-14), q=16 -> 2^-10 = 1/1024; block 1 q=-8 -> -1/2048
+        dual[18] = 119;
+        for (int i = 0; i < 8; ++i) dual[19 + i] = static_cast<uint8_t>(int8_t{16});
+        dual[27] = 119;
+        for (int i = 0; i < 8; ++i) dual[28 + i] = static_cast<uint8_t>(int8_t{-8});
+        std::vector<uint16_t> hi(K), lo(K);
+        flm::d1o_aie2::decode_exact_bfp16_row_split_bf16(dual, K, hi.data(), lo.data());
+        bool ok = true;
+        for (int k = 0; k < K; ++k) {
+            const float exp = (k < 8) ? (1.0f + 1.0f / 1024.0f) : (-0.5f - 1.0f / 2048.0f);
+            const float recon = flm::d1o_aie2::bf16_to_f32_scalar(hi[k]) + flm::d1o_aie2::bf16_to_f32_scalar(lo[k]);
+            if (std::fabs(recon - exp) > 1e-5f) {
+                ok = false;
+                break;
+            }
+        }
+        check_true(ok, "flm::d1o_aie2::decode_exact_bfp16_row_split_bf16 parity");
+    }
+
+    // 4. SwiGLU slice unpack (raw BF16)
+    {
+        constexpr int H = 16, K = 16;
+        std::vector<uint16_t> W1(H * K), W3(H * K);
+        for (int i = 0; i < H * K; ++i) {
+            W1[i] = static_cast<uint16_t>(0x3F80U + (i & 31));
+            W3[i] = static_cast<uint16_t>(0x4000U + (i & 31));
+        }
+        std::vector<uint16_t> d1(8 * K), d3(8 * K);
+        flm::d1o_aie2::unpack_swiglu_rows_bf16(W1.data(), W3.data(), false, 4, 12, K, nullptr, d1.data(), d3.data());
+        bool ok = true;
+        for (int r = 0; r < 8 && ok; ++r) {
+            for (int k = 0; k < K; ++k) {
+                if (d1[r * K + k] != W1[(4 + r) * K + k] || d3[r * K + k] != W3[(4 + r) * K + k]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::d1o_aie2::unpack_swiglu_rows_bf16 slice parity");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1043,6 +1160,7 @@ int main() {
     test_minicpm_v_bf16_unpack_scalar();
     test_minicpm_v_q80_dequant_scalar();
     test_qwen3_5vl_dequant_and_vision_unpack_scalar();
+    test_d1o_bfp16_and_exact_split_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

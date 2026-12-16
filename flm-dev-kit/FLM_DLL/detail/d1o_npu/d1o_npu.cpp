@@ -40,6 +40,7 @@
 #include "d1o_attn.hpp"
 #include "d1o_audio.hpp"
 #include "d1o_gemm.hpp"
+#include "d1o_npu_aie2.hpp"
 #include "d1o_simd.hpp"
 #include "d1o_util.hpp"
 #include "d1o_vision.hpp"
@@ -316,6 +317,7 @@ struct d1o_npu::Impl {
 
     std::mutex npu_lock;
     d1o_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "D1O"};   // before attn, which points to it
+    std::unique_ptr<flm::d1o_aie2::Aie2Bridge> aie2_bridge;   // before gemm, which points to it
     std::unique_ptr<d1o_gemm> gemm;
     std::unique_ptr<d1o_attn> attn;
     bool prof = false;
@@ -477,15 +479,22 @@ d1o_npu::Impl::Impl(const std::string& model_dir, const std::string& xclbin_dir,
         for (std::string t; std::getline(ss, t, ',');) host_attn.insert(t);
     }
 
-    npu_app_manager* gemm_mgr = mgr->register_xclbin((fs::path(xclbin_dir) / "gemm.xclbin").string());
-    gemm = std::make_unique<d1o_gemm>(gemm_mgr, &npu_lock);
-    // d1o.switches (FLM_Xclbin/LiquidAI/d1o_switches, built with this gemm.xclbin and attn.xclbin): the attention runs
-    // in the GEMM's context; runlists need preemption off
-    if (!mgr->is_preemption_enabled() && ll.ensure(gemm_mgr, (fs::path(xclbin_dir) / "d1o.switches").string())) {
-        header_print("d1o", "attention shares the GEMM hardware context (control-packet switches)");
-        attn = std::make_unique<d1o_attn>(gemm_mgr, &npu_lock, &ll);
+    if (mgr && mgr->get_device_gen() == npu_device::device_npu1) {
+        aie2_bridge = std::make_unique<flm::d1o_aie2::Aie2Bridge>(mgr, xclbin_dir);
+        gemm = std::make_unique<d1o_gemm>(aie2_bridge.get(), &npu_lock);
+        attn = std::make_unique<d1o_attn>(nullptr, &npu_lock);
+        host_attn = {"trunk", "media", "head", "headlast"};
     } else {
-        attn = std::make_unique<d1o_attn>(mgr->register_xclbin((fs::path(xclbin_dir) / "attn.xclbin").string()), &npu_lock);
+        npu_app_manager* gemm_mgr = mgr->register_xclbin((fs::path(xclbin_dir) / "gemm.xclbin").string());
+        gemm = std::make_unique<d1o_gemm>(gemm_mgr, &npu_lock);
+        // d1o.switches (FLM_Xclbin/LiquidAI/d1o_switches, built with this gemm.xclbin and attn.xclbin): the attention runs
+        // in the GEMM's context; runlists need preemption off
+        if (!mgr->is_preemption_enabled() && ll.ensure(gemm_mgr, (fs::path(xclbin_dir) / "d1o.switches").string())) {
+            header_print("d1o", "attention shares the GEMM hardware context (control-packet switches)");
+            attn = std::make_unique<d1o_attn>(gemm_mgr, &npu_lock, &ll);
+        } else {
+            attn = std::make_unique<d1o_attn>(mgr->register_xclbin((fs::path(xclbin_dir) / "attn.xclbin").string()), &npu_lock);
+        }
     }
     head.resize(cfg.value("head_layers", 2));
     weights_path = dir / "model.safetensors";
@@ -1675,6 +1684,7 @@ std::vector<std::vector<float>> d1o_npu::Impl::score(const float* prefix, int P,
         for (const auto& [name, t] : stage_ms) std::fprintf(stderr, "[d1o]   %-22s %8.2f ms\n", name.c_str(), t);
         stage_ms.clear();
     }
+    if (aie2_bridge) aie2_bridge->flush_profile();
     return out;
 }
 

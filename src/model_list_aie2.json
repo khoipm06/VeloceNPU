@@ -47,7 +47,8 @@
             "minicpm-ocr:1.0",
             "minicpm-v-4.7:1b",
             "minicpm-v-4.7-bf16:1b",
-            "minicpm-v-4.7-q80:1b"
+            "minicpm-v-4.7-q80:1b",
+            "d1-omni:600m"
         ]
     },
     "field_patches": {

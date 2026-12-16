@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "d1o_gemm_seq.hpp"
+#include "d1o_npu_aie2.hpp"
 #include "d1o_simd.hpp"
 
 namespace seqg = d1o_gemm_seq;
@@ -243,11 +244,14 @@ void from_dev(B& b, size_t bytes) {
 }  // namespace
 
 d1o_gemm::d1o_gemm(npu_app_manager* mgr, std::mutex* npu_lock)
-    : mgr_(mgr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {
+    : mgr_(mgr), io_app_(mgr ? mgr->create_app() : npu_app{}), mu_(npu_lock ? *npu_lock : own_mu_) {
     if (const char* e = std::getenv("D1O_HOST_GLU")) npu_glu_ = std::atoi(e) == 0;
     if (const char* e = std::getenv("D1O_CHAIN")) chain_ = std::atoi(e) != 0;
     if (const char* e = std::getenv("D1O_CONV_PAIR")) conv_pair_ = std::atoi(e) != 0;
 }
+
+d1o_gemm::d1o_gemm(flm::d1o_aie2::Aie2Bridge* aie2, std::mutex* npu_lock)
+    : mgr_(nullptr), aie2_(aie2), io_app_(), npu_glu_(false), chain_(false), conv_pair_(false), mu_(npu_lock ? *npu_lock : own_mu_) {}
 
 int d1o_gemm::add_weight(const uint16_t* W, int N, int K, const float* bias, const int32_t* perm, bool exact_a) {
     return add(W, false, N, K, bias, perm, exact_a);
@@ -259,6 +263,32 @@ int d1o_gemm::add_weight_bfp16(const uint8_t* W, int N, int K, const float* bias
 
 int d1o_gemm::add(const void* W, bool encoded, int N, int K, const float* bias, const int32_t* perm, bool exact_a) {
     if (N % 16 || K % 16) throw std::runtime_error("d1o_gemm: N and K must be multiples of 16");
+    if (aie2_) {
+        auto w = std::make_unique<weight_t>();
+        w->N = N;
+        w->K = K;
+        w->n_pad = N;
+        w->k_pad = K;
+        w->exact_a = exact_a;
+        if (perm) w->perm.assign(perm, perm + K);
+        w->has_bias = (bias != nullptr);
+        w->bias.assign(N, 0.f);
+        if (bias) std::memcpy(w->bias.data(), bias, (size_t)N * sizeof(float));
+        w->w_bf16.resize((size_t)N * K);
+        if (encoded) {
+            const size_t pitch = (size_t)K / 8 * 9;
+#pragma omp parallel for num_threads(simd::threads())
+            for (int n = 0; n < N; ++n) {
+                flm::d1o_aie2::decode_bfp16_row_to_bf16((const uint8_t*)W + (size_t)n * pitch, K,
+                                                        w->perm.empty() ? nullptr : w->perm.data(),
+                                                        w->w_bf16.data() + (size_t)n * K);
+            }
+        } else {
+            std::memcpy(w->w_bf16.data(), W, (size_t)N * K * sizeof(uint16_t));
+        }
+        weights_.push_back(std::move(w));
+        return (int)weights_.size() - 1;
+    }
     auto w = std::make_unique<weight_t>();
     w->N = N;
     w->K = K;
@@ -288,6 +318,30 @@ int d1o_gemm::add(const void* W, bool encoded, int N, int K, const float* bias, 
 
 int d1o_gemm::add_exact_weight(const float* W, int N, int K, const float* bias, bool exact_a) {
     if (K % 128) throw std::runtime_error("d1o_gemm: an exact weight's K must be a multiple of 128");
+    if (aie2_) {
+        if (N % 16) throw std::runtime_error("d1o_gemm: N and K must be multiples of 16");
+        auto w = std::make_unique<weight_t>();
+        w->N = N;
+        w->K = K;
+        w->n_pad = N;
+        w->k_pad = K;
+        w->exact_a = exact_a;
+        w->exact_w = true;
+        w->dup = K / 128;
+        w->has_bias = (bias != nullptr);
+        w->bias.assign(N, 0.f);
+        if (bias) std::memcpy(w->bias.data(), bias, (size_t)N * sizeof(float));
+        w->w_bf16.resize((size_t)N * K);
+        w->w_lo_bf16.resize((size_t)N * K);
+#pragma omp parallel for num_threads(simd::threads())
+        for (int n = 0; n < N; ++n) {
+            flm::d1o_aie2::split_exact_f32_row_bf16(W + (size_t)n * K, K,
+                                                    w->w_bf16.data() + (size_t)n * K,
+                                                    w->w_lo_bf16.data() + (size_t)n * K);
+        }
+        weights_.push_back(std::move(w));
+        return (int)weights_.size() - 1;
+    }
     // each row as 2K bf16: bf16(W), whose blocks of 8 pack_w encodes as here, then bf16(W - that encoded value)
     std::vector<uint16_t> W2((size_t)N * 2 * K);
 #pragma omp parallel for num_threads(simd::threads())
@@ -305,6 +359,31 @@ int d1o_gemm::add_exact_weight(const float* W, int N, int K, const float* bias, 
 
 int d1o_gemm::add_exact_weight_bfp16(const uint8_t* W, int N, int K, const float* bias, bool exact_a) {
     if (K % 128) throw std::runtime_error("d1o_gemm: an exact weight's K must be a multiple of 128");
+    if (aie2_) {
+        if (N % 16) throw std::runtime_error("d1o_gemm: N and K must be multiples of 16");
+        auto w = std::make_unique<weight_t>();
+        w->N = N;
+        w->K = K;
+        w->n_pad = N;
+        w->k_pad = K;
+        w->exact_a = exact_a;
+        w->exact_w = true;
+        w->dup = K / 128;
+        w->has_bias = (bias != nullptr);
+        w->bias.assign(N, 0.f);
+        if (bias) std::memcpy(w->bias.data(), bias, (size_t)N * sizeof(float));
+        w->w_bf16.resize((size_t)N * K);
+        w->w_lo_bf16.resize((size_t)N * K);
+        const size_t pitch = (size_t)(2 * K) / 8 * 9;
+#pragma omp parallel for num_threads(simd::threads())
+        for (int n = 0; n < N; ++n) {
+            flm::d1o_aie2::decode_exact_bfp16_row_split_bf16(W + (size_t)n * pitch, K,
+                                                             w->w_bf16.data() + (size_t)n * K,
+                                                             w->w_lo_bf16.data() + (size_t)n * K);
+        }
+        weights_.push_back(std::move(w));
+        return (int)weights_.size() - 1;
+    }
     return add_exact(W, true, N, K, bias, exact_a);
 }
 
@@ -325,6 +404,25 @@ int d1o_gemm::add_swiglu_bfp16(const uint8_t* W1, const uint8_t* W3, int n0, int
 
 int d1o_gemm::add_glu(const void* W1, const void* W3, bool encoded, int n0, int n1, int K, const int32_t* perm, bool exact_a) {
     if ((n1 - n0) % 16 || K % 16) throw std::runtime_error("d1o_gemm: hidden columns and K must be multiples of 16");
+    if (aie2_) {
+        auto w = std::make_unique<weight_t>();
+        const int rows = n1 - n0;
+        w->N = rows;
+        w->K = K;
+        w->n_pad = rows;
+        w->k_pad = K;
+        w->exact_a = exact_a;
+        w->swiglu = true;
+        if (perm) w->perm.assign(perm, perm + K);
+        w->bias.assign(rows, 0.f);
+        w->w_bf16.resize((size_t)rows * K);
+        w->w_up_bf16.resize((size_t)rows * K);
+        flm::d1o_aie2::unpack_swiglu_rows_bf16(W1, W3, encoded, n0, n1, K,
+                                               w->perm.empty() ? nullptr : w->perm.data(),
+                                               w->w_bf16.data(), w->w_up_bf16.data());
+        weights_.push_back(std::move(w));
+        return (int)weights_.size() - 1;
+    }
     auto w = std::make_unique<weight_t>();
     const int nb = (n1 - n0 + 511) / 512;
     w->N = n1 - n0;   // the hidden columns it returns
@@ -520,6 +618,10 @@ void d1o_gemm::add_pending(const pending_t* p, int r, float* c) const {
 void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs, std::array<int, 2> late, const std::function<void()>& before_late,
                    int late_from) {
     if (!outs.size() || M <= 0) return;
+    if (aie2_) {
+        aie2_run(A, M, outs, late, before_late, late_from);
+        return;
+    }
     std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
     if (!lane_) lock.lock();
     io_t& io = io_[lane_];
@@ -664,6 +766,11 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs, s
 
 void d1o_gemm::run_conv(const rows_fn& A, int M, int bu, int c, const std::function<void(const conv_t&)>& early, std::array<int, 2> early_rows) {
     if (M <= 0) return;
+    if (aie2_) {
+        (void)early_rows;
+        aie2_run_conv(A, M, bu, c, early);
+        return;
+    }
     std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
     if (!lane_) lock.lock();
     io_t& io = io_[lane_];
@@ -800,6 +907,11 @@ void d1o_gemm::run_mlp(const rows_fn& A, int M, int w1, epi act, int w2, float* 
 }
 
 void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc, int later) {
+    if (aie2_) {
+        (void)later;
+        aie2_run_fused(A, M, g, act, d, C, ldc);
+        return;
+    }
     const uint32_t KC1 = g[0]->k_pad / 128, KC2 = d.k_pad / 128;
     const int parts = g[0]->exact_a ? 2 : 1;
     auto cap_of = [](uint32_t KC, int parts) {
@@ -932,5 +1044,299 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
         if (prof)
             std::fprintf(stderr, "[d1o_gemm] ffn%s M %d K %d H %d R %d/%d: host %.2f npu %.2f ms\n", on_npu ? " (npu glu)" : "", rows, g[0]->K, d.K, R1,
                          (per2 + 255) / 256, host, npu);
+    }
+}
+
+void d1o_gemm::aie2_matmul(const uint16_t* X, int M, int K, const uint16_t* B, int N, uint16_t* Y) {
+    if (M >= 16 && aie2_ && aie2_->ready()) {
+        if (aie2_->gemm_bf16(M, K, N, X, K, B, K, Y, N)) {
+            return;
+        }
+    }
+    // Host AVX-512 BF16 GEMM for small M (< 16, e.g., head marker rows) or CPU fallback.
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+    for (int m = 0; m < M; ++m) {
+        const uint16_t* xrow = X + (size_t)m * K;
+        uint16_t* yrow = Y + (size_t)m * N;
+        int n = 0;
+        for (; n + 4 <= N; n += 4) {
+            const uint16_t* b0 = B + (size_t)(n + 0) * K;
+            const uint16_t* b1 = B + (size_t)(n + 1) * K;
+            const uint16_t* b2 = B + (size_t)(n + 2) * K;
+            const uint16_t* b3 = B + (size_t)(n + 3) * K;
+            __m512 a0 = _mm512_setzero_ps();
+            __m512 a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps();
+            __m512 a3 = _mm512_setzero_ps();
+            int k = 0;
+#if defined(__AVX512BF16__)
+            for (; k + 32 <= K; k += 32) {
+                const __m512bh xv = (__m512bh)_mm512_loadu_si512(xrow + k);
+                a0 = _mm512_dpbf16_ps(a0, xv, (__m512bh)_mm512_loadu_si512(b0 + k));
+                a1 = _mm512_dpbf16_ps(a1, xv, (__m512bh)_mm512_loadu_si512(b1 + k));
+                a2 = _mm512_dpbf16_ps(a2, xv, (__m512bh)_mm512_loadu_si512(b2 + k));
+                a3 = _mm512_dpbf16_ps(a3, xv, (__m512bh)_mm512_loadu_si512(b3 + k));
+            }
+#endif
+            for (; k + 16 <= K; k += 16) {
+                const __m512 xv = simd::load_bf16(xrow + k);
+                a0 = _mm512_fmadd_ps(xv, simd::load_bf16(b0 + k), a0);
+                a1 = _mm512_fmadd_ps(xv, simd::load_bf16(b1 + k), a1);
+                a2 = _mm512_fmadd_ps(xv, simd::load_bf16(b2 + k), a2);
+                a3 = _mm512_fmadd_ps(xv, simd::load_bf16(b3 + k), a3);
+            }
+            yrow[n + 0] = f32_to_bf16(simd::hsum(a0));
+            yrow[n + 1] = f32_to_bf16(simd::hsum(a1));
+            yrow[n + 2] = f32_to_bf16(simd::hsum(a2));
+            yrow[n + 3] = f32_to_bf16(simd::hsum(a3));
+        }
+        for (; n < N; ++n) {
+            const uint16_t* bn = B + (size_t)n * K;
+            __m512 acc = _mm512_setzero_ps();
+            int k = 0;
+#if defined(__AVX512BF16__)
+            for (; k + 32 <= K; k += 32) {
+                acc = _mm512_dpbf16_ps(acc, (__m512bh)_mm512_loadu_si512(xrow + k), (__m512bh)_mm512_loadu_si512(bn + k));
+            }
+#endif
+            for (; k + 16 <= K; k += 16) {
+                acc = _mm512_fmadd_ps(simd::load_bf16(xrow + k), simd::load_bf16(bn + k), acc);
+            }
+            yrow[n] = f32_to_bf16(simd::hsum(acc));
+        }
+    }
+}
+
+void d1o_gemm::aie2_pack_a(io_t& io, const rows_fn& A, int M, int K) {
+    const size_t x_elems = (size_t)M * K;
+    if (io.aie2_x.size() < x_elems) io.aie2_x.resize(x_elems);
+    const size_t tmp_need = (size_t)simd::threads() * K;
+    if (io.tmp.size() < tmp_need) io.tmp.resize(tmp_need);
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+    for (int r = 0; r < M; ++r) {
+        float* scratch = io.tmp.data() + (size_t)omp_get_thread_num() * K;
+        const float* row = A(r, scratch);
+        uint16_t* dst = io.aie2_x.data() + (size_t)r * K;
+        for (int k = 0; k < K; k += 16) {
+            simd::store_bf16(dst + k, _mm512_loadu_ps(row + k));
+        }
+    }
+}
+
+void d1o_gemm::aie2_run(const rows_fn& A, int M, std::initializer_list<out_t> outs, std::array<int, 2> late,
+                        const std::function<void()>& before_late, int late_from) {
+    io_t& io = io_[lane_];
+    const weight_t& w0 = *weights_.at(outs.begin()->weight);
+    for (const out_t& o : outs) {
+        const weight_t& w = *weights_.at(o.weight);
+        if (w.K != w0.K || w.perm != w0.perm || w.exact_a != w0.exact_a || w.dup != w0.dup)
+            throw std::runtime_error("d1o_gemm: outputs differ in K, perm, exact_a or exactness");
+        if (w.swiglu != (o.e == epi::swiglu)) throw std::runtime_error("d1o_gemm: epi::swiglu goes with add_swiglu weights only");
+        if (o.e == epi::raw && (w.exact_a || !o.raw)) throw std::runtime_error("d1o_gemm: epi::raw takes a sink and a weight without exact_a");
+        if (o.e == epi::keep && (w.exact_a || outs.size() > 1)) throw std::runtime_error("d1o_gemm: epi::keep takes one output, without exact_a");
+        if (o.e == epi::add_later && outs.size() > 1) throw std::runtime_error("d1o_gemm: epi::add_later takes one output");
+    }
+    const bool has_late = (late_from >= 0) || (late[0] >= 0 && late[0] < M) || (late[1] >= 0 && late[1] < M);
+    if (has_late && before_late) before_late();
+    aie2_pack_a(io, A, M, w0.K);
+    io.pending = {};
+    const __m512 zero = _mm512_setzero_ps();
+    for (const out_t& o : outs) {
+        const weight_t& w = *weights_[o.weight];
+        const size_t y_elems = (size_t)M * w.N;
+        if (io.aie2_y.size() < y_elems) io.aie2_y.resize(y_elems);
+        if (w.swiglu) {
+            if (io.aie2_y_up.size() < y_elems) io.aie2_y_up.resize(y_elems);
+            aie2_matmul(io.aie2_x.data(), M, w.K, w.w_bf16.data(), w.N, io.aie2_y.data());
+            aie2_matmul(io.aie2_x.data(), M, w.K, w.w_up_bf16.data(), w.N, io.aie2_y_up.data());
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+            for (int r = 0; r < M; ++r) {
+                const uint16_t* g = io.aie2_y.data() + (size_t)r * w.N;
+                const uint16_t* u = io.aie2_y_up.data() + (size_t)r * w.N;
+                float* out = o.C + (size_t)r * o.ldc;
+                for (int n = 0; n < w.N; n += 16) {
+                    _mm512_storeu_ps(out + n, _mm512_mul_ps(simd::silu(simd::load_bf16(g + n)), simd::load_bf16(u + n)));
+                }
+            }
+            continue;
+        }
+        aie2_matmul(io.aie2_x.data(), M, w.K, w.w_bf16.data(), w.N, io.aie2_y.data());
+        if (w.exact_w) {
+            if (io.aie2_y_lo.size() < y_elems) io.aie2_y_lo.resize(y_elems);
+            aie2_matmul(io.aie2_x.data(), M, w.K, w.w_lo_bf16.data(), w.N, io.aie2_y_lo.data());
+        }
+        if (o.e == epi::keep) {
+            io.kept_rows.resize(y_elems);
+            if (w.exact_w || w.has_bias) {
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+                for (int r = 0; r < M; ++r) {
+                    const uint16_t* yh = io.aie2_y.data() + (size_t)r * w.N;
+                    const uint16_t* yl = w.exact_w ? (io.aie2_y_lo.data() + (size_t)r * w.N) : nullptr;
+                    uint16_t* dst = io.kept_rows.data() + (size_t)r * w.N;
+                    for (int n = 0; n < w.N; n += 16) {
+                        __m512 v = simd::load_bf16(yh + n);
+                        if (yl) v = _mm512_add_ps(v, simd::load_bf16(yl + n));
+                        if (w.has_bias) v = _mm512_add_ps(v, _mm512_loadu_ps(w.bias.data() + n));
+                        simd::store_bf16(dst + n, v);
+                    }
+                }
+            } else {
+                std::memcpy(io.kept_rows.data(), io.aie2_y.data(), y_elems * sizeof(uint16_t));
+            }
+            io.kept = {io.kept_rows.data(), (size_t)w.N};
+            continue;
+        }
+        if (o.e == epi::raw) {
+            if (w.exact_w || w.has_bias) {
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+                for (int r = 0; r < M; ++r) {
+                    uint16_t* yh = io.aie2_y.data() + (size_t)r * w.N;
+                    const uint16_t* yl = w.exact_w ? (io.aie2_y_lo.data() + (size_t)r * w.N) : nullptr;
+                    for (int n = 0; n < w.N; n += 16) {
+                        __m512 v = simd::load_bf16(yh + n);
+                        if (yl) v = _mm512_add_ps(v, simd::load_bf16(yl + n));
+                        if (w.has_bias) v = _mm512_add_ps(v, _mm512_loadu_ps(w.bias.data() + n));
+                        simd::store_bf16(yh + n, v);
+                    }
+                    o.raw(r, yh);
+                }
+            } else {
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+                for (int r = 0; r < M; ++r) {
+                    o.raw(r, io.aie2_y.data() + (size_t)r * w.N);
+                }
+            }
+            continue;
+        }
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+        for (int r = 0; r < M; ++r) {
+            const uint16_t* yh = io.aie2_y.data() + (size_t)r * w.N;
+            const uint16_t* yl = w.exact_w ? (io.aie2_y_lo.data() + (size_t)r * w.N) : nullptr;
+            float* out = o.C + (size_t)r * o.ldc;
+            for (int n = 0; n < w.N; n += 16) {
+                __m512 v = simd::load_bf16(yh + n);
+                if (yl) v = _mm512_add_ps(v, simd::load_bf16(yl + n));
+                if (w.has_bias) v = _mm512_add_ps(v, _mm512_loadu_ps(w.bias.data() + n));
+                if (o.e == epi::add || o.e == epi::add_later) v = _mm512_add_ps(v, _mm512_loadu_ps(out + n));
+                if (o.e == epi::relu) v = _mm512_max_ps(v, zero);
+                if (o.e == epi::gelu_tanh) v = simd::gelu_tanh(v);
+                if (o.e == epi::gelu_erf) v = simd::gelu_erf(v);
+                if (o.e == epi::silu) v = simd::silu(v);
+                _mm512_storeu_ps(out + n, v);
+            }
+        }
+    }
+}
+
+void d1o_gemm::aie2_run_conv(const rows_fn& A, int M, int bu, int c, const std::function<void(const conv_t&)>& early) {
+    io_t& io = io_[lane_];
+    const weight_t& g = *weights_.at(bu);
+    const weight_t& w = *weights_.at(c);
+    if (!g.swiglu || w.swiglu || g.exact_a || w.exact_a || g.dup || w.dup || g.K != w.K || g.perm != w.perm || g.N != w.N || g.N % 512)
+        throw std::runtime_error("d1o_gemm: run_conv takes an add_swiglu and an add_weight of one K, perm and N (a multiple of 512), no exact_a");
+    aie2_pack_a(io, A, M, g.K);
+    io.pending = {};
+    const size_t elems = (size_t)M * g.N;
+    if (io.aie2_y.size() < elems) io.aie2_y.resize(elems);
+    if (io.aie2_y_up.size() < elems) io.aie2_y_up.resize(elems);
+    io.conv_c.resize(elems);
+    aie2_matmul(io.aie2_x.data(), M, g.K, g.w_bf16.data(), g.N, io.aie2_y.data());
+    aie2_matmul(io.aie2_x.data(), M, g.K, g.w_up_bf16.data(), g.N, io.aie2_y_up.data());
+    aie2_matmul(io.aie2_x.data(), M, w.K, w.w_bf16.data(), w.N, io.conv_c.data());
+    const uint32_t KC2 = (uint32_t)(g.N / 128);
+    constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
+    const int rows16 = (M + 15) / 16 * 16;
+    io.conv_bx.assign(seqg::x_bytes(rows16, g.N), 0);
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+    for (int rb = 0; rb < rows16 / 16; ++rb) {
+        alignas(64) float prod[16][128];
+        for (uint32_t kc = 0; kc < KC2; ++kc) {
+            std::memset(prod, 0, sizeof(prod));
+            for (int i = 0; i < 16 && rb * 16 + i < M; ++i) {
+                const uint16_t* bp = io.aie2_y.data() + (size_t)(rb * 16 + i) * g.N + kc * 128;
+                const uint16_t* up = io.aie2_y_up.data() + (size_t)(rb * 16 + i) * g.N + kc * 128;
+                for (int k = 0; k < 128; k += 16) {
+                    _mm512_store_ps(prod[i] + k, _mm512_mul_ps(simd::load_bf16(bp + k), simd::load_bf16(up + k)));
+                }
+            }
+            uint8_t* dst = io.conv_bx.data() + ((size_t)rb * KC2 + kc) * BLOCK;
+            for (int kt = 0; kt < 16; ++kt) {
+                for (int i = 0; i < 16; i += 2) {
+                    simd::encode_pair<false>(dst + kt * 144 + (i / 8) * 72 + (i % 8) * 9,
+                                             simd::load_pair(prod[i] + kt * 8, prod[i + 1] + kt * 8));
+                }
+            }
+        }
+    }
+    if (early) early(conv_t{io.conv_bx.data(), KC2, nullptr, 0});
+    io.conv = {io.conv_bx.data(), KC2, io.conv_c.data(), (size_t)w.N};
+}
+
+void d1o_gemm::aie2_run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc) {
+    io_t& io = io_[lane_];
+    aie2_pack_a(io, A, M, g[0]->K);
+    io.pending = {};
+    const size_t hid_elems = (size_t)M * d.K;
+    if (io.aie2_hid.size() < hid_elems) io.aie2_hid.resize(hid_elems);
+    const __m512 zero = _mm512_setzero_ps();
+    int col0 = 0;
+    for (const weight_t* w : g) {
+        const size_t w_elems = (size_t)M * w->N;
+        if (io.aie2_y.size() < w_elems) io.aie2_y.resize(w_elems);
+        aie2_matmul(io.aie2_x.data(), M, w->K, w->w_bf16.data(), w->N, io.aie2_y.data());
+        if (w->swiglu) {
+            if (io.aie2_y_up.size() < w_elems) io.aie2_y_up.resize(w_elems);
+            aie2_matmul(io.aie2_x.data(), M, w->K, w->w_up_bf16.data(), w->N, io.aie2_y_up.data());
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+            for (int r = 0; r < M; ++r) {
+                const uint16_t* gp = io.aie2_y.data() + (size_t)r * w->N;
+                const uint16_t* up = io.aie2_y_up.data() + (size_t)r * w->N;
+                uint16_t* hp = io.aie2_hid.data() + (size_t)r * d.K + col0;
+                for (int n = 0; n < w->N; n += 16) {
+                    simd::store_bf16(hp + n, _mm512_mul_ps(simd::silu(simd::load_bf16(gp + n)), simd::load_bf16(up + n)));
+                }
+            }
+        } else {
+            if (w->exact_w) {
+                if (io.aie2_y_lo.size() < w_elems) io.aie2_y_lo.resize(w_elems);
+                aie2_matmul(io.aie2_x.data(), M, w->K, w->w_lo_bf16.data(), w->N, io.aie2_y_lo.data());
+            }
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+            for (int r = 0; r < M; ++r) {
+                const uint16_t* yh = io.aie2_y.data() + (size_t)r * w->N;
+                const uint16_t* yl = w->exact_w ? (io.aie2_y_lo.data() + (size_t)r * w->N) : nullptr;
+                uint16_t* hp = io.aie2_hid.data() + (size_t)r * d.K + col0;
+                for (int n = 0; n < w->N; n += 16) {
+                    __m512 v = simd::load_bf16(yh + n);
+                    if (yl) v = _mm512_add_ps(v, simd::load_bf16(yl + n));
+                    if (w->has_bias) v = _mm512_add_ps(v, _mm512_loadu_ps(w->bias.data() + n));
+                    if (act == epi::relu) v = _mm512_max_ps(v, zero);
+                    if (act == epi::gelu_tanh) v = simd::gelu_tanh(v);
+                    if (act == epi::gelu_erf) v = simd::gelu_erf(v);
+                    if (act == epi::silu) v = simd::silu(v);
+                    simd::store_bf16(hp + n, v);
+                }
+            }
+        }
+        col0 += w->N;
+    }
+    const size_t out_elems = (size_t)M * d.N;
+    if (io.aie2_y.size() < out_elems) io.aie2_y.resize(out_elems);
+    aie2_matmul(io.aie2_hid.data(), M, d.K, d.w_bf16.data(), d.N, io.aie2_y.data());
+    if (d.exact_w) {
+        if (io.aie2_y_lo.size() < out_elems) io.aie2_y_lo.resize(out_elems);
+        aie2_matmul(io.aie2_hid.data(), M, d.K, d.w_lo_bf16.data(), d.N, io.aie2_y_lo.data());
+    }
+#pragma omp parallel for num_threads(simd::threads()) schedule(static)
+    for (int r = 0; r < M; ++r) {
+        const uint16_t* yh = io.aie2_y.data() + (size_t)r * d.N;
+        const uint16_t* yl = d.exact_w ? (io.aie2_y_lo.data() + (size_t)r * d.N) : nullptr;
+        float* out = C + (size_t)r * ldc;
+        for (int n = 0; n < d.N; n += 16) {
+            __m512 v = simd::load_bf16(yh + n);
+            if (yl) v = _mm512_add_ps(v, simd::load_bf16(yl + n));
+            if (d.has_bias) v = _mm512_add_ps(v, _mm512_loadu_ps(d.bias.data() + n));
+            _mm512_storeu_ps(out + n, _mm512_add_ps(v, _mm512_loadu_ps(out + n)));
+        }
     }
 }

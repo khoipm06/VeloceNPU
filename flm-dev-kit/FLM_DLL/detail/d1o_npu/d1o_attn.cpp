@@ -148,7 +148,7 @@ void build_seq(npu_sequence& seq, const std::vector<d1o_attn::seq_t>& seqs, int 
 /// key chunks then merged (each chunk's max, sum and unnormalized output rescaled to the row's max). kv, when set: key row
 /// i's K at kv[i] and its V D after it, instead of k / v
 static void attn_host_rows(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* o, int qr, int kr, int L, int S,
-                           int heads, const uint16_t* const* kv) {
+                           int heads, const uint16_t* const* kv, bool gqa = false) {
     constexpr int D = d1o_attn::D;
     constexpr int KC = 256, RG = 4, W = 64 + 2;   // keys per chunk, rows per task, floats per partial (out, max, sum)
     const int nc = (S + KC - 1) / KC, ng = (L + RG - 1) / RG;
@@ -172,7 +172,8 @@ static void attn_host_rows(const uint16_t* q, const uint16_t* k, const uint16_t*
                 m[j] = -3.4e38f;   // not -INFINITY: built with -ffast-math
             }
             for (int t = 0; t < nk; ++t) {
-                const uint16_t* kp = (kv ? kv[kr + c0 + t] : &k[(size_t)(kr + c0 + t) * D]) + h * 64;
+                const int kh = gqa ? (h & ~1) : h;
+                const uint16_t* kp = (kv ? kv[kr + c0 + t] : &k[(size_t)(kr + c0 + t) * D]) + kh * 64;
                 const __m512 k0 = d1o_simd::load_bf16(kp), k1 = d1o_simd::load_bf16(kp + 16),
                              k2 = d1o_simd::load_bf16(kp + 32), k3 = d1o_simd::load_bf16(kp + 48);
                 for (int j = 0; j < nr; ++j) {
@@ -192,7 +193,8 @@ static void attn_host_rows(const uint16_t* q, const uint16_t* k, const uint16_t*
                 l[j] = d1o_simd::hsum(lv);
             }
             for (int t = 0; t < nk; ++t) {
-                const uint16_t* vp = (kv ? kv[kr + c0 + t] + D : &v[(size_t)(kr + c0 + t) * D]) + h * 64;
+                const int kh = gqa ? (h & ~1) : h;
+                const uint16_t* vp = (kv ? kv[kr + c0 + t] + D : &v[(size_t)(kr + c0 + t) * D]) + kh * 64;
                 const __m512 v0 = d1o_simd::load_bf16(vp), v1 = d1o_simd::load_bf16(vp + 16),
                              v2 = d1o_simd::load_bf16(vp + 32), v3 = d1o_simd::load_bf16(vp + 48);
                 for (int j = 0; j < nr; ++j) {
@@ -231,9 +233,25 @@ static void attn_host_rows(const uint16_t* q, const uint16_t* k, const uint16_t*
 }  // namespace
 
 d1o_attn::d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock, d1o_launch* ll)
-    : mgr_(mgr), ll_(ll && ll->ready ? ll : nullptr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {}
+    : mgr_(mgr), ll_(mgr && ll && ll->ready ? ll : nullptr), io_app_(mgr ? mgr->create_app() : npu_app{}), o_on_host_(mgr == nullptr),
+      mu_(npu_lock ? *npu_lock : own_mu_) {}
 
 void d1o_attn::reserve(int q_rows, int kv_rows) {
+    if (!mgr_) {
+        if (q_host_.size() < (size_t)q_rows * D) {
+            q_host_.resize((size_t)q_rows * D);
+            o_host_.resize((size_t)q_rows * D);
+            q_sent_.assign((size_t)q_rows / PAD + 1, 0);
+        }
+        if (k_.size() < (size_t)kv_rows * D) {
+            k_.resize((size_t)kv_rows * D);
+            v_.resize((size_t)kv_rows * D);
+            kv_blocks_ = pad(kv_rows) / LK_PER_CT;
+            packed_.assign(kv_blocks_, 0);
+        }
+        o_on_host_ = true;
+        return;
+    }
     if (q_.size() < (size_t)q_rows * D) {
         q_ = io_app_.create_bo_buffer<bf16>((size_t)q_rows * D);
         o_ = io_app_.create_bo_buffer<bf16>((size_t)q_rows * D);
@@ -274,6 +292,7 @@ npu_app& d1o_attn::app_for(const std::vector<seq_t>& seqs, int heads, bool gqa) 
 }
 
 void d1o_attn::pack_rows(int lo, int hi, int heads, bool gqa, const par_fn& par, const uint16_t* src, size_t pitch) {
+    if (!mgr_) return;
     if (lo < 0 || (size_t)hi * D > k_.size()) throw std::runtime_error("d1o_attn: pack_rows past the buffers");
     const int b0 = (lo + PAD - 1) / PAD, b1 = hi / PAD, step = gqa ? 2 : 1;
     if (b1 <= b0) return;
@@ -326,6 +345,7 @@ void d1o_attn::send_kv(int b0, int b1, int heads, bool gqa) {
 }
 
 void d1o_attn::send_q(int lo, int hi, bool later) {
+    if (!mgr_) return;
     const int b0 = later ? lo / PAD : (lo + PAD - 1) / PAD, b1 = later ? (hi + PAD - 1) / PAD : hi / PAD;
     if (b1 <= b0) return;
     if ((size_t)b1 > q_sent_.size() || (size_t)b1 * PAD * D > q_.size()) throw std::runtime_error("d1o_attn: send_q past the buffers");
@@ -334,6 +354,7 @@ void d1o_attn::send_q(int lo, int hi, bool later) {
 }
 
 void d1o_attn::sync_q(int lo, int hi) {
+    if (!mgr_) return;
     const int b0 = lo / PAD, b1 = (hi + PAD - 1) / PAD;
     if (b1 <= b0) return;
     if ((size_t)b1 * PAD * D > q_.size()) throw std::runtime_error("d1o_attn: sync_q past the buffers");
@@ -346,7 +367,7 @@ void d1o_attn::run(const std::vector<seq_t>& seqs, int heads, bool gqa) {
 }
 
 void d1o_attn::stage(const std::vector<seq_t>& seqs, int heads, bool gqa) {
-    if (seqs.empty()) return;
+    if (!mgr_ || seqs.empty()) return;
     int q_end = 0, kv_end = 0;
     for (const seq_t& s : seqs) {
         q_end = std::max(q_end, s.q_row + pad(s.L));
@@ -404,6 +425,16 @@ void d1o_attn::stage(const std::vector<seq_t>& seqs, int heads, bool gqa) {
 
 void d1o_attn::launch(const std::vector<seq_t>& seqs, int heads, bool gqa) {
     if (seqs.empty()) return;
+    if (!mgr_) {
+        std::fill(packed_.begin(), packed_.end(), 0);
+        std::fill(q_sent_.begin(), q_sent_.end(), 0);
+        const uint16_t *q = this->q(), *k = this->k(), *v = this->v();
+        if (o_host_.size() < q_host_.size()) o_host_.resize(q_host_.size());
+        uint16_t* o = o_host_.data();
+        o_on_host_ = true;
+        for (const seq_t& s : seqs) attn_host_rows(q, k, v, o, s.q_row, s.kv_row, s.L, s.S, heads, nullptr, gqa);
+        return;
+    }
     std::lock_guard<std::mutex> lock(mu_);
     static const bool prof = std::getenv("D1O_ATTN_PROF") != nullptr;
     int q_lo = seqs[0].q_row, q_end = 0;   // (for the profile)
@@ -582,7 +613,8 @@ void d1o_attn::run_host(const std::vector<seq_t>& seqs, int heads, const uint16_
     std::fill(packed_.begin(), packed_.end(), 0);
     std::fill(q_sent_.begin(), q_sent_.end(), 0);
     const uint16_t *q = this->q(), *k = this->k(), *v = this->v();
-    if (o_host_.size() < o_.size()) o_host_.resize(o_.size());
+    const size_t need = mgr_ ? o_.size() : q_host_.size();
+    if (o_host_.size() < need) o_host_.resize(need);
     uint16_t* o = o_host_.data();
     o_on_host_ = true;
     for (const seq_t& s : seqs) attn_host_rows(q, k, v, o, s.q_row, s.kv_row, s.L, s.S, heads, kv);

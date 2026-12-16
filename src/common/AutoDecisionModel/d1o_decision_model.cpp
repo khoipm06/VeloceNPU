@@ -14,6 +14,7 @@
 #include "lm_config.hpp"
 #include "models/d1o/flm/aie2p/d1o_npu.hpp"
 #include "tokenizer/tokenizer.hpp"
+#include "utils/npu_platform.hpp"
 #include "utils/utils.hpp"
 
 namespace {
@@ -57,7 +58,8 @@ void D1oDecisionModel::load_model(const std::string& model_path, bool enable_pre
     // the engine, on the xclbins of the package's folder (LM_Config resolves where they are installed)
     LM_Config paths;
     paths.from_pretrained(model_path);
-    npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, npu_device_inst_, enable_preemption);
+    const npu_device dev = utils::is_aie2_host() ? npu_device::device_npu1 : npu_device::device_npu2;
+    npu_ = std::make_unique<npu_xclbin_manager>(dev, npu_device_inst_, enable_preemption);
     engine_ = std::make_unique<d1o_npu>(model_path, utils::path_join(paths.exec_path, "xclbins", paths.model_name), npu_.get());
     header_print("FLM", "Decision model ready: " << tag_ << ", max length " << contract_->config().max_length
                  << (engine_->has_vision() ? ", images" : "") << (engine_->has_audio() ? ", audio" : ""));

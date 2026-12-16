@@ -47,10 +47,10 @@ public:
     explicit d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock = nullptr, d1o_launch* ll = nullptr);
     /// grows the buffers to q_rows (Q, O) and kv_rows (K, V) rows; their contents are then undefined
     void reserve(int q_rows, int kv_rows);
-    uint16_t* q() { return (uint16_t*)q_.data(); }
+    uint16_t* q() { return mgr_ ? (uint16_t*)q_.data() : q_host_.data(); }
     uint16_t* k() { return k_.data(); }
     uint16_t* v() { return v_.data(); }
-    const uint16_t* o() const { return o_on_host_ ? o_host_.data() : (const uint16_t*)o_.data(); }
+    const uint16_t* o() const { return (o_on_host_ || !mgr_) ? o_host_.data() : (const uint16_t*)o_.data(); }
     /// packs K and V, syncs them and Q up to the last row the sequences use, runs, syncs O back. heads: the first
     /// `heads` of the row's 16 (columns [0, 64 heads)); the kernel skips the rest, whose O columns are then left undefined.
     /// gqa: K and V of head 2g + 1 are those of head 2g (the caller writes them twice): only the even heads are packed and
@@ -113,6 +113,7 @@ private:
     std::vector<uint8_t> packed_;   // per block: packed_tag of the heads pack_rows packed (and sent) it for since the last run (0: none)
     std::vector<uint8_t> q_sent_;   // per 512-row Q block: send_q sent it since the last run
     std::vector<uint16_t> k_, v_;
+    std::vector<uint16_t> q_host_;
     std::vector<uint16_t> o_host_;
     bool o_on_host_ = false;
     struct part_t {

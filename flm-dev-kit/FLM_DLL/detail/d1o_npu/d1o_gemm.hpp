@@ -38,6 +38,10 @@
 #include "typedef.hpp"
 #include "npu_utils/npu_utils.hpp"
 
+namespace flm::d1o_aie2 {
+class Aie2Bridge;
+}
+
 class d1o_gemm {
 public:
     /// row r of A (K floats): a pointer into the caller's data, or tmp (K floats) filled by the function
@@ -67,6 +71,8 @@ public:
     /// \param mgr the app manager of gemm.xclbin
     /// \param npu_lock held during each product: the engine's lock of the NPU (nullptr: a lock of its own)
     explicit d1o_gemm(npu_app_manager* mgr, std::mutex* npu_lock = nullptr);
+    /// \brief AIE2 (NPU1) constructor backed by the 16-core BF16 GEMM bridge.
+    explicit d1o_gemm(flm::d1o_aie2::Aie2Bridge* aie2, std::mutex* npu_lock = nullptr);
 
     /// \param W bf16 [N][K]; \param bias N floats (nullptr: none); \param perm K channel indices (nullptr: in order)
     /// \return the weight's id
@@ -176,6 +182,12 @@ private:
         conv_t conv;
         std::vector<uint8_t> conv_bx;     // run_conv over more than one call: copies
         std::vector<uint16_t> conv_c;
+        // AIE2 host-side BF16 scratch buffers (per lane, zero XRT BOs)
+        std::vector<uint16_t> aie2_x;
+        std::vector<uint16_t> aie2_y;
+        std::vector<uint16_t> aie2_y_lo;
+        std::vector<uint16_t> aie2_y_up;
+        std::vector<uint16_t> aie2_hid;
     };
     struct weight_t {
         buffer<u8> w;
@@ -184,6 +196,12 @@ private:
         int dup = 0;   // add_exact_weight: chunks [dup, 2 dup) of A repeat chunks [0, dup) (dup = K / 128)
         std::vector<int32_t> perm;   // empty: in order
         std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
+        // AIE2 canonical BF16 weights (populated only when aie2_ != nullptr)
+        std::vector<uint16_t> w_bf16;
+        std::vector<uint16_t> w_lo_bf16;
+        std::vector<uint16_t> w_up_bf16;
+        bool exact_w = false;
+        bool has_bias = false;
     };
     /// the add_* functions: W bf16 rows, or (encoded) bfp16 rows
     int add(const void* W, bool encoded, int N, int K, const float* bias, const int32_t* perm, bool exact_a);
@@ -223,8 +241,15 @@ private:
     /// run_ffn and run_mlp (mu_ held on lane 0): hidden = act(g[i] A) for each g, consecutive, into w2's A; then C += w2 hidden
     /// later >= 0 (d's id): its add is left pending, as epi::add_later
     void run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc, int later);
+    void aie2_matmul(const uint16_t* X, int M, int K, const uint16_t* B, int N, uint16_t* Y);
+    void aie2_pack_a(io_t& io, const rows_fn& A, int M, int K);
+    void aie2_run(const rows_fn& A, int M, std::initializer_list<out_t> outs, std::array<int, 2> late,
+                  const std::function<void()>& before_late, int late_from);
+    void aie2_run_conv(const rows_fn& A, int M, int bu, int c, const std::function<void(const conv_t&)>& early);
+    void aie2_run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc);
 
     npu_app_manager* mgr_;
+    flm::d1o_aie2::Aie2Bridge* aie2_ = nullptr;
     std::vector<std::unique_ptr<weight_t>> weights_;   // never moved: a copied XRT buffer does not own its BO
     std::map<shape_t, std::unique_ptr<npu_app>> apps_;
     std::map<std::pair<shape_t, shape_t>, std::unique_ptr<npu_app>> chains_;
