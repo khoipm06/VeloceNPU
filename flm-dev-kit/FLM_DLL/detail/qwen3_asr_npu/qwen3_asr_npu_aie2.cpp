@@ -291,12 +291,7 @@ public:
         run_q8(L.up, x_bf16_.data(), n, buf_up_.data());
 
         const size_t total = static_cast<size_t>(n) * I;
-#pragma omp parallel for num_threads(qwen3_asr_cpu::asr_threads()) schedule(static)
-        for (int64_t i = 0; i < static_cast<int64_t>(total); ++i) {
-            const float gv = bf16_to_f32(buf_gate_[i]);
-            const float silu = bf16_to_f32(f32_to_bf16_rne(gv / (1.0f + std::exp(-gv))));
-            buf_gate_[i] = f32_to_bf16_rne(silu * bf16_to_f32(buf_up_[i]));
-        }
+        flm::q4nx::swiglu_bf16(buf_gate_.data(), buf_gate_.data(), buf_up_.data(), total);
 
         run_q8(L.down, buf_gate_.data(), n, buf_d_.data());
         out(buf_d_.data(), 0, n);

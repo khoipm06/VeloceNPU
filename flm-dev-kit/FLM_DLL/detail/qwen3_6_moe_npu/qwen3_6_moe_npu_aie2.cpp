@@ -610,47 +610,25 @@ void causal_gqa_host(uint16_t* out,
 
     #pragma omp parallel num_threads(threads)
     {
-        std::vector<float> scores(static_cast<size_t>(L_begin + L));
-        std::vector<float> acc(static_cast<size_t>(DH));
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> acc;
+        if (static_cast<int>(scores.size()) < L_begin + L) scores.resize(static_cast<size_t>(L_begin + L));
+        if (static_cast<int>(acc.size()) < DH) acc.resize(static_cast<size_t>(DH));
         #pragma omp for schedule(dynamic, 1) collapse(2)
         for (int l = 0; l < L; ++l) {
             for (int h = 0; h < num_heads; ++h) {
                 const int kvh      = h / kv_group;
                 const int kv_len   = L_begin + l + 1;
                 const uint16_t* qh = q + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                float smax = -1e30f;
-                for (int t = 0; t < kv_len; ++t) {
-                    const uint16_t* kh = k_base + static_cast<size_t>(t) * DK + static_cast<size_t>(kvh) * DH;
-                    const float s = bf16_dot_bf16(qh, kh, DH) * scale;
-                    scores[t] = s;
-                    if (s > smax) smax = s;
-                }
-                float denom = 0.0f;
-                for (int t = 0; t < kv_len; ++t) {
-                    const float p = std::exp(scores[t] - smax);
-                    scores[t] = p;
-                    denom += p;
-                }
-                const float inv = 1.0f / denom;
-                std::fill(acc.begin(), acc.end(), 0.0f);
-                for (int t = 0; t < kv_len; ++t) {
-                    const float p = scores[t] * inv;
-                    const uint16_t* vh = v_base + static_cast<size_t>(t) * DK + static_cast<size_t>(kvh) * DH;
-                    const __m512 vp = _mm512_set1_ps(p);
-                    int d = 0;
-                    for (; d + 16 <= DH; d += 16) {
-                        const __m512 a = _mm512_loadu_ps(acc.data() + d);
-                        _mm512_storeu_ps(acc.data() + d, _mm512_fmadd_ps(vp, load_bf16_as_f32_512(vh + d), a));
-                    }
-                    for (; d < DH; ++d) acc[d] += p * flm::q4nx::bf2f(vh[d]);
-                }
+                const uint16_t* k0 = k_base + static_cast<size_t>(kvh) * DH;
+                const uint16_t* v0 = v_base + static_cast<size_t>(kvh) * DH;
+                float smax = 0.0f;
+                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH), scale, smax, true);
+                flm::q4nx::gqa_softmax_inplace(scores.data(), kv_len, smax);
+                std::fill_n(acc.data(), DH, 0.0f);
+                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH));
                 uint16_t* oh = out + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                int d = 0;
-                for (; d + 16 <= DH; d += 16) {
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d),
-                                        f32_to_bf16_rne_512(_mm512_loadu_ps(acc.data() + d)));
-                }
-                for (; d < DH; ++d) oh[d] = flm::q4nx::f2bf(acc[d]);
+                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(DH));
             }
         }
     }
@@ -1397,8 +1375,9 @@ void Aie2Bridge::vision_mha(bf16* out,
 
     #pragma omp parallel num_threads(threads)
     {
-        std::vector<float> scores;
-        std::vector<float> acc(static_cast<size_t>(head_dim));
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> acc;
+        if (static_cast<int>(acc.size()) < head_dim) acc.resize(static_cast<size_t>(head_dim));
         #pragma omp for schedule(dynamic, 1)
         for (int ti = 0; ti < static_cast<int>(tasks.size()); ++ti) {
             const int s0  = tasks[static_cast<size_t>(ti)].s0;
@@ -1406,38 +1385,18 @@ void Aie2Bridge::vision_mha(bf16* out,
             const int h   = tasks[static_cast<size_t>(ti)].h;
             const int len = s1 - s0;
             if (static_cast<int>(scores.size()) < len) scores.resize(static_cast<size_t>(len));
+            const uint16_t* k0 = qkv_u16 + static_cast<size_t>(s0) * stride_qkv + H_real + static_cast<size_t>(h) * head_dim;
+            const uint16_t* v0 = qkv_u16 + static_cast<size_t>(s0) * stride_qkv + 2 * H_real + static_cast<size_t>(h) * head_dim;
 
             for (int qi = 0; qi < len; ++qi) {
                 const uint16_t* qh = qkv_u16 + static_cast<size_t>(s0 + qi) * stride_qkv + static_cast<size_t>(h) * head_dim;
-                float mx = bf16_dot_bf16(qh, qkv_u16 + static_cast<size_t>(s0) * stride_qkv + H_real + static_cast<size_t>(h) * head_dim, head_dim) * scale;
-                scores[0] = mx;
-                for (int ki = 1; ki < len; ++ki) {
-                    const uint16_t* kh = qkv_u16 + static_cast<size_t>(s0 + ki) * stride_qkv + H_real + static_cast<size_t>(h) * head_dim;
-                    const float sc = bf16_dot_bf16(qh, kh, head_dim) * scale;
-                    scores[static_cast<size_t>(ki)] = sc;
-                    if (sc > mx) mx = sc;
-                }
-                float sum = 0.0f;
-                for (int ki = 0; ki < len; ++ki) {
-                    const float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
-                    scores[static_cast<size_t>(ki)] = e;
-                    sum += e;
-                }
-                const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                std::fill(acc.begin(), acc.end(), 0.0f);
-                for (int ki = 0; ki < len; ++ki) {
-                    const float p = scores[static_cast<size_t>(ki)] * inv;
-                    if (p == 0.0f) continue;
-                    const uint16_t* vh = qkv_u16 + static_cast<size_t>(s0 + ki) * stride_qkv + 2 * H_real + static_cast<size_t>(h) * head_dim;
-                    const __m512 vp = _mm512_set1_ps(p);
-                    int d = 0;
-                    for (; d + 16 <= head_dim; d += 16) {
-                        _mm512_storeu_ps(acc.data() + d, _mm512_fmadd_ps(vp, load_bf16_as_f32_512(vh + d), _mm512_loadu_ps(acc.data() + d)));
-                    }
-                    for (; d < head_dim; ++d) acc[d] += p * flm::q4nx::bf2f(vh[d]);
-                }
+                float mx = 0.0f;
+                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(stride_qkv), len, static_cast<uint32_t>(head_dim), scale, mx, true);
+                flm::q4nx::gqa_softmax_inplace(scores.data(), len, mx);
+                std::fill_n(acc.data(), head_dim, 0.0f);
+                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(stride_qkv), len, static_cast<uint32_t>(head_dim));
                 uint16_t* oh = out_u16 + static_cast<size_t>(s0 + qi) * H_pad + static_cast<size_t>(h) * head_dim;
-                for (int d = 0; d < head_dim; ++d) oh[d] = flm::q4nx::f2bf(acc[static_cast<size_t>(d)]);
+                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(head_dim));
             }
         }
     }

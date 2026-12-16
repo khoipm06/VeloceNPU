@@ -118,19 +118,7 @@ inline void apply_swiglu_rows(uint16_t* out_bf16,
                               const uint16_t* gate_bf16,
                               uint32_t rows,
                               uint32_t I) {
-    const int nt = flm::q4nx::host_threads();
-    #pragma omp parallel for num_threads(nt) schedule(static) if (rows >= 8U)
-    for (int r = 0; r < static_cast<int>(rows); ++r) {
-        const uint16_t* ur = up_bf16 + static_cast<size_t>(r) * I;
-        const uint16_t* gr = gate_bf16 + static_cast<size_t>(r) * I;
-        uint16_t* dst = out_bf16 + static_cast<size_t>(r) * I;
-        for (uint32_t c = 0; c < I; ++c) {
-            const float g = bf16_to_f32(gr[c]);
-            const float u = bf16_to_f32(ur[c]);
-            const float silu = g / (1.0f + std::exp(-g));
-            dst[c] = f32_to_bf16(silu * u);
-        }
-    }
+    flm::q4nx::swiglu_bf16(out_bf16, gate_bf16, up_bf16, static_cast<size_t>(rows) * static_cast<size_t>(I));
 }
 
 }  // namespace
@@ -343,21 +331,11 @@ void Aie2Bridge::attention(uint16_t* o,
                 std::memset(oh, 0, static_cast<size_t>(kDH) * sizeof(uint16_t));
                 continue;
             }
-            float sum = 0.0f;
-            for (int ki = 0; ki < active_k; ++ki) {
-                if (scores[static_cast<size_t>(ki)] == -INFINITY) {
-                    scores[static_cast<size_t>(ki)] = 0.0f;
-                } else {
-                    const float p = std::exp(scores[static_cast<size_t>(ki)] - mx);
-                    scores[static_cast<size_t>(ki)] = p;
-                    sum += p;
-                }
-            }
-            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+            flm::q4nx::gqa_softmax_inplace(scores.data(), active_k, mx);
             __m512 acc[8];
             for (int i = 0; i < 8; ++i) acc[i] = _mm512_setzero_ps();
             for (int ki = 0; ki < active_k; ++ki) {
-                const float p = scores[static_cast<size_t>(ki)] * inv_sum;
+                const float p = scores[static_cast<size_t>(ki)];
                 if (p == 0.0f) continue;
                 const __m512 pv = _mm512_set1_ps(p);
                 const uint16_t* vh = v + (static_cast<size_t>(ki) * kKvHeads + static_cast<size_t>(kv_h)) * kDH;

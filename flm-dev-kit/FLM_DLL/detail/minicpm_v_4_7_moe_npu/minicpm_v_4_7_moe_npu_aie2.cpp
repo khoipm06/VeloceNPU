@@ -78,12 +78,7 @@ inline float silu_f32(float x) {
 }
 
 void silu_inplace_bf16(uint16_t* p, size_t n) {
-    const int threads = flm::q4nx::host_threads();
-    #pragma omp parallel for num_threads(threads) schedule(static) if (n >= 8192)
-    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-        const float v = flm::q4nx::bf2f(p[i]);
-        p[i] = flm::q4nx::f2bf(v / (1.0f + std::exp(-v)));
-    }
+    flm::q4nx::silu_inplace_bf16(p, n);
 }
 
 void rms_norm_rows_bf16(uint16_t* y, const uint16_t* x, const uint16_t* w, int D, int L, float eps = 1e-6f) {
@@ -623,47 +618,25 @@ void causal_gqa_host(uint16_t* out,
 
     #pragma omp parallel num_threads(threads)
     {
-        std::vector<float> scores(static_cast<size_t>(L_begin + L));
-        std::vector<float> acc(static_cast<size_t>(DH));
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> acc;
+        if (static_cast<int>(scores.size()) < L_begin + L) scores.resize(static_cast<size_t>(L_begin + L));
+        if (static_cast<int>(acc.size()) < DH) acc.resize(static_cast<size_t>(DH));
         #pragma omp for schedule(dynamic, 1) collapse(2)
         for (int l = 0; l < L; ++l) {
             for (int h = 0; h < num_heads; ++h) {
                 const int kvh     = h / kv_group;
                 const int kv_len  = L_begin + l + 1;
                 const uint16_t* qh = q + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                float smax = -1e30f;
-                for (int t = 0; t < kv_len; ++t) {
-                    const uint16_t* kh = k_base + static_cast<size_t>(t) * DK + static_cast<size_t>(kvh) * DH;
-                    const float s = bf16_dot_bf16(qh, kh, DH) * scale;
-                    scores[t] = s;
-                    if (s > smax) smax = s;
-                }
-                float denom = 0.0f;
-                for (int t = 0; t < kv_len; ++t) {
-                    const float p = std::exp(scores[t] - smax);
-                    scores[t] = p;
-                    denom += p;
-                }
-                const float inv = 1.0f / denom;
-                std::fill(acc.begin(), acc.end(), 0.0f);
-                for (int t = 0; t < kv_len; ++t) {
-                    const float p = scores[t] * inv;
-                    const uint16_t* vh = v_base + static_cast<size_t>(t) * DK + static_cast<size_t>(kvh) * DH;
-                    const __m512 vp = _mm512_set1_ps(p);
-                    int d = 0;
-                    for (; d + 16 <= DH; d += 16) {
-                        const __m512 a = _mm512_loadu_ps(acc.data() + d);
-                        _mm512_storeu_ps(acc.data() + d, _mm512_fmadd_ps(vp, load_bf16_as_f32_512(vh + d), a));
-                    }
-                    for (; d < DH; ++d) acc[d] += p * flm::q4nx::bf2f(vh[d]);
-                }
+                const uint16_t* k0 = k_base + static_cast<size_t>(kvh) * DH;
+                const uint16_t* v0 = v_base + static_cast<size_t>(kvh) * DH;
+                float smax = 0.0f;
+                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH), scale, smax, true);
+                flm::q4nx::gqa_softmax_inplace(scores.data(), kv_len, smax);
+                std::fill_n(acc.data(), DH, 0.0f);
+                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH));
                 uint16_t* oh = out + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                int d = 0;
-                for (; d + 16 <= DH; d += 16) {
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d),
-                                        f32_to_bf16_rne_512(_mm512_loadu_ps(acc.data() + d)));
-                }
-                for (; d < DH; ++d) oh[d] = flm::q4nx::f2bf(acc[d]);
+                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(DH));
             }
         }
     }
@@ -1189,7 +1162,7 @@ void Aie2Bridge::forward_layer(minicpm_v_4_7_moe_desc& desc,
 
         const size_t hist_bytes = static_cast<size_t>(KS - 1) * DQKV * sizeof(uint16_t);
         std::memcpy(qkv.data(), kv_cache.data(), hist_bytes);
-        std::memcpy(kv_cache.data(), qkv.data() + static_cast<size_t>(L) * DQKV, hist_bytes);
+        std::memcpy(static_cast<void*>(kv_cache.data()), qkv.data() + static_cast<size_t>(L) * DQKV, hist_bytes);
 
         conv1d_silu_l2norm(conv_qkv.data(), qkv.data(),
                            reinterpret_cast<const uint16_t*>(rope_ssm_weights.data()),
