@@ -10,6 +10,7 @@
 class d1o_npu;
 class d3_npu;
 class gemma4_12b_npu;
+class gemma4e_npu;
 class gemma_npu;
 class gemma_text_npu;
 class hunyuan_npu;
@@ -133,6 +134,12 @@ template <>
 struct EngineProfileTraits<gemma4_12b_npu> {
     static constexpr const char* flush_symbol = "gemma4_12b_npu_flush_profile";
     static constexpr const char* windows_module = "gemma4_12b_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<gemma4e_npu> {
+    static constexpr const char* flush_symbol = "gemma4e_npu_flush_profile";
+    static constexpr const char* windows_module = "gemma4e_npu.dll";
 };
 
 template <>

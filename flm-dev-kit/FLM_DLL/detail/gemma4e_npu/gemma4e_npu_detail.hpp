@@ -11,6 +11,7 @@
 #include "gemma4e_audio.hpp"
 #include "embedding_q8_0.hpp"
 #include "gemma4e_prefill.hpp"
+#include "gemma4e_npu_aie2.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct gemma4e_npu::Impl{
@@ -57,6 +58,20 @@ struct gemma4e_npu::Impl{
     std::unique_ptr<gemma4e_npu_sequence> sequence;
     std::unique_ptr<Gemma4e_ImageEncoder> gemma4e_image_encoder;
     std::unique_ptr<Gemma4e_AudioEncoder> gemma4e_audio_encoder;
+    bool is_aie2 = false;
+    std::unique_ptr<flm::gemma4e_aie2::Aie2Bridge> aie2_bridge;
+    std::vector<bf16> aie2_residual;
+    std::vector<bf16> aie2_hidden;
+    std::vector<bf16> aie2_q;
+    std::vector<bf16> aie2_k;
+    std::vector<bf16> aie2_v;
+    std::vector<bf16> aie2_attn_out;
+    std::vector<bf16> aie2_gate;
+    std::vector<bf16> aie2_up;
+    std::vector<bf16> aie2_pli_embed;
+    std::vector<bf16> aie2_pli_down;
+    std::vector<bf16> aie2_pli_gate;
+    std::vector<bf16> aie2_pli_hid;
 
     gemma4e_npu* parent_ptr;
 
@@ -132,6 +147,7 @@ struct gemma4e_npu::Impl{
     /// @brief forward the qwen_npu
     buffer<bf16> forward(int ids);
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
+    buffer<bf16> _run_tokens_aie2(const int* ids, int L_in, void* payload = nullptr);
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids, void* payload = nullptr);
     void _load_attn_layer_weights(Q4NX& q4nx, int layer_idx);

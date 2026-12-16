@@ -13,11 +13,14 @@
 
 #include "vision/norm.hpp"
 
+namespace flm::gemma4e_aie2 { class Aie2Bridge; }
+
 class Gemma4e_AudioEncoder{
     public:
         ~Gemma4e_AudioEncoder();
         void init_weights(SafeTensors &q4nx);
-        Gemma4e_AudioEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_npu* parent_npu_ptr);
+        Gemma4e_AudioEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_npu* parent_npu_ptr,
+                             flm::gemma4e_aie2::Aie2Bridge* aie2_bridge = nullptr);
 
         void ffn_layer(
 
@@ -59,6 +62,11 @@ class Gemma4e_AudioEncoder{
         LM_Config config;
         npu_xclbin_manager *npu;
         gemma4e_npu* parent_npu_ptr;
+        flm::gemma4e_aie2::Aie2Bridge* aie2_bridge_ = nullptr;
+
+        inline buffer<bf16> alloc_buf(npu_app& app, size_t n) {
+            return aie2_bridge_ ? npu->create_bo_buffer<bf16>(n) : app.create_bo_buffer<bf16>(n);
+        }
 
         uint32_t MM_tile_M;
         uint32_t MM_tile_K;

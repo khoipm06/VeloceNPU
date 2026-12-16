@@ -15,6 +15,7 @@
 #include "d1o_npu_aie2.hpp"
 #include "d3_npu_aie2.hpp"
 #include "gemma4_12b_npu_aie2.hpp"
+#include "gemma4e_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1307,6 +1308,76 @@ void test_gemma4_12b_q40_q80_and_softcap_scalar() {
     check_true(std::fabs(capped - 30.0f * std::tanh(1.0f)) < 1e-5f, "gemma4_12b_aie2 softcap exact");
 }
 
+void test_gemma4e_blocked_tile_pos_and_postop_scalar() {
+    using namespace flm::gemma4e_aie2;
+    // 1. Blocked BF16 [N/tile_n, K/tile_k, tile_n, tile_k] submatrix unpack across multiple tiles.
+    constexpr int N = 48, K = 64, tile_n = 16, tile_k = 32;
+    std::vector<uint16_t> dense(static_cast<size_t>(N) * K);
+    std::vector<uint16_t> blocked(static_cast<size_t>(N) * K);
+    const int k_blocks = K / tile_k;
+    const size_t tile_elems = static_cast<size_t>(tile_n) * tile_k;
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            const uint16_t val = static_cast<uint16_t>(0x3800U + ((n * 73 + k * 19) & 0x07ffU));
+            dense[static_cast<size_t>(n) * K + k] = val;
+            const int nb = n / tile_n, rn = n % tile_n;
+            const int kb = k / tile_k, ck = k % tile_k;
+            blocked[(static_cast<size_t>(nb) * k_blocks + kb) * tile_elems + static_cast<size_t>(rn) * tile_k + ck] = val;
+        }
+    }
+    constexpr int n0 = 10, k0 = 20, nv = 24, kv = 36, stride = 48;
+    std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xCAFEU);
+    unpack_blocked_bf16_tile(blocked.data(), K, tile_k, tile_n, dst.data(), stride, n0, k0, nv, kv);
+    bool tile_ok = true;
+    for (int r = 0; r < nv && tile_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != dense[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                tile_ok = false;
+                break;
+            }
+        }
+        for (int c = kv; c < stride; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != 0xCAFEU) {
+                tile_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(tile_ok, "flm::gemma4e_aie2::unpack_blocked_bf16_tile parity");
+
+    // 2. 2D vision position table unpack + transpose: [2][H/tile_n, POS/tile_k, tile_n, tile_k] -> [2][POS][H].
+    constexpr int POS = 64, H = 32;
+    std::vector<uint16_t> pos_blocked(2 * static_cast<size_t>(POS) * H, 0);
+    std::vector<uint16_t> pos_ref(2 * static_cast<size_t>(POS) * H, 0);
+    const int pos_kb = POS / tile_k;
+    for (int axis = 0; axis < 2; ++axis) {
+        for (int h = 0; h < H; ++h) {
+            for (int p = 0; p < POS; ++p) {
+                const uint16_t val = static_cast<uint16_t>(0x3C00U + ((axis * 500 + h * 11 + p * 3) & 0x03ffU));
+                pos_ref[(static_cast<size_t>(axis) * POS + p) * H + h] = val;
+                const int nb = h / tile_n, rn = h % tile_n;
+                const int kb = p / tile_k, ck = p % tile_k;
+                pos_blocked[static_cast<size_t>(axis) * POS * H +
+                            (static_cast<size_t>(nb) * pos_kb + kb) * tile_elems +
+                            static_cast<size_t>(rn) * tile_k + ck] = val;
+            }
+        }
+    }
+    std::vector<uint16_t> pos_out(2 * static_cast<size_t>(POS) * H, 0);
+    unpack_position_table_2d(pos_blocked.data(), POS, H, tile_k, tile_n, pos_out.data());
+    check_true(pos_out == pos_ref, "flm::gemma4e_aie2::unpack_position_table_2d parity");
+
+    // 3. Blocked post-ops (None, GeluTanh, Silu) + clamp + logit softcap.
+    check_true(apply_blocked_postop(5.0f, BlockedAct::None, true, -2.0f, 3.0f) == 3.0f, "gemma4e_aie2 clamp hi");
+    check_true(apply_blocked_postop(-9.0f, BlockedAct::None, true, -2.0f, 3.0f) == -2.0f, "gemma4e_aie2 clamp lo");
+    const float gelu1 = apply_blocked_postop(1.0f, BlockedAct::GeluTanh, false, 0.0f, 0.0f);
+    check_true(std::fabs(gelu1 - 0.841192f) < 1e-4f, "gemma4e_aie2 gelu_tanh(1.0)");
+    const float silu1 = apply_blocked_postop(1.0f, BlockedAct::Silu, false, 0.0f, 0.0f);
+    check_true(std::fabs(silu1 - (1.0f / (1.0f + std::exp(-1.0f)))) < 1e-5f, "gemma4e_aie2 silu(1.0)");
+    check_true(apply_logit_softcap(12.0f, 0.0f) == 12.0f, "gemma4e_aie2 softcap disabled");
+    check_true(std::fabs(apply_logit_softcap(30.0f, 30.0f) - 30.0f * std::tanh(1.0f)) < 1e-5f, "gemma4e_aie2 softcap");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1373,6 +1444,7 @@ int main() {
     test_d1o_bfp16_and_exact_split_scalar();
     test_d3_q4k_and_vision_unpack_scalar();
     test_gemma4_12b_q40_q80_and_softcap_scalar();
+    test_gemma4e_blocked_tile_pos_and_postop_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

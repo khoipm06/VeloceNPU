@@ -975,7 +975,10 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "phi4-mini-it:4b",
         "gemma3:1b",
         "gemma3:4b",
+        "gemma4-it:e2b",
+        "gemma4-it:e4b",
         "gemma4-it:12b",
+        "nemotron3.5-bolt:e4b",
         "medgemma:4b",
         "medgemma1.5:4b",
         "translategemma:4b",
@@ -1012,6 +1015,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3-text",
         "gemma3",
         "gemma4-12b",
+        "gemma4e",
         "nanbeige",
         "hunyuan",
         "minicpm-ocr",
@@ -1035,11 +1039,14 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("d3:edge"));
     TEST_REQUIRE(models.is_model_supported("d3:lite"));
     TEST_REQUIRE(models.is_model_supported("d3:turbo"));
+    TEST_REQUIRE(models.is_model_supported("gemma4-it:e2b"));
+    TEST_REQUIRE(models.is_model_supported("gemma4-it:e4b"));
     TEST_REQUIRE(models.is_model_supported("gemma4-it:12b"));
+    TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt:e4b"));
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported("qwen3.5-dflash2:4b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3vl-flash:4b"));
-    TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));
+    TEST_REQUIRE(!models.is_model_supported("gemma4-it-flash:e4b"));
     TEST_REQUIRE(!models.is_model_supported("d1-omni:2b"));
     TEST_REQUIRE(!models.is_model_supported("d1:2b"));
     TEST_REQUIRE(!models.is_model_supported("d1:3b"));

@@ -114,28 +114,38 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
         throw e;
     }
 
-    gemma4e_seq_gen_parameters_t seq_gen_params = {
-        .D = D,
-        .DH = DH,
-        .DQ = DQ,
-        .DK = DK,
-        .DV = DV,
-        .SWA_DH = SWA_DH,
-        .SWA_DQ = SWA_DQ,
-        .SWA_DK = SWA_DK,
-        .SWA_DV = SWA_DV,
-        .PLI_D = PLI_D,
-        .INTERMEDIATE_SIZE = INTERMEDIATE_SIZE,
-        .NUM_ATTENTION_HEADS = (int)config.get("num_attention_heads"),
-        .NUM_KEY_VALUE_HEADS = (int)config.get("num_key_value_heads"),
-        .SLIDING_WINDOW_SIZE = SLIDING_LENGTH,
-        .VOCAB_SIZE_PADDED = vocab_size_padded,
-        .enable_double_wide_mlp = enable_double_wide_mlp
-    };
-    this->sequence = std::make_unique<gemma4e_npu_sequence>(seq_gen_params, MAX_L);
-    // Every sequence below addresses weights through the descriptors, so bind the
-    // description before generating any of them.
-    this->sequence->set_desc(&this->desc);
+    this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
+    if (this->is_aie2) {
+        const int max_i = static_cast<int>(this->desc.get_max_intermediate_size());
+        const int max_k = std::max(max_i, std::max(D, std::max(DQ, SWA_DQ)));
+        const int max_n = std::max(max_i, std::max(D, std::max(DQ, SWA_DQ)));
+        this->aie2_bridge = std::make_unique<flm::gemma4e_aie2::Aie2Bridge>(this->npu, config.exec_path, max_k, max_n);
+    }
+
+    if (!this->is_aie2) {
+        gemma4e_seq_gen_parameters_t seq_gen_params = {
+            .D = D,
+            .DH = DH,
+            .DQ = DQ,
+            .DK = DK,
+            .DV = DV,
+            .SWA_DH = SWA_DH,
+            .SWA_DQ = SWA_DQ,
+            .SWA_DK = SWA_DK,
+            .SWA_DV = SWA_DV,
+            .PLI_D = PLI_D,
+            .INTERMEDIATE_SIZE = INTERMEDIATE_SIZE,
+            .NUM_ATTENTION_HEADS = (int)config.get("num_attention_heads"),
+            .NUM_KEY_VALUE_HEADS = (int)config.get("num_key_value_heads"),
+            .SLIDING_WINDOW_SIZE = SLIDING_LENGTH,
+            .VOCAB_SIZE_PADDED = vocab_size_padded,
+            .enable_double_wide_mlp = enable_double_wide_mlp
+        };
+        this->sequence = std::make_unique<gemma4e_npu_sequence>(seq_gen_params, MAX_L);
+        // Every sequence below addresses weights through the descriptors, so bind the
+        // description before generating any of them.
+        this->sequence->set_desc(&this->desc);
+    }
 
     DEBUG_BLOCK(1,
         header_print_g("info", "VLM Enabled: " << (is_vlm ? "Yes" : "No"));
@@ -143,30 +153,36 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
     );
 
     if (is_vlm){
-        this->gemma4e_image_encoder = std::make_unique<Gemma4e_ImageEncoder>(config, npu, this->parent_ptr);
+        this->gemma4e_image_encoder = std::make_unique<Gemma4e_ImageEncoder>(config, npu, this->parent_ptr, this->aie2_bridge.get());
     }
     if(is_audio){
-        this->gemma4e_audio_encoder = std::make_unique<Gemma4e_AudioEncoder>(config, npu, this->parent_ptr);
-    }
-    // NOTE: order matter. The per layer input apps live on the image encoder's
-    // manager and must be created before layer.xclbin is registered, so this block
-    // is built here and handed to the prefill context at the end of the ctor.
-    std::unique_ptr<gemma4e_pli_prefill_context> pli_block =
-        std::make_unique<gemma4e_pli_prefill_context>(&this->desc, nullptr, this->gemma4e_image_encoder.get());
-    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
-
-    this->global_layer = layer_app_manager->create_app();
-    this->swa_layer = layer_app_manager->create_app();
-    this->global_skip_layer = layer_app_manager->create_app();
-    this->swa_skip_layer = layer_app_manager->create_app();
-    this->layer_pre_load = layer_app_manager->create_app();
-
-    if (!this->npu->is_preemption_enabled()){
-        this->layers_run = layer_app_manager->create_runlist();
+        this->gemma4e_audio_encoder = std::make_unique<Gemma4e_AudioEncoder>(config, npu, this->parent_ptr, this->aie2_bridge.get());
     }
 
-    lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
-    this->lm_head = lm_head_app_manager->create_app();
+    std::unique_ptr<gemma4e_pli_prefill_context> pli_block;
+    if (!this->is_aie2) {
+        // NOTE: order matter. The per layer input apps live on the image encoder's
+        // manager and must be created before layer.xclbin is registered, so this block
+        // is built here and handed to the prefill context at the end of the ctor.
+        pli_block = std::make_unique<gemma4e_pli_prefill_context>(&this->desc, nullptr, this->gemma4e_image_encoder.get());
+        layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+
+        this->global_layer = layer_app_manager->create_app();
+        this->swa_layer = layer_app_manager->create_app();
+        this->global_skip_layer = layer_app_manager->create_app();
+        this->swa_skip_layer = layer_app_manager->create_app();
+        this->layer_pre_load = layer_app_manager->create_app();
+
+        if (!this->npu->is_preemption_enabled()){
+            this->layers_run = layer_app_manager->create_runlist();
+        }
+
+        lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+        this->lm_head = lm_head_app_manager->create_app();
+    } else {
+        layer_app_manager = nullptr;
+        lm_head_app_manager = nullptr;
+    }
 
     // allocate all buffers
     rms_weights.resize(num_hidden_layers);
@@ -178,12 +194,25 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
     rope_rms_weights.resize(num_hidden_layers);
     layer_scale = buffer<float>(num_hidden_layers);
 
-    this->x = layer_app_manager->create_bo_buffer<bf16>((3 * D + 8191) / 8192 * 8192); // Iterative Hidden States (D) + Final RMS NORM (D) + INITIAL EMBEDDING (D)
+    auto alloc_layer_bf16 = [&](size_t n) {
+        return this->is_aie2 ? npu->create_bo_buffer<bf16>(n) : layer_app_manager->create_bo_buffer<bf16>(n);
+    };
+    auto alloc_layer_u8 = [&](size_t n) {
+        return this->is_aie2 ? npu->create_bo_buffer<u8>(n) : layer_app_manager->create_bo_buffer<u8>(n);
+    };
+    auto alloc_lm_bf16 = [&](size_t n) {
+        return this->is_aie2 ? npu->create_bo_buffer<bf16>(n) : lm_head_app_manager->create_bo_buffer<bf16>(n);
+    };
+    auto alloc_lm_u8 = [&](size_t n) {
+        return this->is_aie2 ? npu->create_bo_buffer<u8>(n) : lm_head_app_manager->create_bo_buffer<u8>(n);
+    };
+
+    this->x = alloc_layer_bf16((3 * D + 8191) / 8192 * 8192); // Iterative Hidden States (D) + Final RMS NORM (D) + INITIAL EMBEDDING (D)
 
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
         gemma4e_layer_type_t type = layer_types[layer_idx];
         size_t proj_buffer_size = desc.get_proj_weights_byte_size(type);
-        proj_weights[layer_idx] = layer_app_manager->create_bo_buffer<u8>(proj_buffer_size); // allocate 32MB for each layer, which is enough for current model scale. For larger model scale, we may need to dynamically load weights
+        proj_weights[layer_idx] = alloc_layer_u8(proj_buffer_size); // allocate 32MB for each layer, which is enough for current model scale. For larger model scale, we may need to dynamically load weights
         this->proj_weights[layer_idx].memset((uint8_t)0);
         this->proj_weights[layer_idx].sync_to_device();
         this->pli_gate_up_weights[layer_idx] = npu->create_bo_buffer<bf16>(PLI_D * D * 2); // gate and up projection weights for per layer input, which will be added to the input of each layer after the first layer
@@ -193,16 +222,16 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
     }
 
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
-        rms_weights[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_rms_elems(layer_types[layer_idx])); // input_layer_norm (D) + post_attn_layer_norm (D) + pre_ffn_layer_norm (D) + post_ffn_layer_norm (D) for each layer from host.
+        rms_weights[layer_idx] = alloc_layer_bf16(desc.get_rms_elems(layer_types[layer_idx])); // input_layer_norm (D) + post_attn_layer_norm (D) + pre_ffn_layer_norm (D) + post_ffn_layer_norm (D) for each layer from host.
     }
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
         gemma4e_layer_type_t type = layer_types[layer_idx];
-        rope_rms_weights[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_rope_rms_elems(type)); // COS/SIN (_DH) + Q_NORM (_DH) + K_NORM (_DH) + PLI_EMBED (PLI_D) + PLI_NORM (PLI_D) + POST_PLI_NORM (D) + layer_scale
+        rope_rms_weights[layer_idx] = alloc_layer_bf16(desc.get_rope_rms_elems(type)); // COS/SIN (_DH) + Q_NORM (_DH) + K_NORM (_DH) + PLI_EMBED (PLI_D) + PLI_NORM (PLI_D) + POST_PLI_NORM (D) + layer_scale
     }
 
     for (int layer_idx = 0; layer_idx < non_skip_layers; layer_idx++){
         gemma4e_layer_type_t type = layer_types[layer_idx];
-        kv_caches[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_kv_cache_size(type, MAX_L));
+        kv_caches[layer_idx] = alloc_layer_bf16(desc.get_kv_cache_size(type, MAX_L));
         kv_caches[layer_idx].memset((bf16)0);
         kv_caches[layer_idx].sync_to_device();
         DEBUG_BLOCK(2,
@@ -210,29 +239,31 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
         )
     }
     is_checkpoint_valid = false; // checkpoint is not valid until we load kv cache to device after resizing buffers
-    pli_down_weights = layer_app_manager->create_bo_buffer<bf16>((size_t)num_hidden_layers * PLI_D * D); // down projection weights for per layer input, which will be added to the input of each layer after the first layer
+    pli_down_weights = alloc_layer_bf16((size_t)num_hidden_layers * PLI_D * D); // down projection weights for per layer input, which will be added to the input of each layer after the first layer
 
-    lm_head_weights = lm_head_app_manager->create_bo_buffer<u8>(desc.get_lm_head_w_size());
-    logits = lm_head_app_manager->create_bo_buffer<bf16>(vocab_size_padded);
+    lm_head_weights = alloc_lm_u8(desc.get_lm_head_w_size());
+    logits = alloc_lm_bf16(vocab_size_padded);
     logits_valid = buffer<bf16>(logits.data(), vocab_size);
 
     this->embedding = std::make_unique<embedding_q8_0>(vocab_size, D);
     this->pli_embedding = std::make_unique<embedding_q8_0>(vocab_size, PLI_D * num_hidden_layers); // per layer input embedding, which will be added to the input of each layer after the first layer
 
-    // Everything below this point belongs to the prefill path: its own xclbins,
-    // sequences, dequantized weights and scratch buffers.
-    this->prefill_ctx = std::make_unique<gemma4e_prefill_context>(
-        npu, &this->desc, this->config, this->sequence.get(), std::move(pli_block), MAX_L
-    );
+    if (!this->is_aie2) {
+        // Everything below this point belongs to the prefill path: its own xclbins,
+        // sequences, dequantized weights and scratch buffers.
+        this->prefill_ctx = std::make_unique<gemma4e_prefill_context>(
+            npu, &this->desc, this->config, this->sequence.get(), std::move(pli_block), MAX_L
+        );
 
-    this->sequence->gen_lm_head_seq(this->lm_head.seq(), final_logit_softcapping);
-    this->lm_head_run = FLM_OVERRIDE(lm_head,
-        this->lm_head.create_run(this->logits, this->lm_head_weights, this->x));
+        this->sequence->gen_lm_head_seq(this->lm_head.seq(), final_logit_softcapping);
+        this->lm_head_run = FLM_OVERRIDE(lm_head,
+            this->lm_head.create_run(this->logits, this->lm_head_weights, this->x));
 
-    // empty seq for preload xclbin
-    npu_sequence* pre_load_seq = this->layer_pre_load.seq();
-    pre_load_seq->clear_cmds();
-    pre_load_seq->cmds2seq();
+        // empty seq for preload xclbin
+        npu_sequence* pre_load_seq = this->layer_pre_load.seq();
+        pre_load_seq->clear_cmds();
+        pre_load_seq->cmds2seq();
+    }
 
     // this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false);
 }
@@ -271,6 +302,9 @@ void gemma4e_npu::Impl::_set_rope_rms_weights(int idx){
 void gemma4e_npu::Impl::set_context_length(int L){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->is_aie2) {
+        return;
+    }
     DEBUG_BLOCK(2,
     header_print_r("info", "Setting context length to " + std::to_string(L) + " for all layers in the sequence");
     )
@@ -314,7 +348,234 @@ void gemma4e_npu::Impl::set_context_length(int L){
     this->_set_rope_rms_weights(L);
 }
 
+buffer<bf16> gemma4e_npu::Impl::_run_tokens_aie2(const int* ids, int L_in, void* payload){
+    if (L_in <= 0) {
+        return this->logits_valid;
+    }
+    const int q_pos_begin = this->current_context_length;
+    const int num_heads = static_cast<int>(this->desc.num_attention_heads);
+    const int num_kv_heads = static_cast<int>(this->desc.num_kv_heads);
+    const int max_dq = std::max(DQ, SWA_DQ);
+    const int max_dk = std::max(DK, SWA_DK);
+    const int max_dv = std::max(DV, SWA_DV);
+    const int max_i = static_cast<int>(this->desc.get_max_intermediate_size());
+    const int pli_total = num_hidden_layers * PLI_D;
+
+    const int pli_tile_k = (this->gemma4e_image_encoder && this->gemma4e_image_encoder->MM_tile_K > 0)
+                               ? static_cast<int>(this->gemma4e_image_encoder->MM_tile_K)
+                               : this->config.sub("vision_config").value("VISION_MM_TILE_K", 64);
+    const int pli_tile_n = (this->gemma4e_image_encoder && this->gemma4e_image_encoder->MM_tile_N > 0)
+                               ? static_cast<int>(this->gemma4e_image_encoder->MM_tile_N)
+                               : this->config.sub("vision_config").value("VISION_MM_TILE_N", 64);
+
+    auto ensure = [](std::vector<bf16>& v, size_t n) {
+        if (v.size() < n) v.resize(n);
+    };
+    ensure(aie2_residual, static_cast<size_t>(L_in) * D);
+    ensure(aie2_hidden, static_cast<size_t>(L_in) * D);
+    ensure(aie2_q, static_cast<size_t>(L_in) * max_dq);
+    ensure(aie2_k, static_cast<size_t>(L_in) * max_dk);
+    ensure(aie2_v, static_cast<size_t>(L_in) * max_dv);
+    ensure(aie2_attn_out, static_cast<size_t>(L_in) * max_dq);
+    ensure(aie2_gate, static_cast<size_t>(L_in) * max_i);
+    ensure(aie2_up, static_cast<size_t>(L_in) * max_i);
+    ensure(aie2_pli_embed, static_cast<size_t>(L_in) * pli_total);
+    ensure(aie2_pli_down, static_cast<size_t>(L_in) * pli_total);
+    ensure(aie2_pli_gate, static_cast<size_t>(L_in) * PLI_D);
+    ensure(aie2_pli_hid, static_cast<size_t>(L_in) * PLI_D);
+
+    if (L_in > 1) {
+        this->embedding->prefetch(ids, static_cast<size_t>(L_in));
+        this->pli_embedding->prefetch(ids, static_cast<size_t>(L_in));
+    }
+    for (int i = 0; i < L_in; ++i) {
+        buffer<bf16> pli_row(aie2_pli_embed.data() + static_cast<size_t>(i) * pli_total, pli_total);
+        if (payload != nullptr && (ids[i] == image_token_id || ids[i] == audio_token_id)) {
+            this->pli_embedding->forward(0, pli_row);
+        } else {
+            buffer<bf16> res_row(aie2_residual.data() + static_cast<size_t>(i) * D, D);
+            this->embedding->forward(ids[i], res_row);
+            this->pli_embedding->forward(ids[i], pli_row);
+        }
+    }
+
+    if (payload != nullptr) {
+        std::vector<bf16> image_embedding;
+        std::vector<bf16> audio_embedding;
+        auto* mm = static_cast<gemma4e_multi_modal_payload_t*>(payload);
+        if (is_audio && mm->audio_payload.num_audios > 0) {
+            audio_embedding = this->gemma4e_audio_encoder->encode(&mm->audio_payload);
+        }
+        if (is_vlm && mm->image_payload.num_images > 0) {
+            image_embedding = this->gemma4e_image_encoder->encode(&mm->image_payload);
+        }
+        const bf16* image_ptr = image_embedding.data();
+        const bf16* audio_ptr = audio_embedding.data();
+        for (int i = 0; i < L_in; ++i) {
+            if (is_vlm && ids[i] == image_token_id) {
+                memcpy(aie2_residual.data() + static_cast<size_t>(i) * D, image_ptr, static_cast<size_t>(D) * sizeof(bf16));
+                image_ptr += D;
+            } else if (is_audio && ids[i] == audio_token_id) {
+                memcpy(aie2_residual.data() + static_cast<size_t>(i) * D, audio_ptr, static_cast<size_t>(D) * sizeof(bf16));
+                audio_ptr += D;
+            }
+        }
+    }
+
+    // PLI pre_pass: pli_embed = (rms_norm(x0 @ pli_down^T / sqrt(D), pli_input_norm) + pli_embed) / sqrt(2)
+    this->aie2_bridge->blocked_bf16_mm(
+        aie2_pli_down.data(), pli_total, aie2_residual.data(), D, this->pli_down_weights.data(),
+        L_in, D, pli_total, pli_tile_k, pli_tile_n, false, flm::gemma4e_aie2::BlockedAct::None, false, 0.0f, 0.0f);
+    gemma4e_cpu_func::_elementwise_scale_batch(
+        aie2_pli_down.data(), 1.0f / std::sqrt(static_cast<float>(D)), pli_total, L_in, 0);
+    const bf16* pli_input_norm = this->rope_rms_weights[0].data() + this->desc.get_pli_norm_offset(layer_types[0]);
+    gemma4e_cpu_func::_rms_norm_batch(
+        aie2_pli_down.data(), aie2_pli_down.data(), pli_input_norm, PLI_D, pli_total, L_in, 0, 0);
+    gemma4e_cpu_func::_residual_add_batch(
+        aie2_pli_embed.data(), aie2_pli_down.data(), aie2_pli_embed.data(), pli_total, L_in, 0, 0, 0);
+    gemma4e_cpu_func::_elementwise_scale_batch(
+        aie2_pli_embed.data(), 1.0f / std::sqrt(2.0f), pli_total, L_in, 0);
+
+    int cur_L = L_in;
+    int cur_pos = q_pos_begin;
+    size_t tok_off = 0;
+
+    for (int layer_idx = 0; layer_idx < num_hidden_layers; ++layer_idx) {
+        const gemma4e_layer_type_t type = layer_types[layer_idx];
+        const gemma4e_layer_weight_def& W = this->desc.weight_desc(type);
+        const u8* wbase = this->proj_weights[layer_idx].data();
+        const bool is_swa = is_swa_layer(type);
+        const bool is_skip = is_skip_layer(type);
+        const int _DH = static_cast<int>(this->desc.get_DH(type));
+        const int _DQ = static_cast<int>(this->desc.get_DQ(type));
+        const int _DK = static_cast<int>(this->desc.get_DK(type));
+        const int _DV = static_cast<int>(this->desc.get_DV(type));
+        const int _I = static_cast<int>(this->desc.get_intermediate_size(type));
+
+        // Skip layers do not write any KV cache, so only the final token affects logits.
+        if (is_skip && cur_L > 1) {
+            tok_off = static_cast<size_t>(L_in - 1);
+            cur_pos = q_pos_begin + L_in - 1;
+            cur_L = 1;
+        }
+        bf16* res_ptr = aie2_residual.data() + tok_off * D;
+        bf16* pli_emb_ptr = aie2_pli_embed.data() + tok_off * pli_total;
+
+        const bf16* rms_base = this->rms_weights[layer_idx].data();
+        bf16* q_norm_w = this->rope_rms_weights[layer_idx].data() + this->desc.get_q_norm_offset(type);
+        bf16* k_norm_w = this->rope_rms_weights[layer_idx].data() + this->desc.get_k_norm_offset(type);
+        const bf16* post_pli_norm_w = this->rope_rms_weights[layer_idx].data() + this->desc.get_post_pli_norm_offset(type);
+
+        gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), res_ptr, rms_base, D, D, cur_L, 0, 0);
+
+        this->aie2_bridge->q41_linear(aie2_q.data(), _DQ, wbase + W.attn_q.offset, _DQ, D, 2, 0, 0,
+                                      aie2_hidden.data(), D, cur_L);
+        gemma4e_cpu_func::_rope_rms_batch(aie2_q.data(), _DQ, 0, cur_pos, cur_L, q_norm_w, type, _DH);
+
+        const int kv_idx = is_skip ? (is_swa ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
+                                   : layer_idx;
+        bf16* kc_base = this->kv_caches[kv_idx].data();
+        bf16* vc_base = kc_base + (is_swa ? static_cast<size_t>(SLIDING_LENGTH) * _DK
+                                          : static_cast<size_t>(MAX_L) * _DK);
+
+        if (!is_skip) {
+            this->aie2_bridge->q41_linear(aie2_k.data(), _DK, wbase + W.attn_k.offset, _DK, D, 2, 0, 0,
+                                          aie2_hidden.data(), D, cur_L);
+            gemma4e_cpu_func::_rope_rms_batch(aie2_k.data(), _DK, 0, cur_pos, cur_L, k_norm_w, type, _DH);
+
+            this->aie2_bridge->q41_linear(aie2_v.data(), _DV, wbase + W.attn_v.offset, _DV, D, 2, 0, 0,
+                                          aie2_hidden.data(), D, cur_L);
+            gemma4e_cpu_func::_rms_norm_batch(aie2_v.data(), aie2_v.data(), nullptr, _DH, _DV, cur_L, 0, 0);
+
+            if (is_swa) {
+                for (int l = 0; l < cur_L; ++l) {
+                    const size_t ring = static_cast<size_t>((cur_pos + l) % SLIDING_LENGTH);
+                    memcpy(kc_base + ring * _DK, aie2_k.data() + static_cast<size_t>(l) * _DK,
+                           static_cast<size_t>(_DK) * sizeof(bf16));
+                    memcpy(vc_base + ring * _DV, aie2_v.data() + static_cast<size_t>(l) * _DV,
+                           static_cast<size_t>(_DV) * sizeof(bf16));
+                }
+            } else {
+                memcpy(kc_base + static_cast<size_t>(cur_pos) * _DK, aie2_k.data(),
+                       static_cast<size_t>(cur_L) * _DK * sizeof(bf16));
+                memcpy(vc_base + static_cast<size_t>(cur_pos) * _DV, aie2_v.data(),
+                       static_cast<size_t>(cur_L) * _DV * sizeof(bf16));
+            }
+        }
+
+        this->aie2_bridge->llm_attention(
+            aie2_attn_out.data(), _DQ, aie2_q.data(), _DQ, kc_base, vc_base,
+            cur_L, cur_pos, num_heads, num_kv_heads, _DH, _DK, _DV, is_swa ? SLIDING_LENGTH : 0);
+
+        this->aie2_bridge->q41_linear(aie2_hidden.data(), D, wbase + W.attn_output.offset, D, _DQ, 2, 0, 0,
+                                      aie2_attn_out.data(), _DQ, cur_L);
+        gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), aie2_hidden.data(), rms_base + D, D, D, cur_L, 0, 0);
+        gemma4e_cpu_func::_residual_add_batch(res_ptr, aie2_hidden.data(), res_ptr, D, cur_L, 0, 0, 0);
+
+        gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), res_ptr, rms_base + D * 2, D, D, cur_L, 0, 0);
+
+        const size_t chunk_bytes = get_quantization_byte_size(
+            static_cast<size_t>(gemma4e_desc::UP_GATE_OUTDIM_REORDER) * D, W.ffn_up_gate.dtype);
+        const int slice_rb = gemma4e_desc::UP_GATE_OUTDIM_REORDER / gemma4e_desc::QXNX_M;
+        const size_t slice_stride = chunk_bytes * 2;
+        this->aie2_bridge->q41_linear(aie2_up.data(), _I, wbase + W.ffn_up_gate.offset, _I, D, 2,
+                                      slice_rb, slice_stride, aie2_hidden.data(), D, cur_L);
+        this->aie2_bridge->q41_linear(aie2_gate.data(), _I, wbase + W.ffn_up_gate.offset + chunk_bytes, _I, D, 2,
+                                      slice_rb, slice_stride, aie2_hidden.data(), D, cur_L);
+
+#pragma omp parallel for schedule(static) if (cur_L >= 4)
+        for (int l = 0; l < cur_L; ++l) {
+            bf16* g = aie2_gate.data() + static_cast<size_t>(l) * _I;
+            const bf16* u = aie2_up.data() + static_cast<size_t>(l) * _I;
+            int i = 0;
+#if defined(__AVX512F__)
+            for (; i + 16 <= _I; i += 16) {
+                __m512 gv = gelu_tanh_avx512_simd(load_bfloat16_to_m512(g + i));
+                __m512 uv = load_bfloat16_to_m512(u + i);
+                store_m512_to_bfloat16_rne(g + i, _mm512_mul_ps(gv, uv));
+            }
+#endif
+            for (; i < _I; ++i) {
+                const float fv = flm::gemma4e_aie2::apply_blocked_postop(
+                    static_cast<float>(g[i]), flm::gemma4e_aie2::BlockedAct::GeluTanh, false, 0.0f, 0.0f);
+                g[i] = static_cast<bf16>(fv * static_cast<float>(u[i]));
+            }
+        }
+
+        this->aie2_bridge->q41_linear(aie2_hidden.data(), D, wbase + W.ffn_down.offset, D, _I, 2, 0, 0,
+                                      aie2_gate.data(), _I, cur_L);
+        gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), aie2_hidden.data(), rms_base + D * 3, D, D, cur_L, 0, 0);
+        gemma4e_cpu_func::_residual_add_batch(res_ptr, aie2_hidden.data(), res_ptr, D, cur_L, 0, 0, 0);
+
+        // PLI layer_pass
+        this->aie2_bridge->blocked_bf16_mm(
+            aie2_pli_gate.data(), PLI_D, res_ptr, D, this->pli_gate_up_weights[layer_idx].data(),
+            cur_L, D, PLI_D, pli_tile_k, pli_tile_n, false, flm::gemma4e_aie2::BlockedAct::GeluTanh, false, 0.0f, 0.0f);
+        gemma4e_cpu_func::_elementwise_mul_batch(
+            aie2_pli_hid.data(), aie2_pli_gate.data(), pli_emb_ptr + static_cast<size_t>(layer_idx) * PLI_D,
+            PLI_D, pli_total, cur_L, 0, 0, 0);
+        this->aie2_bridge->blocked_bf16_mm(
+            aie2_hidden.data(), D, aie2_pli_hid.data(), PLI_D,
+            this->pli_gate_up_weights[layer_idx].data() + static_cast<size_t>(PLI_D) * D,
+            cur_L, PLI_D, D, pli_tile_k, pli_tile_n, false, flm::gemma4e_aie2::BlockedAct::None, false, 0.0f, 0.0f);
+        gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), aie2_hidden.data(), post_pli_norm_w, D, D, cur_L, 0, 0);
+        gemma4e_cpu_func::_residual_add_batch(res_ptr, aie2_hidden.data(), res_ptr, D, cur_L, 0, 0, 0);
+        gemma4e_cpu_func::_elementwise_scale_batch(res_ptr, this->layer_scale[layer_idx], D, cur_L, 0);
+    }
+
+    const bf16* last_hidden = aie2_residual.data() + static_cast<size_t>(L_in - 1) * D;
+    memcpy(this->x.data(), last_hidden, static_cast<size_t>(D) * sizeof(bf16));
+    this->aie2_bridge->lm_head_q41(
+        this->logits.data(), this->x.data(), this->lm_head_weights.data(),
+        D, vocab_size, vocab_size_padded, final_logit_softcapping);
+    this->set_context_length(q_pos_begin + L_in);
+    return this->logits_valid;
+}
+
 buffer<bf16> gemma4e_npu::Impl::forward(int ids){
+    if (this->is_aie2) {
+        return this->_run_tokens_aie2(&ids, 1, nullptr);
+    }
 #ifdef GEMMA4E_PROF
     static double dec_t[8] = {0}; static int dec_n = 0; static const char* dec_name[8] = {"preload_wait", "embed", "layers", "lm_head_start+set_ctx", "lm_head_wait", "logits_sync", "preload_create", "total"};
     auto dec_last = gemma4e_prof::now(); const auto dec_t0 = dec_last;
@@ -399,6 +660,9 @@ buffer<bf16> gemma4e_npu::Impl::forward(int ids){
 }
 
 buffer<bf16> gemma4e_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    if (this->is_aie2) {
+        return this->_run_tokens_aie2(ids.data(), static_cast<int>(ids.size()), payload);
+    }
     if (is_preload_launched){
         is_preload_launched = false;
         flm::npu::wait_for_completion(
@@ -689,6 +953,12 @@ void gemma4e_npu::Impl::_decode_shared_layers(int token_id, buffer<bf16>& hidden
 
 buffer<bf16> gemma4e_npu::Impl::get_logits(buffer<bf16>& predict){
     memcpy(this->x.data(), predict.data(), D * sizeof(bf16));
+    if (this->is_aie2) {
+        this->aie2_bridge->lm_head_q41(
+            this->logits.data(), this->x.data(), this->lm_head_weights.data(),
+            D, vocab_size, vocab_size_padded, final_logit_softcapping);
+        return this->logits_valid;
+    }
     this->x.sync_to_device();
     this->lm_head_run.start();
     flm::npu::wait_for_completion(
@@ -776,13 +1046,15 @@ void gemma4e_npu::Impl::update_max_length(uint32_t MAX_L){
 	}
     this->MAX_L = MAX_L;
     size_t kv_cache_size = (size_t)MAX_L * (DK + DV);
-    this->sequence->set_max_length(MAX_L);
+    if (!this->is_aie2) {
+        this->sequence->set_max_length(MAX_L);
 
-    this->prefill_ctx->set_max_length(MAX_L);
+        this->prefill_ctx->set_max_length(MAX_L);
+    }
 
     for (uint32_t i = 0; i < non_skip_layers; i++){
         if (!is_swa_layer(layer_types[i])){
-            this->kv_caches[i] = buffer<bf16>(kv_cache_size);
+            this->kv_caches[i] = this->is_aie2 ? npu->create_bo_buffer<bf16>(kv_cache_size) : buffer<bf16>(kv_cache_size);
             memset(this->kv_caches[i].data(), 0, kv_cache_size * sizeof(bf16));
             this->kv_caches[i].sync_to_device();
         }
