@@ -138,9 +138,12 @@ function(flm_add_devkit_engine target_name)
         target_sources("${target_name}" PRIVATE ${_qwen3vl_extra})
     elseif(target_name STREQUAL "minicpm_ocr_npu"
            OR target_name STREQUAL "minicpm_v_4_7_npu"
-           OR target_name STREQUAL "minicpm_v_4_7_bf16_npu")
+           OR target_name STREQUAL "minicpm_v_4_7_bf16_npu"
+           OR target_name STREQUAL "minicpm_v_4_7_q80_npu")
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
-        if(target_name STREQUAL "minicpm_v_4_7_npu" OR target_name STREQUAL "minicpm_v_4_7_bf16_npu")
+        if(target_name STREQUAL "minicpm_v_4_7_npu"
+           OR target_name STREQUAL "minicpm_v_4_7_bf16_npu"
+           OR target_name STREQUAL "minicpm_v_4_7_q80_npu")
             target_compile_definitions("${target_name}" PRIVATE
                 FLM_PREFILL_GDN_ON_CPU
                 FLM_PREFILL_CONV_ON_CPU

@@ -983,6 +983,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "minicpm-ocr:1.0",
         "minicpm-v-4.7:1b",
         "minicpm-v-4.7-bf16:1b",
+        "minicpm-v-4.7-q80:1b",
     };
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
@@ -1005,6 +1006,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "minicpm-ocr",
         "minicpm-v-4.7",
         "minicpm-v-4.7-bf16",
+        "minicpm-v-4.7-q80",
     };
     std::set<std::string> actual_qualified_tags;
     for (const auto& tag : models.all_tags) {

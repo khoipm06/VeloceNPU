@@ -56,11 +56,17 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
         lin.ssm_beta_cpu.indp();
     }
 
+    // VeloceNPU AIE2 (NPU1) 16-core BF16 GEMM bridge (null on AIE2P).
+    this->aie2 = flm::minicpm_v_q80_aie2::Aie2Bridge::try_create(npu_instance, config.exec_path);
+    const bool aie2_mode = (this->aie2 != nullptr);
+    if (this->aie2) this->aie2->register_engine(parent_ptr);
+
     // Decode is layer.xclbin only: the Q8_0 decode design (FLM_Xclbin/MiniCPM_V_Q80/decoding, QWEN3_5_08B_Q80_SL) with the lm_head as one more
     // run of it (mode 2). Every run takes x from DDR and gives it back, so other processes' NPU commands between two runs cannot corrupt a token.
     // This model has no lm_head.xclbin and no layer_lm*.xclbin. With DECODE=cpu nothing is registered and a token runs through the prefill graph
     // at L = 1 plus a host lm_head.
 #if MINICPM_V_DECODE_ON_NPU
+    if (!aie2_mode) {
     this->sequence->lm_in_layer = true;
     this->sequence->stateless = true;
     {
@@ -110,6 +116,7 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     if (!this->npu->is_preemption_enabled()){
         this->layers_run = layer_app_manager->create_runlist();
     }
+    }
 #endif
 
     // allocate all buffers. The weights, caches, x and logits are device BOs in every
@@ -157,7 +164,7 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     is_checkpoint_valid = false; // checkpoint is not valid until we load kv cache to device after resizing buffers
     x = npu->create_bo_buffer<bf16>(desc.D * 2);
 #if MINICPM_V_DECODE_ON_NPU
-    lm_head_weights = npu->create_bo_buffer<u8>(desc.get_lm_head_in_layer_w_size());
+    lm_head_weights = npu->create_bo_buffer<u8>(aie2_mode ? desc.get_lm_head_w_size() : desc.get_lm_head_in_layer_w_size());
 #else
     lm_head_weights = npu->create_bo_buffer<u8>(desc.get_lm_head_w_size());
 #endif
@@ -171,31 +178,35 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     // the embedding table is created in load_weights, once we know whether the
     // checkpoint stores model.embed_tokens or only the tied q8_0 lm_head.
 
-    pctx = std::make_unique<minicpm_v_q80_prefill_context>(npu, &desc, sequence.get(), config);
+    pctx = std::make_unique<minicpm_v_q80_prefill_context>(npu, &desc, sequence.get(), config, aie2_mode);
 #if MINICPM_V_MM_ON_NPU
-    // the prefill projections' bfp16 weights (mm_bfp16.xclbin), one BO per layer, packed in load_weights()
-    mm_weights.resize(desc.num_hidden_layers);
-    for (size_t i = 0; i < desc.num_hidden_layers; i++){
-        this->mm_weights[i] = npu->create_bo_buffer<u8>(pctx->mm.layer_bytes(is_attn_layer(i)));
+    if (!aie2_mode) {
+        // the prefill projections' bfp16 weights (mm_bfp16.xclbin), one BO per layer, packed in load_weights()
+        mm_weights.resize(desc.num_hidden_layers);
+        for (size_t i = 0; i < desc.num_hidden_layers; i++){
+            this->mm_weights[i] = npu->create_bo_buffer<u8>(pctx->mm.layer_bytes(is_attn_layer(i)));
+        }
+        pctx->mm_weights = &this->mm_weights;
     }
-    pctx->mm_weights = &this->mm_weights;
 #endif
 
 #if MINICPM_V_DECODE_ON_NPU
-    // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
-    this->lm_head = this->layer_app_manager->create_app();
-    this->lm_head_norm = npu->create_bo_buffer<bf16>(desc.D);
-    this->sequence->gen_lm_head_in_layer_seq(lm_head.seq());
-    this->make_lm_head_run();
+    if (!aie2_mode) {
+        // the lm_head is a run of the layer design: x, lm_head weights, final norm weight, (unused), logits
+        this->lm_head = this->layer_app_manager->create_app();
+        this->lm_head_norm = npu->create_bo_buffer<bf16>(desc.D);
+        this->sequence->gen_lm_head_in_layer_seq(lm_head.seq());
+        this->make_lm_head_run();
 
-    this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
-    this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
-    if (batch_slots > 1){
-        this->batch_setup_apps();
-        this->batch_alloc_slots();
-        if (b2_rows > 1){
-            this->b2_setup();
-            this->b2_alloc_caches();
+        this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
+        this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
+        if (batch_slots > 1){
+            this->batch_setup_apps();
+            this->batch_alloc_slots();
+            if (b2_rows > 1){
+                this->b2_setup();
+                this->b2_alloc_caches();
+            }
         }
     }
 #endif
@@ -206,7 +217,7 @@ minicpm_v_4_7_q80_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     // tower uploads its 1.1 GB of weights into BOs here, at load, not per image.
     if (is_vlm){
         this->_load_vision();
-        this->_vision_warm_up();
+        if (!aie2_mode) this->_vision_warm_up();
     }
 }
 
@@ -286,6 +297,18 @@ void minicpm_v_4_7_q80_npu::Impl::_load_vision(){
                                  " != language hidden_size " + std::to_string(desc.D));
     }
     canvas_ids.image_pad = config.get<int>("image_token_id", image_soft_token_id);
+
+    if (this->aie2){
+        const char* be = std::getenv("FLM_MINICPM_V_VISION_BACKEND");
+        if (be && std::string(be) == "cpu"){
+            this->image_mod = std::make_unique<mcv_q80::vision_tower>(
+                vision_desc, std::make_unique<mcv_q80::vision::cpu_op_factory>());
+        } else {
+            this->image_mod = std::make_unique<mcv_q80::vision_tower>(
+                vision_desc, this->aie2->make_vision_op_factory());
+        }
+        return;
+    }
 
     const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
     const std::string attn = utils::path_join(dir, "vision_attn.xclbin");
@@ -419,8 +442,10 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
         memcpy(this->x.data() + desc.D, final_rms_norm_weight.data(), desc.D * sizeof(bf16));
         this->x.sync_to_device();
 #if MINICPM_V_DECODE_ON_NPU
-        memcpy(this->lm_head_norm.data(), final_rms_norm_weight.data(), desc.D * sizeof(bf16));
-        this->lm_head_norm.sync_to_device();
+        if (!this->aie2){
+            memcpy(this->lm_head_norm.data(), final_rms_norm_weight.data(), desc.D * sizeof(bf16));
+            this->lm_head_norm.sync_to_device();
+        }
 #endif
     }
     {
@@ -437,7 +462,11 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
                                      std::to_string(desc.vocab_size) + " rows and at most " + std::to_string(max_bytes) + " B (not a Q8_0 package?)");
         }
 #if MINICPM_V_DECODE_ON_NPU
-        desc.reorder_cpy_lm_head_in_layer(this->lm_head_weights.data(), lm_head_w);
+        if (this->aie2){
+            memcpy(this->lm_head_weights.data(), lm_head_w.data(), lm_head_w.size());
+        } else {
+            desc.reorder_cpy_lm_head_in_layer(this->lm_head_weights.data(), lm_head_w);
+        }
 #else
         memcpy(this->lm_head_weights.data(), lm_head_w.data(), lm_head_w.size());
 #endif
@@ -446,7 +475,7 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
 
     this->_check_descriptors(q4nx);
 #if MINICPM_V_MM_ON_NPU
-    {
+    if (!this->aie2) {
         // bfp16 copies of the prefill projections, packed from the file's Q8_0 tensors dequantized to bf16 (round to nearest even)
         time_utils::time_point t0 = time_utils::now();
         size_t bytes = 0;
@@ -464,7 +493,7 @@ void minicpm_v_4_7_q80_npu::Impl::load_weights(Q4NX& q4nx){
 #endif
 #if MINICPM_V_Q80_PREFILL_SC
     // FLM_MINICPM_V_PREFILL_V2 >= 5: known-answer test of the single-context prefill attention (rows it dirties are zeroed below)
-    pctx->validate_single_context(this->mm_weights[desc.attn_idx], this->kv_caches[desc.attn_idx], this->kv_hwm_rows);
+    if (!this->aie2) pctx->validate_single_context(this->mm_weights[desc.attn_idx], this->kv_caches[desc.attn_idx], this->kv_hwm_rows);
 #endif
     this->clear_context();
     if (batch_slots > 1) this->batch_copy_rope_weights();
@@ -562,6 +591,7 @@ void minicpm_v_4_7_q80_npu::Impl::set_context_length(int L, int new_general_toke
     kv_hwm_rows = std::max(kv_hwm_rows, L + 1);
 
 #if MINICPM_V_DECODE_ON_NPU
+    if (this->aie2) return;
     const auto prof_t0 = mcv_q80_prof::now();
     this->sequence->gen_set_context(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, true);
@@ -687,7 +717,43 @@ void minicpm_v_4_7_q80_npu::Impl::fault_before_lm_head(){
 }
 #endif
 
+static bool aie2_q80_mm_dispatch(void* ctx,
+                                 bf16* y,
+                                 int ldy,
+                                 const u8* w,
+                                 const bf16* x,
+                                 int ldx,
+                                 int L,
+                                 int K,
+                                 int N,
+                                 const minicpm_v_q80_cpu::weight_layout& lay) {
+    auto* bridge = static_cast<flm::minicpm_v_q80_aie2::Aie2Bridge*>(ctx);
+    if (!bridge || lay.dtype != flm_q80) return false;
+    return bridge->dequant_mm(
+        reinterpret_cast<uint16_t*>(y),
+        ldy,
+        w,
+        reinterpret_cast<const uint16_t*>(x),
+        ldx,
+        L,
+        K,
+        N,
+        lay.vblocks,
+        lay.streams);
+}
+
 buffer<bf16> minicpm_v_4_7_q80_npu::Impl::forward(int ids){
+    if (this->aie2){
+        minicpm_v_q80_cpu::scoped_gemm_override gemm_guard(&aie2_q80_mm_dispatch, this->aie2.get());
+        this->embed_forward(ids, this->decode_hidden);
+        std::vector<int> input_idx(3, this->general_token_idx);
+        for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
+            pctx->forward(layer_idx, this->decode_hidden, 1, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
+        }
+        this->get_logits(this->decode_hidden);
+        this->set_context_length(this->current_context_length + 1, this->general_token_idx + 1);
+        return this->logits_valid;
+    }
 #if MINICPM_V_DECODE_ON_NPU
     if (this->batch_members_stale){
         // a batch step moved the selected slot on: its runlist was built for the length before
@@ -1008,6 +1074,9 @@ buffer<bf16> minicpm_v_4_7_q80_npu::Impl::_prefill_with_mm(std::vector<int>& ids
     double prof_attn_ms = 0, prof_linear_ms = 0;
     const int L_begin_in = this->current_context_length;
     if (mcv_q80_prof::fine()) mcv_q80_prof::pf().clear();
+    minicpm_v_q80_cpu::scoped_gemm_override gemm_guard(
+        this->aie2 ? &aie2_q80_mm_dispatch : nullptr,
+        this->aie2.get());
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
         time_utils::time_point t0 = time_utils::now();
         pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
@@ -1238,6 +1307,7 @@ void minicpm_v_4_7_q80_npu::Impl::make_lm_head_run(){
 
 void minicpm_v_4_7_q80_npu::Impl::npu_recover(const char* where){
     this->vision_ahead_drop(nullptr);
+    if (this->aie2) return;
 #if MINICPM_V_DECODE_ON_NPU
     static const bool off = [] { const char* e = std::getenv("FLM_MINICPM_RECOVER"); return e && std::atoi(e) == 0; }();
     if (off) return;
@@ -1267,6 +1337,10 @@ void minicpm_v_4_7_q80_npu::Impl::npu_recover(const char* where){
 buffer<bf16> minicpm_v_4_7_q80_npu::Impl::get_logits(buffer<bf16>& predict){
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
+    if (this->aie2){
+        this->_lm_head_host();
+        return this->logits_valid;
+    }
 #if MINICPM_V_DECODE_ON_NPU
     this->lm_head_run.start();
 #ifdef FLM_MINICPM_FAULT_RUNSTATE
@@ -1556,7 +1630,9 @@ void minicpm_v_4_7_q80_npu::Impl::update_max_length(uint32_t MAX_L){
     is_checkpoint_valid = false; // invalidate checkpoint since the underlying kv cache has changed
 }
 ///@brief destructor of minicpm_v_4_7_q80_npu
-minicpm_v_4_7_q80_npu::Impl::~Impl() = default;
+minicpm_v_4_7_q80_npu::Impl::~Impl() {
+    if (this->aie2) flm::minicpm_v_q80_aie2::Aie2Bridge::unregister_engine(this->parent_ptr);
+}
 
 // ===============================================
 // Externals for minicpm_v_4_7_q80_npu

@@ -10,6 +10,7 @@
 #include "minicpm_ocr_npu_aie2.hpp"
 #include "minicpm_v_4_7_npu_aie2.hpp"
 #include "minicpm_v_4_7_bf16_npu_aie2.hpp"
+#include "minicpm_v_4_7_q80_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -783,6 +784,61 @@ void test_minicpm_v_bf16_unpack_scalar() {
     check_true(rm_ok, "flm::minicpm_v_bf16_aie2::unpack_bf16_layout_submatrix vblocks=1 row-major parity");
 }
 
+void test_minicpm_v_q80_dequant_scalar() {
+    using namespace flm::minicpm_v_q80_aie2;
+    auto bf_to_f = [](uint16_t b) -> float {
+        return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+    };
+    auto f_to_bf = [](float f) -> uint16_t {
+        uint32_t u = std::bit_cast<uint32_t>(f);
+        u += 0x7fffU + ((u >> 16) & 1U);
+        return static_cast<uint16_t>(u >> 16);
+    };
+
+    constexpr int K = 512;
+    constexpr int N = 64;
+    constexpr int blocks_per_row = K / kQbCols;
+    for (int vblocks : {2, 1}) {
+        std::vector<uint8_t> w(static_cast<size_t>((N / kQbRows) * blocks_per_row) * kQ80ChunkBytes, 0);
+        std::vector<float> ref(static_cast<size_t>(N) * K, 0.0f);
+        for (int rb = 0; rb < N / kQbRows; ++rb) {
+            for (int cb = 0; cb < blocks_per_row; ++cb) {
+                uint8_t* blk = w.data() + block_offset(rb, cb, blocks_per_row, kQ80ChunkBytes, vblocks, /*streams=*/1);
+                uint16_t* sc_ptr = reinterpret_cast<uint16_t*>(blk);
+                int8_t* qs = reinterpret_cast<int8_t*>(blk + kQbGroups * kQbRows * sizeof(uint16_t));
+                for (int r = 0; r < kQbRows; ++r) {
+                    for (int g = 0; g < kQbGroups; ++g) {
+                        sc_ptr[g * kQbRows + r] = f_to_bf(0.015f * static_cast<float>(((rb * 3 + cb + g + r) % 7) + 1));
+                    }
+                }
+                for (int c = 0; c < kQbCols; ++c) {
+                    for (int r = 0; r < kQbRows; ++r) {
+                        const int8_t q = static_cast<int8_t>(((rb * 23 + cb * 11 + r * 3 + c * 5) % 127) - 63);
+                        qs[static_cast<size_t>(c) * kQbRows + r] = q;
+                        const int g = c >> 5;
+                        const float val = static_cast<float>(q) * bf_to_f(sc_ptr[g * kQbRows + r]);
+                        ref[static_cast<size_t>(rb * kQbRows + r) * K + (cb * kQbCols + c)] = bf_to_f(f_to_bf(val));
+                    }
+                }
+            }
+        }
+        constexpr int n0 = 19, k0 = 244, nv = 22, kv = 36, stride = 64;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0);
+        dequant_q80_submatrix_bf16(w.data(), K, vblocks, /*streams=*/1, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (bf_to_f(dst[static_cast<size_t>(r) * stride + c]) != ref[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, vblocks == 2 ? "flm::minicpm_v_q80_aie2::dequant_q80_submatrix_bf16 vblocks=2 parity"
+                                    : "flm::minicpm_v_q80_aie2::dequant_q80_submatrix_bf16 vblocks=1 parity");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -844,6 +900,7 @@ int main() {
     test_minicpm_ocr_dequant_and_vision_copy_scalar();
     test_minicpm_v_dequant_and_vision_copy_scalar();
     test_minicpm_v_bf16_unpack_scalar();
+    test_minicpm_v_q80_dequant_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

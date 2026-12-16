@@ -13,6 +13,7 @@
 #include "utils/avx512_util.hpp"
 #include "minicpm_v_q80_decode_wait.hpp"
 #include "embedding_bf16_mapped.hpp"
+#include "minicpm_v_4_7_q80_npu_aie2.hpp"
 
 struct minicpm_v_4_7_q80_npu::Impl{
     /// @brief constexprs
@@ -51,6 +52,10 @@ struct minicpm_v_4_7_q80_npu::Impl{
     uint32_t V_offset;
 
     std::unique_ptr<minicpm_v_4_7_q80_npu_sequence> sequence;
+
+    /// @brief VeloceNPU AIE2 (NPU1) 16-core BF16 GEMM bridge; declared before image_mod
+    ///        so vision ops referencing GemmEngine* are destroyed before the bridge.
+    std::unique_ptr<flm::minicpm_v_q80_aie2::Aie2Bridge> aie2;
 
     /// @brief the vision tower (image/). The desc must outlive the tower, which
     ///        holds it by reference -- hence declared first.
