@@ -192,6 +192,20 @@ void test_tile_planner() {
         verify_exact_coverage(1500, 5120, 1280, large_only, "whisper_1slot_fc2");
         verify_exact_coverage(3000, 384, 1280, large_only, "whisper_1slot_conv1");
         verify_exact_coverage(64, 1280, 1280, large_only, "whisper_1slot_short_m");
+
+        // Multi-strip B-tile locality: 1500x1280x5120 on 256x2048x2048 has 6 M-strips x 3 N-tiles = 18 jobs,
+        // and must group by (overlay_idx, k0, n0) so only 3 unique weight-tile loads occur instead of 18.
+        const auto w_jobs = plan_gemm_tiles(1500, 1280, 5120, large_only);
+        int b_transitions = 0;
+        for (size_t i = 0; i < w_jobs.size(); ++i) {
+            if (i == 0 ||
+                std::tie(w_jobs[i].overlay_idx, w_jobs[i].k0, w_jobs[i].n0, w_jobs[i].k_valid, w_jobs[i].n_valid) !=
+                std::tie(w_jobs[i - 1].overlay_idx, w_jobs[i - 1].k0, w_jobs[i - 1].n0, w_jobs[i - 1].k_valid, w_jobs[i - 1].n_valid)) {
+                ++b_transitions;
+            }
+        }
+        check_true(w_jobs.size() == 18 && b_transitions == 3,
+                   "plan_gemm_tiles groups multi-strip B tiles (18 jobs -> 3 unique B loads)");
     }
 }
 
@@ -542,6 +556,62 @@ void test_live_silicon() {
         check_true(caught, "injected mid-batch filler exception propagated");
         // Engine must recover cleanly after unwinding the in-flight run.
         verify_silicon_shape(eng, 128, 512, 512);
+    }
+
+    // Verify multi-strip B-BO reuse: 1024x2048x4096 = 8 dispatches (4 M-strips x 2 N-tiles),
+    // must invoke fill_b only twice (once per unique B tile), match FP32 reference, and never leak stale B across calls.
+    {
+        const int M = 1024, K = 2048, N = 4096;
+        std::mt19937 rng(9911);
+        std::normal_distribution<float> dist(0.0f, 0.3f);
+        std::vector<uint16_t> X(static_cast<size_t>(M) * K);
+        std::vector<uint16_t> B1(static_cast<size_t>(N) * K);
+        std::vector<uint16_t> B2(static_cast<size_t>(N) * K);
+        for (auto& v : X) v = float_to_bf16_rne_scalar(dist(rng));
+        for (auto& v : B1) v = float_to_bf16_rne_scalar(dist(rng));
+        for (auto& v : B2) v = float_to_bf16_rne_scalar(dist(rng));
+        std::vector<uint16_t> Y1(static_cast<size_t>(M) * N, 0);
+        std::vector<uint16_t> Y2(static_cast<size_t>(M) * N, 0);
+
+        int fill_calls_1 = 0, fill_calls_2 = 0;
+        const auto run_counting = [&](const std::vector<uint16_t>& B, std::vector<uint16_t>& Y, int& counter) {
+            return eng.gemm_bf16_tiled(
+                M, K, N, X.data(), K, Y.data(), N,
+                TileBFillerStrided([&B, &counter, K](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
+                    ++counter;
+                    for (int r = 0; r < n_valid; ++r) {
+                        std::memcpy(dst + static_cast<size_t>(r) * dst_stride,
+                                    B.data() + static_cast<size_t>(n0 + r) * K + k0,
+                                    static_cast<size_t>(k_valid) * sizeof(uint16_t));
+                    }
+                }));
+        };
+        const bool ok1 = run_counting(B1, Y1, fill_calls_1);
+        const bool ok2 = run_counting(B2, Y2, fill_calls_2);
+        check_true(ok1 && ok2, "multi-strip B-reuse calls succeeded on silicon");
+        check_true(fill_calls_1 == 2 && fill_calls_2 == 2,
+                   "1024x2048x4096 invoked fill_b exactly 2 times per call (got " +
+                   std::to_string(fill_calls_1) + ", " + std::to_string(fill_calls_2) + ")");
+        // Spot-check all 4 M-strips (rows 0, 256, 512, 768) for BOTH B1 and B2 against FP32 reference.
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& B = (pass == 0) ? B1 : B2;
+            const auto& Y = (pass == 0) ? Y1 : Y2;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int r : {0, 127, 256, 383, 512, 768, 1023}) {
+                for (int n = 0; n < N; n += 17) {
+                    float ref_f = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        ref_f += bf16_to_float_scalar(X[static_cast<size_t>(r) * K + k]) *
+                                 bf16_to_float_scalar(B[static_cast<size_t>(n) * K + k]);
+                    }
+                    const double a = bf16_to_float_scalar(Y[static_cast<size_t>(r) * N + n]);
+                    const double b = bf16_to_float_scalar(float_to_bf16_rne_scalar(ref_f));
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.99995, "multi-strip B-reuse pass " + std::to_string(pass) + " cosine=" + std::to_string(cos));
+        }
     }
 
     if (active_before >= 0 && active_after >= 0) {

@@ -26,6 +26,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #if defined(__AVX512F__)
@@ -335,15 +337,18 @@ inline std::vector<TileJob> plan_gemm_tiles(
             }
         }
 
-        // Group jobs within the strip by overlay_idx (preserving relative (m0, k0, n0) locality)
-        // so double-buffered execution runs consecutive jobs on the same overlay back-to-back.
-        std::stable_sort(strip_jobs.begin(), strip_jobs.end(),
-                         [](const TileJob& a, const TileJob& b) {
-                             return a.overlay_idx < b.overlay_idx;
-                         });
         jobs.insert(jobs.end(), strip_jobs.begin(), strip_jobs.end());
         m0 += strip_m;
     }
+
+    // Group jobs across M-strips by (overlay_idx, k0, n0, k_valid, n_valid) so multi-strip GEMMs
+    // (e.g. Whisper M=1500, LFM3 M=1024, EmbedGemma M=2048) reuse each dequantized weight tile B
+    // across all M-strips on the same overlay instead of re-dequantizing B per strip.
+    std::stable_sort(jobs.begin(), jobs.end(),
+                     [](const TileJob& a, const TileJob& b) {
+                         return std::tie(a.overlay_idx, a.k0, a.n0, a.k_valid, a.n_valid) <
+                                std::tie(b.overlay_idx, b.k0, b.n0, b.k_valid, b.n_valid);
+                     });
 
     return jobs;
 }
@@ -600,6 +605,8 @@ private:
         uint16_t* b_map[2] = {nullptr, nullptr};
         float* c_map[2] = {nullptr, nullptr};
         xrt::run run[2];
+        int bound_a[2] = {0, 1};
+        int bound_b[2] = {0, 1};
     };
 
     bool load_overlay(OverlayRuntime& rt,
@@ -655,24 +662,45 @@ private:
             rt.run[s].set_arg(3, rt.a_bo[s]);
             rt.run[s].set_arg(4, rt.b_bo[s]);
             rt.run[s].set_arg(5, rt.c_bo[s]);
+            rt.bound_a[s] = s;
+            rt.bound_b[s] = s;
         }
         return true;
     }
 
-    void prepare_slot(OverlayRuntime& rt,
-                      int slot,
-                      const TileJob& job,
-                      int loaded_m0[2],
-                      int loaded_mv[2],
-                      int loaded_k0[2],
-                      int loaded_kv[2],
-                      const uint16_t* X,
-                      int ldx,
-                      const TileBFillerStrided& fill_b) {
+    struct SlotCache {
+        int a_m0[2] = {-1, -1};
+        int a_mv[2] = {-1, -1};
+        int a_k0[2] = {-1, -1};
+        int a_kv[2] = {-1, -1};
+        int b_k0[2] = {-1, -1};
+        int b_kv[2] = {-1, -1};
+        int b_n0[2] = {-1, -1};
+        int b_nv[2] = {-1, -1};
+    };
+
+    std::pair<int, int> prepare_slot(OverlayRuntime& rt,
+                                     int slot,
+                                     const TileJob& job,
+                                     SlotCache& cache,
+                                     int in_flight_a,
+                                     int in_flight_b,
+                                     const uint16_t* X,
+                                     int ldx,
+                                     const TileBFillerStrided& fill_b) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (loaded_m0[slot] != job.m0 || loaded_mv[slot] != job.m_valid ||
-            loaded_k0[slot] != job.k0 || loaded_kv[slot] != job.k_valid) {
-            uint16_t* a_dst = rt.a_map[slot];
+
+        int target_a = -1;
+        for (int as = 0; as < 2; ++as) {
+            if (cache.a_m0[as] == job.m0 && cache.a_mv[as] == job.m_valid &&
+                cache.a_k0[as] == job.k0 && cache.a_kv[as] == job.k_valid) {
+                target_a = as;
+                break;
+            }
+        }
+        if (target_a < 0) {
+            target_a = (in_flight_a == 0) ? 1 : 0;
+            uint16_t* a_dst = rt.a_map[target_a];
             for (int r = 0; r < job.m_valid; ++r) {
                 uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
                 std::memcpy(row_dst,
@@ -688,29 +716,54 @@ private:
                             0,
                             static_cast<size_t>(rt.shape.M - job.m_valid) * job.k_len * sizeof(uint16_t));
             }
-            rt.a_bo[slot].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-            loaded_m0[slot] = job.m0;
-            loaded_mv[slot] = job.m_valid;
-            loaded_k0[slot] = job.k0;
-            loaded_kv[slot] = job.k_valid;
+            rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            cache.a_m0[target_a] = job.m0;
+            cache.a_mv[target_a] = job.m_valid;
+            cache.a_k0[target_a] = job.k0;
+            cache.a_kv[target_a] = job.k_valid;
+        }
+        if (rt.bound_a[slot] != target_a) {
+            rt.run[slot].set_arg(3, rt.a_bo[target_a]);
+            rt.bound_a[slot] = target_a;
         }
 
-        uint16_t* b_dst = rt.b_map[slot];
-        fill_b(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
-        if (job.k_valid < job.k_len) {
-            const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
-            for (int r = 0; r < job.n_valid; ++r) {
-                std::memset(b_dst + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
+        int target_b = -1;
+        for (int bs = 0; bs < 2; ++bs) {
+            if (cache.b_k0[bs] == job.k0 && cache.b_kv[bs] == job.k_valid &&
+                cache.b_n0[bs] == job.n0 && cache.b_nv[bs] == job.n_valid) {
+                target_b = bs;
+                break;
             }
         }
-        if (job.n_valid < job.n_len) {
-            std::memset(b_dst + static_cast<size_t>(job.n_valid) * job.k_len,
-                        0,
-                        static_cast<size_t>(job.n_len - job.n_valid) * job.k_len * sizeof(uint16_t));
+        if (target_b < 0) {
+            target_b = (in_flight_b == 0) ? 1 : 0;
+            uint16_t* b_dst = rt.b_map[target_b];
+            fill_b(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
+            if (job.k_valid < job.k_len) {
+                const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
+                for (int r = 0; r < job.n_valid; ++r) {
+                    std::memset(b_dst + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
+                }
+            }
+            if (job.n_valid < job.n_len) {
+                std::memset(b_dst + static_cast<size_t>(job.n_valid) * job.k_len,
+                            0,
+                            static_cast<size_t>(job.n_len - job.n_valid) * job.k_len * sizeof(uint16_t));
+            }
+            rt.b_bo[target_b].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            cache.b_k0[target_b] = job.k0;
+            cache.b_kv[target_b] = job.k_valid;
+            cache.b_n0[target_b] = job.n0;
+            cache.b_nv[target_b] = job.n_valid;
         }
-        rt.b_bo[slot].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        if (rt.bound_b[slot] != target_b) {
+            rt.run[slot].set_arg(4, rt.b_bo[target_b]);
+            rt.bound_b[slot] = target_b;
+        }
+
         const auto t1 = std::chrono::steady_clock::now();
         stats_.prep_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return {target_a, target_b};
     }
 
     bool run_overlay_batch(OverlayRuntime& rt,
@@ -724,10 +777,7 @@ private:
                            int N_total,
                            bool needs_k_accum,
                            const TileBFillerStrided& fill_b) {
-        int loaded_m0[2] = {-1, -1};
-        int loaded_mv[2] = {-1, -1};
-        int loaded_k0[2] = {-1, -1};
-        int loaded_kv[2] = {-1, -1};
+        SlotCache cache;
 
         struct InFlightRunGuard {
             xrt::run* run = nullptr;
@@ -743,7 +793,7 @@ private:
             }
         } in_flight;
 
-        prepare_slot(rt, 0, jobs[begin], loaded_m0, loaded_mv, loaded_k0, loaded_kv, X, ldx, fill_b);
+        auto [cur_a, cur_b] = prepare_slot(rt, 0, jobs[begin], cache, -1, -1, X, ldx, fill_b);
         rt.run[0].start();
         in_flight.arm(&rt.run[0]);
 
@@ -752,8 +802,12 @@ private:
             const int nxt = cur ^ 1;
             const bool has_next = (idx + 1 < end);
 
+            int next_a = -1;
+            int next_b = -1;
             if (has_next) {
-                prepare_slot(rt, nxt, jobs[idx + 1], loaded_m0, loaded_mv, loaded_k0, loaded_kv, X, ldx, fill_b);
+                const auto next_ab = prepare_slot(rt, nxt, jobs[idx + 1], cache, cur_a, cur_b, X, ldx, fill_b);
+                next_a = next_ab.first;
+                next_b = next_ab.second;
             }
 
             const auto tw0 = std::chrono::steady_clock::now();
@@ -771,6 +825,8 @@ private:
             if (has_next) {
                 rt.run[nxt].start();
                 in_flight.arm(&rt.run[nxt]);
+                cur_a = next_a;
+                cur_b = next_b;
             }
 
             rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
