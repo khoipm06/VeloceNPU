@@ -514,24 +514,51 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
 
             uint16_t* hist = u16p(kv_caches[li].data());
             std::memcpy(sc.conv_all.data(), hist, static_cast<size_t>(H) * D * sizeof(uint16_t));
+            #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
             for (int t = 0; t < n; t++) {
                 const uint16_t* row = &sc.bcx[static_cast<size_t>(t) * 3 * D];
                 uint16_t* dst = &sc.conv_all[static_cast<size_t>(H + t) * D];
-                for (int d = 0; d < D; d++) {
+                int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; d + 16 <= D; d += 16) {
+                    const __m512 bv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + d)));
+                    const __m512 xv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 2 * D + d)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + d), f2bf_512(_mm512_mul_ps(bv, xv)));
+                }
+#endif
+                for (; d < D; d++) {
                     dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));
                 }
             }
             const uint16_t* taps = u16p(rope_rms_weights[li].data());
             #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
             for (int t = 0; t < n; t++) {
-                const uint16_t* row = &sc.bcx[static_cast<size_t>(t) * 3 * D];
-                for (int d = 0; d < D; d++) {
+                const uint16_t* c_row = &sc.bcx[static_cast<size_t>(t) * 3 * D + D];
+                uint16_t* y_row = &sc.conv_y[static_cast<size_t>(t) * D];
+                int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; d + 16 <= D; d += 16) {
+                    __m512 acc = _mm512_mul_ps(
+                        bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(taps + d))),
+                        bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&sc.conv_all[static_cast<size_t>(t) * D + d]))));
+                    for (int k = 1; k < lfm2_desc::CONV_KERNEL_SIZE; k++) {
+                        acc = _mm512_fmadd_ps(
+                            bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(taps + static_cast<size_t>(k) * D + d))),
+                            bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&sc.conv_all[static_cast<size_t>(t + k) * D + d]))),
+                            acc);
+                    }
+                    const __m512 conv_bf = bf16_to_f32_512(f2bf_512(acc));
+                    const __m512 cv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c_row + d)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(y_row + d), f2bf_512(_mm512_mul_ps(cv, conv_bf)));
+                }
+#endif
+                for (; d < D; d++) {
                     float acc = 0.0f;
                     for (int k = 0; k < lfm2_desc::CONV_KERNEL_SIZE; k++) {
                         acc += bf2f(taps[static_cast<size_t>(k) * D + d]) * bf2f(sc.conv_all[static_cast<size_t>(t + k) * D + d]);
                     }
                     const uint16_t cval = f2bf(acc);
-                    sc.conv_y[static_cast<size_t>(t) * D + d] = f2bf(bf2f(row[D + d]) * bf2f(cval));
+                    y_row[d] = f2bf(bf2f(c_row[d]) * bf2f(cval));
                 }
             }
             std::memcpy(hist, &sc.conv_all[static_cast<size_t>(n) * D], static_cast<size_t>(H) * D * sizeof(uint16_t));

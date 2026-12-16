@@ -2476,32 +2476,23 @@ inline void bf16_axpy_f32(float* acc, float p, const uint16_t* v, int n) {
 
 inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int n, float eps) {
     if (!y || !x || !w || n <= 0) return;
-    float ss = 0.0f;
+    const float ss = bf16_dot_bf16_f32(x, x, n);
+    const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
     int i = 0;
 #if FLM_Q4NX_HAS_AVX512
-    __m512 svec = _mm512_setzero_ps();
-    for (; i + 16 <= n; i += 16) {
-        __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
-        __m512 xf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(xb), 16));
-        svec = _mm512_fmadd_ps(xf, xf, svec);
-    }
-    ss = _mm512_reduce_add_ps(svec);
-#endif
-    for (; i < n; i++) {
-        const float v = bf2f(x[i]);
-        ss += v * v;
-    }
-    const float inv_rms = 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
-    i = 0;
-#if FLM_Q4NX_HAS_AVX512
     const __m512 inv_v = _mm512_set1_ps(inv_rms);
+    for (; i + 32 <= n; i += 32) {
+        const __m512 xf0 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        const __m512 wf0 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i)));
+        const __m512 xf1 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 16)));
+        const __m512 wf1 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i + 16)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i),      f2bf_512(_mm512_mul_ps(wf0, _mm512_mul_ps(xf0, inv_v))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i + 16), f2bf_512(_mm512_mul_ps(wf1, _mm512_mul_ps(xf1, inv_v))));
+    }
     for (; i + 16 <= n; i += 16) {
-        __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
-        __m256i wb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
-        __m512 xf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(xb), 16));
-        __m512 wf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(wb), 16));
-        __m512 res = _mm512_mul_ps(wf, _mm512_mul_ps(xf, inv_v));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i), f2bf_512(res));
+        const __m512 xf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        const __m512 wf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(y + i), f2bf_512(_mm512_mul_ps(wf, _mm512_mul_ps(xf, inv_v))));
     }
 #endif
     for (; i < n; i++) {
@@ -2510,19 +2501,32 @@ inline void rms_norm_vec(uint16_t* y, const uint16_t* x, const uint16_t* w, int 
 }
 
 inline void residual_add(uint16_t* x, const uint16_t* y, size_t count) {
-    size_t i = 0;
 #if FLM_Q4NX_HAS_AVX512
+    const int64_t nblk = static_cast<int64_t>(count / 32);
+    #pragma omp parallel for if(count >= 65536) num_threads(host_threads()) schedule(static)
+    for (int64_t b = 0; b < nblk; ++b) {
+        const size_t i = static_cast<size_t>(b) * 32;
+        const __m512 xf0 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        const __m512 yf0 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i)));
+        const __m512 xf1 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 16)));
+        const __m512 yf1 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i + 16)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + i),      f2bf_512(_mm512_add_ps(xf0, yf0)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + i + 16), f2bf_512(_mm512_add_ps(xf1, yf1)));
+    }
+    size_t i = static_cast<size_t>(nblk) * 32;
     for (; i + 16 <= count; i += 16) {
-        __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
-        __m256i yb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i));
-        __m512 xf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(xb), 16));
-        __m512 yf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(yb), 16));
+        const __m512 xf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i)));
+        const __m512 yf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(y + i)));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + i), f2bf_512(_mm512_add_ps(xf, yf)));
     }
-#endif
     for (; i < count; i++) {
         x[i] = f2bf(bf2f(x[i]) + bf2f(y[i]));
     }
+#else
+    for (size_t i = 0; i < count; i++) {
+        x[i] = f2bf(bf2f(x[i]) + bf2f(y[i]));
+    }
+#endif
 }
 
 /// Add a 1D BF16 bias vector `bias[0..cols-1]` in-place to every row of `y[rows, ldy]`.

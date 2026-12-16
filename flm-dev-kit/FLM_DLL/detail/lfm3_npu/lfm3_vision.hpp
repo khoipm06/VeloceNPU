@@ -95,16 +95,63 @@ inline void layer_norm_vec(uint16_t* out, const uint16_t* in, const uint16_t* we
                            const uint16_t* bias, int D, float eps) {
     using namespace flm::q4nx;
     if (!out || !in || !weight || D <= 0) return;
-    double sum = 0.0;
-    for (int d = 0; d < D; ++d) sum += static_cast<double>(bf2f(in[d]));
+    int d = 0;
+    float sum_f = 0.0f;
+#if FLM_Q4NX_HAS_AVX512
+    __m512 sv0 = _mm512_setzero_ps();
+    __m512 sv1 = _mm512_setzero_ps();
+    for (; d + 32 <= D; d += 32) {
+        sv0 = _mm512_add_ps(sv0, bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d))));
+        sv1 = _mm512_add_ps(sv1, bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d + 16))));
+    }
+    for (; d + 16 <= D; d += 16) {
+        sv0 = _mm512_add_ps(sv0, bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d))));
+    }
+    sum_f = _mm512_reduce_add_ps(_mm512_add_ps(sv0, sv1));
+#endif
+    double sum = static_cast<double>(sum_f);
+    for (; d < D; ++d) sum += static_cast<double>(bf2f(in[d]));
     const float mean = static_cast<float>(sum / static_cast<double>(D));
-    double var_sum = 0.0;
-    for (int d = 0; d < D; ++d) {
+
+    d = 0;
+    float var_f = 0.0f;
+#if FLM_Q4NX_HAS_AVX512
+    const __m512 mv = _mm512_set1_ps(mean);
+    __m512 vv0 = _mm512_setzero_ps();
+    __m512 vv1 = _mm512_setzero_ps();
+    for (; d + 32 <= D; d += 32) {
+        const __m512 df0 = _mm512_sub_ps(bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d))), mv);
+        const __m512 df1 = _mm512_sub_ps(bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d + 16))), mv);
+        vv0 = _mm512_fmadd_ps(df0, df0, vv0);
+        vv1 = _mm512_fmadd_ps(df1, df1, vv1);
+    }
+    for (; d + 16 <= D; d += 16) {
+        const __m512 df = _mm512_sub_ps(bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d))), mv);
+        vv0 = _mm512_fmadd_ps(df, df, vv0);
+    }
+    var_f = _mm512_reduce_add_ps(_mm512_add_ps(vv0, vv1));
+#endif
+    double var_sum = static_cast<double>(var_f);
+    for (; d < D; ++d) {
         const float diff = bf2f(in[d]) - mean;
         var_sum += static_cast<double>(diff) * static_cast<double>(diff);
     }
     const float inv_std = 1.0f / std::sqrt(static_cast<float>(var_sum / static_cast<double>(D)) + eps);
-    for (int d = 0; d < D; ++d) {
+
+    d = 0;
+#if FLM_Q4NX_HAS_AVX512
+    const __m512 isv = _mm512_set1_ps(inv_std);
+    for (; d + 16 <= D; d += 16) {
+        const __m512 x = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + d)));
+        const __m512 w = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(weight + d)));
+        __m512 val = _mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(x, mv), isv), w);
+        if (bias) {
+            val = _mm512_add_ps(val, bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + d))));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d), f2bf_512(val));
+    }
+#endif
+    for (; d < D; ++d) {
         const float normed = (bf2f(in[d]) - mean) * inv_std;
         const float val = normed * bf2f(weight[d]) + (bias ? bf2f(bias[d]) : 0.0f);
         out[d] = f2bf(val);
