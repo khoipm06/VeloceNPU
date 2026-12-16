@@ -153,11 +153,11 @@ void test_cohere_asr_simd() {
         for (int i = 0; i < 16; ++i) in[i] = -20.0f + (blk * 16 + i) * (40.0f / 255.0f);
         _mm512_store_ps(out, cohere_asr_simd::exp(_mm512_load_ps(in)));
         for (int i = 0; i < 16; ++i) {
-            const float ref = std::expf(in[i]);
+            const float ref = std::exp(in[i]);
             if (std::fabs(out[i] - ref) > 1e-5f * std::max(1.0f, ref)) exp_ok = false;
         }
     }
-    check_true(exp_ok, "cohere_asr_simd::exp matches std::expf");
+    check_true(exp_ok, "cohere_asr_simd::exp matches std::exp");
 
     // gelu_erf rounded to bf16 across [-3.8, 4.0]
     bool gelu_ok = true;
@@ -165,11 +165,11 @@ void test_cohere_asr_simd() {
         for (int i = 0; i < 16; ++i) in[i] = round_bf16_ref(-3.8f + (blk * 16 + i) * (7.8f / 255.0f));
         _mm512_store_ps(out, cohere_asr_simd::round_bf16(cohere_asr_simd::gelu_erf(_mm512_load_ps(in))));
         for (int i = 0; i < 16; ++i) {
-            const float ref = round_bf16_ref(0.5f * in[i] * (1.0f + std::erff(in[i] * 0.70710678118654752440f)));
+            const float ref = round_bf16_ref(0.5f * in[i] * (1.0f + std::erf(in[i] * 0.70710678118654752440f)));
             if (std::fabs(out[i] - ref) > 1e-2f) gelu_ok = false;
         }
     }
-    check_true(gelu_ok, "cohere_asr_simd::gelu_erf matches bf16 std::erff reference");
+    check_true(gelu_ok, "cohere_asr_simd::gelu_erf matches bf16 std::erf reference");
 }
 
 }  // namespace
