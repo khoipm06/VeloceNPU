@@ -16,6 +16,7 @@
 #include "inkling2_fused.hpp"
 #include "inkling2_host.hpp"
 #include "inkling2_lmh8.hpp"
+#include "inkling2_npu_aie2.hpp"
 #include "inkling2_prefill.hpp"
 #include "inkling2_verify8.hpp"
 #include "inkling2_vision.hpp"
@@ -86,6 +87,10 @@ struct inkling2_npu::Impl {
     LM_Config config;
     npu_xclbin_manager* npu = nullptr;
     int MAX_L = 0;
+
+    bool is_aie2 = false;
+    std::unique_ptr<flm::inkling2_aie2::Aie2Bridge> aie2_bridge;
+    std::unique_ptr<inkling2_host::mm_offload> aie2_offload;
 
     inkling2_host::model model;
     std::unique_ptr<inkling2_prefill> prefill;   // the prompt matmuls on the NPU (null: on the host)

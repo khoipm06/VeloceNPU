@@ -14,6 +14,9 @@ function(flm_add_devkit_engine target_name)
         "${_engine_dir}/verify/*.cpp"
         "${_engine_dir}/speculate/*.cpp"
     )
+    if(target_name STREQUAL "inkling2_npu")
+        list(FILTER _engine_spec_sources EXCLUDE REGEX "/dflash2_lmhead\\.cpp$")
+    endif()
     if(_engine_spec_sources)
         list(APPEND _engine_sources ${_engine_spec_sources})
         if(MSVC)
@@ -120,6 +123,14 @@ function(flm_add_devkit_engine target_name)
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
         if(NOT MSVC)
             target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
+    elseif(target_name STREQUAL "inkling2_npu")
+        target_include_directories("${target_name}" PRIVATE
+            "${_devkit_root}/detail/q4nx"
+            "${_devkit_root}/../aie2p-launchlib/launchlib/include"
+        )
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16 -mavx512vnni -mf16c)
         endif()
     elseif(target_name STREQUAL "qwen2vl_npu")
         target_sources("${target_name}" PRIVATE

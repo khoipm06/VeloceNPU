@@ -18,6 +18,7 @@
 #include "gemma4e_npu_aie2.hpp"
 #include "qwen3_8mtp_npu_aie2.hpp"
 #include "hy_mem_npu_aie2.hpp"
+#include "inkling2_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1560,6 +1561,55 @@ void test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar() {
     check_true(lm_out[0] == f32_to_bf16_rne(-3.0f), "hy_mem lm_head Q8_0 2-stream dequant");
 }
 
+void test_inkling2_qmat_vision_tile_and_situ_scalar() {
+    using namespace flm::inkling2_aie2;
+
+    // 1. Q4_K plain submatrix dequant across chunk boundaries.
+    constexpr int N = 64, K = 512;
+    std::vector<uint8_t> buf(static_cast<size_t>(N / 32) * (K / 256) * kQ4kBytes, 0);
+    {
+        uint8_t* blk = buf.data() + (1 * 2 + 1) * kQ4kBytes;  // rb=1 (rows 32..63), cb=1 (cols 256..511)
+        blk[0 * 32 + 5] = 2;       // g=0, r=5 -> s8=2
+        blk[256 + 0 * 32 + 5] = 1; // g=0, r=5 -> m8=1
+        const uint16_t S = f32_to_bf16_rne(0.25f);
+        const uint16_t M = f32_to_bf16_rne(-1.0f);
+        std::memcpy(blk + 4608 + 5 * 2, &S, 2);
+        std::memcpy(blk + 4672 + 5 * 2, &M, 2);
+        blk[512 + 7 * 16 + 2] = 0x60;  // col 256+7=263, r=5 (odd -> hi nibble = 6) => 0.25*2*6 - 1 = 2.0f
+    }
+    std::vector<uint16_t> qout(4 * 4, 0xFFFF);
+    dequant_inkling2_qmat_submatrix_bf16(buf.data(), Q4nxFmt::Q4K, N, K, qout.data(), 4, 37, 263, 1, 1);
+    check_true(qout[0] == f32_to_bf16_rne(2.0f), "inkling2 Q4_K submatrix dequant");
+
+    // 2. Vision 64x512 BF16 tile unpack spanning both N=64 and K=512 tile boundaries + OOB zeroing.
+    constexpr int VN = 70, VK = 520;
+    const int nb = (VN + kVisTileN - 1) / kVisTileN;
+    const int kb = (VK + kVisTileK - 1) / kVisTileK;
+    std::vector<uint16_t> tiles(static_cast<size_t>(nb) * kb * kVisTileElem, 0);
+    for (int n = 0; n < VN; ++n) {
+        for (int k = 0; k < VK; ++k) {
+            const uint16_t val = static_cast<uint16_t>((n * 131 + k * 17 + 3) & 0x7FFF);
+            tiles[(static_cast<size_t>(n / kVisTileN) * kb + (k / kVisTileK)) * kVisTileElem +
+                  static_cast<size_t>(n % kVisTileN) * kVisTileK + (k % kVisTileK)] = val;
+        }
+    }
+    std::vector<uint16_t> vout(12 * 16, 0xFFFF);
+    unpack_inkling2_vision_tile_bf16(tiles.data(), VN, VK, vout.data(), 16, 62, 510, 10, 12);
+    for (int rn = 0; rn < 10; ++rn) {
+        for (int rk = 0; rk < 12; ++rk) {
+            const int n = 62 + rn, k = 510 + rk;
+            const uint16_t want = (n < VN && k < VK) ? static_cast<uint16_t>((n * 131 + k * 17 + 3) & 0x7FFF) : 0;
+            check_true(vout[static_cast<size_t>(rn) * 16 + rk] == want, "inkling2 vision 64x512 tile unpack");
+        }
+    }
+
+    // 3. SiTU & exact erf GELU scalar parity.
+    check_true(std::fabs(situ_scalar(0.0f, 1.0f)) < 1e-6f, "inkling2 situ(0, 1) == 0");
+    const float s_ref = 4.0f * std::tanh(0.5f) / (1.0f + std::exp(-2.0f)) * 25.0f * std::tanh(3.0f / 25.0f);
+    check_true(std::fabs(situ_scalar(2.0f, 3.0f) - s_ref) < 1e-5f, "inkling2 situ(2, 3)");
+    check_true(std::fabs(gelu_erf_scalar(0.5f) - 0.34573123f) < 1e-5f, "inkling2 vision gelu_erf(0.5)");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1629,6 +1679,7 @@ int main() {
     test_gemma4e_blocked_tile_pos_and_postop_scalar();
     test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar();
     test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar();
+    test_inkling2_qmat_vision_tile_and_situ_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

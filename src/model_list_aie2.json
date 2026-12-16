@@ -50,6 +50,8 @@
             "hy-mt2-flash:1.8b",
             "hy-mt3-flash:1.8b",
             "hy-memory:30b-a3b",
+            "inkling-2:mini",
+            "inkling-2-dflash2:mini",
             "minicpm-ocr:1.0",
             "minicpm-v-4.7:1b",
             "minicpm-v-4.7-bf16:1b",

@@ -56,6 +56,7 @@ void check_config(const LM_Config& config) {
 inkling2_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, int MAX_L)
     : config(config), npu(npu), MAX_L(MAX_L), logits_f32(VOCAB), logits(VOCAB_PAD) {
     check_config(this->config);
+    this->is_aie2 = (this->npu != nullptr && this->npu->get_device_gen() == npu_device::device_npu1);
     const nlohmann::json& t = this->config.sub("text_config");
     const int model_max = cfg_get<int>(t, "model_max_length", 1 << 20);
     this->MAX_L = std::clamp(MAX_L, 1, model_max);
@@ -86,6 +87,7 @@ void inkling2_npu::Impl::make_fused() {
     // decode runs control-packet switches as ELF modules, which the HRX shim does not provide: decode stays on the host
     return;
 #else
+    if (this->is_aie2) return;
     const char* on = std::getenv("INKLING2_NPU_DECODE");
     if (!this->prefill || (on && std::strcmp(on, "0") == 0)) return;
     std::vector<inkling2_fused::layer_src> src;
@@ -204,6 +206,7 @@ void inkling2_npu::Impl::recover_npu() {
 
 void inkling2_npu::Impl::make_v8() {
     this->v8_tried = true;
+    if (this->is_aie2) return;
     const char* on = std::getenv("INKLING2_NPU_VERIFY");
     if (!this->fused || (on && std::strcmp(on, "0") == 0)) return;
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
@@ -439,23 +442,29 @@ std::vector<uint16_t> inkling2_npu::Impl::encode_images(const inkling2_payload_t
     if (!this->vision_npu_tried) {
         this->vision_npu_tried = true;
         const char* off = std::getenv("INKLING2_VISION_NPU");
-        const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
-        const std::string mm = utils::path_join(dir, "vision_mm.xclbin");
-        const std::string at = utils::path_join(dir, "vision_attn.xclbin");
-        if (off && std::strcmp(off, "0") == 0) {
-            header_print_r("FLM", "Inkling-2 image tower on the host (INKLING2_VISION_NPU=0)");
-        }
-        else if (!std::filesystem::exists(mm) || !std::filesystem::exists(at)) {
-            header_print_r("FLM", "Inkling-2 image tower on the host: vision_mm.xclbin / vision_attn.xclbin not found");
-        }
-        else {
-            try {
-                inkling2_vision::npu_options opt;
-                opt.profile = std::getenv("INKLING2_VISION_PROF") != nullptr;
-                this->vision->set_accel(inkling2_vision::make_npu_accel(this->npu, mm, at, opt));
-            } catch (const std::exception& e) {
-                header_print_r("FLM", std::string("Inkling-2 image tower on the host: ") + e.what());
-                this->vision->set_accel(nullptr);
+        if (this->is_aie2) {
+            if (!(off && std::strcmp(off, "0") == 0) && this->aie2_bridge) {
+                this->vision->set_accel(flm::inkling2_aie2::make_aie2_vision_accel(this->aie2_bridge.get()));
+            }
+        } else {
+            const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
+            const std::string mm = utils::path_join(dir, "vision_mm.xclbin");
+            const std::string at = utils::path_join(dir, "vision_attn.xclbin");
+            if (off && std::strcmp(off, "0") == 0) {
+                header_print_r("FLM", "Inkling-2 image tower on the host (INKLING2_VISION_NPU=0)");
+            }
+            else if (!std::filesystem::exists(mm) || !std::filesystem::exists(at)) {
+                header_print_r("FLM", "Inkling-2 image tower on the host: vision_mm.xclbin / vision_attn.xclbin not found");
+            }
+            else {
+                try {
+                    inkling2_vision::npu_options opt;
+                    opt.profile = std::getenv("INKLING2_VISION_PROF") != nullptr;
+                    this->vision->set_accel(inkling2_vision::make_npu_accel(this->npu, mm, at, opt));
+                } catch (const std::exception& e) {
+                    header_print_r("FLM", std::string("Inkling-2 image tower on the host: ") + e.what());
+                    this->vision->set_accel(nullptr);
+                }
             }
         }
     }
@@ -503,6 +512,13 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
             if ((!vis || std::strcmp(vis, "0") != 0) && std::filesystem::exists(vq)) {
                 d->vision = std::make_unique<inkling2_vision::tower>();
                 d->vision->load(vq);
+            }
+            if (d->is_aie2) {
+                d->aie2_bridge = std::make_unique<flm::inkling2_aie2::Aie2Bridge>(d->npu, d->config.exec_path, 4096, 4096);
+                d->aie2_offload = flm::inkling2_aie2::make_aie2_mm_offload(d->aie2_bridge.get(), &d->model.w());
+                d->model.set_offload(d->aie2_offload.get());
+                d->load_drafter();
+                return;
             }
             // the prompt matmuls and attention on the NPU; INKLING2_NPU_PREFILL=0 keeps them on the host,
             // INKLING2_NPU_MIN_T sets the shortest prompt step that goes to the NPU
@@ -606,7 +622,7 @@ void inkling2_npu::Impl::load_drafter() {
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
-    const bool allow_host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool allow_host_verify = this->is_aie2 || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
     static_assert(dflash2::D == D && dflash2::NTAP == NTAP && dflash2::BLOCK == VERIFY_ROWS, "drafter / target shapes");
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
     const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
@@ -614,7 +630,7 @@ void inkling2_npu::Impl::load_drafter() {
     if (const char* e = std::getenv("FLM_DFLASH_XCLBIN"); e && e[0]) xb = e;
     if (!allow_host_verify && !this->fused) return warn("the decode is not on the NPU");
     if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
-    if (!this->npu || !std::filesystem::exists(xb)) return warn("no " + xb);
+    if (!this->is_aie2 && (!this->npu || !std::filesystem::exists(xb))) return warn("no " + xb);
     size_t head_rows = 0;
     try {
         int mask_id = 200056;
@@ -649,12 +665,17 @@ void inkling2_npu::Impl::load_drafter() {
             this->df_lm = [w](const float* hn, int T, float* lg) { lm_head_raw(*w, hn, T, lg); };
             head_rows = VOCAB;
         }
-        auto mm = std::make_unique<dflash2::npu_matmul>(this->npu, xb);
-        dr->set_backend(mm.get());
+        if (this->is_aie2) {
+            dr->set_backend(nullptr);
+            this->df_mm.reset();
+        } else {
+            auto mm = std::make_unique<dflash2::npu_matmul>(this->npu, xb);
+            dr->set_backend(mm.get());
+            this->df_mm = std::move(mm);
+        }
         this->df_mask_emb.resize(D);
         this->df_anchor_emb.resize(D);
         embed_token(this->model.w(), mask_id, this->df_mask_emb.data());
-        this->df_mm = std::move(mm);
         this->df = std::move(dr);
     } catch (const std::exception& e) {
         this->df.reset();
@@ -690,7 +711,7 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
     };
     constexpr int R = VERIFY_ROWS;
     const int k = std::min(max_draft, R - 1);
-    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool host_verify = this->is_aie2 || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
 #if !defined(FLM_USE_HRX)
     const int pos = this->on_device ? this->fused->position() : this->model.position();
 #else
@@ -858,7 +879,7 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
 
 bool inkling2_npu::supports_speculation() const {
     const Impl* d = this->_impl;
-    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    const bool host_verify = d->is_aie2 || (std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr);
     return d->df != nullptr && !d->df_broken && (d->fused != nullptr || host_verify);
 }
 
