@@ -7,6 +7,7 @@
 
 
 #include "AutoModel/modeling_gemma4e.hpp"
+#include "build_features.hpp"
 #include "chat/chat_gemma4_tools.hpp"
 #include "metrices.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
@@ -332,7 +333,9 @@ std::string Gemma4e::apply_chat_template(nlohmann::ordered_json& messages, nlohm
     inputs.extra_context["conversational_mode"] = this->conversational_mode;
     if (!tools.empty())
         inputs.tools = gemma4_template_tools(tools);
-    return this->_render_chat_template(inputs, continue_final_message, opt);
+    std::string prompt = this->_render_chat_template(inputs, continue_final_message, opt);
+    // a continued message is the client's own text; anything else may end on a tool turn closed too early
+    return continue_final_message ? prompt : gemma4_continue_tool_turn(std::move(prompt));
 }
 
 bool Gemma4e::_continue_verbatim(std::vector<int>& tokens, std::optional<int> requested_max_new_tokens,
@@ -453,7 +456,8 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     }
     if (audios && !this->accepts_audio) {
         throw ModelRequestError(400, false,
-            "the loaded model does not accept audio input: its catalog entry does not set \"asr\"",
+            flm::kBuildHasAudio ? "the loaded model does not accept audio input: its catalog entry does not set \"asr\""
+                                : flm::kNoAudioMessage,
             "invalid_request_error");
     }
 #if defined(FLM_ENABLE_OGA_HIPEP)
