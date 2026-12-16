@@ -82,6 +82,28 @@ struct qwen3vl_npu::Impl{
     std::unique_ptr<Qwen3VLImageEncoder> qwen3vl_image_encoder;
     uint32_t MAX_L;
 
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_build_views();
+    void _aie2_load_vision_weights();
+    void _aie2_load_weights(Q4NX& q4nx);
+    std::vector<std::vector<bf16>> _aie2_encode_images(void* payload_ptr);
+    buffer<bf16> _aie2_run(const int* ids, int n, void* payload, bool want_logits);
+    buffer<bf16> _aie2_forward(int ids);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids, void* payload);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    buffer<bf16> _aie2_get_k_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_v_cache(int layer_idx, int idx);
+    void _aie2_clear_context();
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_update_max_length(uint32_t MAX_L);
+    void _aie2_flush_profile();
+    void _aie2_register(const void* engine);
+    void _aie2_unregister(const void* engine);
+
     std::vector<buffer<bf16>> rms_weights;
     /// @brief per layer: the rope cos/sin table, then the q_norm and k_norm rows
     std::vector<buffer<bf16>> rope_rms_weights;

@@ -20,6 +20,7 @@ class qwen2vl_npu;
 class qwen3_asr_npu;
 class qwen3_npu;
 class qwen3_rerank_npu;
+class qwen3vl_npu;
 class whisper_npu;
 
 namespace flm::backend {
@@ -70,6 +71,12 @@ template <>
 struct EngineProfileTraits<qwen3_rerank_npu> {
     static constexpr const char* flush_symbol = "qwen3_rerank_npu_flush_profile";
     static constexpr const char* windows_module = "qwen3_rerank_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<qwen3vl_npu> {
+    static constexpr const char* flush_symbol = "qwen3vl_npu_flush_profile";
+    static constexpr const char* windows_module = "qwen3vl_npu.dll";
 };
 
 template <>

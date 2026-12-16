@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "qwen3vl_npu_detail.hpp"
+#include "qwen3vl_npu_aie2.hpp"
 
 qwen3vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance)
@@ -21,6 +22,11 @@ qwen3vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
         this->MAX_L = 1 << ((int)std::floor(log2_MAX_L) + 1);
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
+
+    if (this->_aie2_try_init(npu_instance))
+    {
+        return;
+    }
 
     this->sequence = std::make_unique<qwen3vl_npu_sequence>(this->desc, config, MAX_L);
 
@@ -76,6 +82,11 @@ qwen3vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
 
 void qwen3vl_npu::Impl::load_weights(Q4NX &q4nx)
 {
+    if (this->aie2)
+    {
+        this->_aie2_load_weights(q4nx);
+        return;
+    }
     if (is_vlm)
     {
         SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
@@ -121,6 +132,10 @@ void qwen3vl_npu::Impl::set_context_length(int L, int new_general_token_idx)
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->aie2)
+    {
+        return;
+    }
 
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
     if (!this->npu->is_preemption_enabled())
@@ -139,6 +154,10 @@ void qwen3vl_npu::Impl::set_context_length(int L, int new_general_token_idx)
 
 buffer<bf16> qwen3vl_npu::Impl::forward(int ids)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_forward(ids);
+    }
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -164,6 +183,10 @@ buffer<bf16> qwen3vl_npu::Impl::forward(int ids)
 
 buffer<bf16> qwen3vl_npu::Impl::prefill(std::vector<int> &ids, void *payload)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_prefill(ids, payload);
+    }
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -303,6 +326,10 @@ std::vector<int> qwen3vl_npu::Impl::get_input_idx(std::vector<bool> &vision_mask
 
 buffer<bf16> qwen3vl_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_k_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16 *k_cache_ptr = this->kv_caches[layer_idx].data();
@@ -315,6 +342,10 @@ buffer<bf16> qwen3vl_npu::Impl::get_k_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3vl_npu::Impl::get_v_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_v_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16 *v_cache_ptr = this->kv_caches[layer_idx].data();
@@ -326,6 +357,10 @@ buffer<bf16> qwen3vl_npu::Impl::get_v_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3vl_npu::Impl::get_logits(buffer<bf16> &predict)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_logits(predict);
+    }
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -336,6 +371,11 @@ buffer<bf16> qwen3vl_npu::Impl::get_logits(buffer<bf16> &predict)
 
 void qwen3vl_npu::Impl::clear_context()
 {
+    if (this->aie2)
+    {
+        this->_aie2_clear_context();
+        return;
+    }
     // saved states hold their own copies of the rows; the live ones must not leak into the next conversation
     kv_rows_zero(this->kv_caches, kv_layout(), 0, this->dirty_rows);
     this->dirty_rows = 0;
@@ -345,7 +385,14 @@ void qwen3vl_npu::Impl::clear_context()
 kv_row_layout qwen3vl_npu::Impl::kv_layout() const
 {
     kv_row_layout l;
-    l.DK = desc.DK; l.DV = desc.DV; l.striped = true;
+    l.DK = desc.DK; l.DV = desc.DV;
+    if (this->aie2)
+    {
+        l.striped = false;
+        l.v_offset = this->V03_offset;
+        return l;
+    }
+    l.striped = true;
     l.k47 = K47_offset; l.v03 = V03_offset; l.v47 = V47_offset;
     return l;
 }
@@ -357,17 +404,29 @@ std::unique_ptr<hybrid_engine_state> qwen3vl_npu::Impl::new_state()
 
 int qwen3vl_npu::Impl::read_state(hybrid_engine_state& state, int kv_from)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_read_state(state, kv_from);
+    }
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
     return kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, this->general_token_idx);
 }
 
 int qwen3vl_npu::Impl::write_state_kv(const hybrid_engine_state& state)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_write_state_kv(state);
+    }
     return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
 }
 
 int qwen3vl_npu::Impl::write_state(const hybrid_engine_state& state)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_write_state(state);
+    }
     const int length = kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
     if (length < 0)
     {
@@ -411,6 +470,11 @@ int qwen3vl_npu::Impl::restore()
 
 void qwen3vl_npu::Impl::update_max_length(uint32_t MAX_L)
 {
+    if (this->aie2)
+    {
+        this->_aie2_update_max_length(MAX_L);
+        return;
+    }
     if (MAX_L <= this->MAX_L)
     {
         header_print("FLM", "New length is shorter than the current length, no need to update!");
@@ -453,6 +517,7 @@ qwen3vl_npu::Impl::~Impl() = default;
 qwen3vl_npu::qwen3vl_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
 {
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> qwen3vl_npu::forward(int ids)
@@ -545,5 +610,9 @@ extern "C" const flm_state_api* qwen3vl_npu_state_api(void* engine)
 
 qwen3vl_npu::~qwen3vl_npu()
 {
+    if (this->_impl)
+    {
+        this->_impl->_aie2_unregister(this);
+    }
     delete this->_impl;
 }

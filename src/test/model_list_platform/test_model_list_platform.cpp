@@ -961,7 +961,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "lfm2:1.2b", "lfm2:2.6b", "lfm2-trans:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b",
         "llama3.2:1b", "llama3.2:3b", "llama3.1:8b", "deepseek-r1:8b",
         "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3:8b",
-        "qwen3-it:4b", "qwen3-tk:4b", "qwen3-reranker:8b", "deepseek-r1-0528:8b",
+        "qwen3-it:4b", "qwen3-tk:4b", "qwen3-reranker:8b", "qwen3vl-it:4b", "deepseek-r1-0528:8b",
         "embed-gemma:300m",
         "whisper-v3:turbo",
         "whisper:medium",
@@ -984,7 +984,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
         "llama3", "deepseek-r1",
-        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "deepseek-r1-0528",
+        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "qwen3vl", "deepseek-r1-0528",
         "embed-gemma",
         "whisper-v3",
         "whisper",
@@ -1012,7 +1012,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(actual_qualified_tags == expected_aie2_tags);
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported("qwen3.5:2b"));
-    TEST_REQUIRE(!models.is_model_supported("qwen3vl-it:4b"));
+    TEST_REQUIRE(!models.is_model_supported("qwen3vl-flash:4b"));
     TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));
 }
 

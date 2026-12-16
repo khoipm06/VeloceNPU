@@ -6,6 +6,7 @@
 #include "qwen3_asr_npu_aie2.hpp"
 #include "hunyuan_npu_aie2.hpp"
 #include "qwen2vl_npu_aie2.hpp"
+#include "qwen3vl_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -364,6 +365,99 @@ void test_qwen2vl_window_rope_and_mrope_scalar() {
     check_true(mrope_ok, "flm::qwen2vl_aie2::fill_mrope_cos_sin [16, 24, 24] split");
 }
 
+void test_qwen3vl_tile_mrope_and_deepstack_scalar() {
+    using namespace flm::qwen3vl_aie2;
+    constexpr int N = 128;
+    constexpr int K = 1024;
+    std::vector<uint16_t> blocked(static_cast<size_t>(N) * K, 0);
+    auto expected_val = [](int n, int k) -> uint16_t {
+        return static_cast<uint16_t>(((n * 197 + k * 23 + 11) & 0x7fffU) | 0x3800U);
+    };
+    const int k_blocks = K / kVisBlockK;
+    for (int n = 0; n < N; ++n) {
+        const int nb = n / kVisBlockN;
+        const int r = n % kVisBlockN;
+        for (int k = 0; k < K; ++k) {
+            const int kb = k / kVisBlockK;
+            const int c = k % kVisBlockK;
+            blocked[(static_cast<size_t>(nb) * k_blocks + kb) * (kVisBlockN * kVisBlockK) +
+                    static_cast<size_t>(r) * kVisBlockK + c] = expected_val(n, k);
+        }
+    }
+    constexpr int n0 = 40, k0 = 480, nv = 48, kv = 70, stride = 96;
+    std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xBEEFU);
+    unpack_vision_blocked_bf16_tile(blocked.data(), K, dst.data(), stride, n0, k0, nv, kv);
+    bool tile_ok = true;
+    for (int r = 0; r < nv && tile_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != expected_val(n0 + r, k0 + c)) {
+                tile_ok = false;
+                break;
+            }
+        }
+        for (int c = kv; c < stride; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != 0xBEEFU) {
+                tile_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(tile_ok, "flm::qwen3vl_aie2::unpack_vision_blocked_bf16_tile strided cross-block parity");
+
+    // Verify interleaved 3-axis M-RoPE (first 60 bins interleaved t,h,w; bins 60..63 use t).
+    std::vector<float> inv_freq(64), c_out(64), s_out(64);
+    for (int j = 0; j < 64; ++j) inv_freq[static_cast<size_t>(j)] = 0.01f * static_cast<float>(j + 1);
+    fill_interleaved_mrope_cos_sin(c_out.data(), s_out.data(), /*t=*/3, /*h=*/7, /*w=*/11, 64, inv_freq.data());
+    bool mrope_ok = true;
+    for (int j = 0; j < 64; ++j) {
+        int axis = 3;
+        if (j < 60) {
+            const int mod = j % 3;
+            axis = (mod == 0) ? 3 : (mod == 1 ? 7 : 11);
+        }
+        const float ec = std::cos(inv_freq[static_cast<size_t>(j)] * static_cast<float>(axis));
+        const float es = std::sin(inv_freq[static_cast<size_t>(j)] * static_cast<float>(axis));
+        if (std::fabs(c_out[static_cast<size_t>(j)] - ec) > 1e-6f ||
+            std::fabs(s_out[static_cast<size_t>(j)] - es) > 1e-6f) {
+            mrope_ok = false;
+            break;
+        }
+    }
+    check_true(mrope_ok, "flm::qwen3vl_aie2::fill_interleaved_mrope_cos_sin parity");
+
+    // Verify deepstack residual injection applies only to vision_mask rows and bounds-checks cleanly.
+    auto f2bf = [](float f) -> uint16_t {
+        uint32_t u = std::bit_cast<uint32_t>(f);
+        u += 0x7fffU + ((u >> 16) & 1U);
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf2f = [](uint16_t b) -> float {
+        return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
+    };
+    constexpr int D = 4;
+    std::vector<bool> mask = {false, true, false, true};
+    std::vector<uint16_t> x(4 * D, f2bf(1.5f));
+    std::vector<uint16_t> ds = {
+        f2bf(2.0f), f2bf(-0.5f), f2bf(0.25f), f2bf(4.0f),
+        f2bf(-1.5f), f2bf(3.0f), f2bf(0.5f), f2bf(1.0f),
+    };
+    const size_t consumed = apply_deepstack_residual_bf16(x.data(), mask, ds.data(), ds.size(), D);
+    check_true(consumed == 2, "qwen3vl deepstack consumed count == 2");
+    check_true(std::fabs(bf2f(x[0 * D + 0]) - 1.5f) < 1e-5f, "qwen3vl deepstack leaves non-vision row 0 untouched");
+    check_true(std::fabs(bf2f(x[1 * D + 0]) - 3.5f) < 1e-5f &&
+               std::fabs(bf2f(x[1 * D + 1]) - 1.0f) < 1e-5f, "qwen3vl deepstack adds vision row 1");
+    check_true(std::fabs(bf2f(x[2 * D + 2]) - 1.5f) < 1e-5f, "qwen3vl deepstack leaves non-vision row 2 untouched");
+    check_true(std::fabs(bf2f(x[3 * D + 0]) - 0.0f) < 1e-5f &&
+               std::fabs(bf2f(x[3 * D + 1]) - 4.5f) < 1e-5f, "qwen3vl deepstack adds vision row 3");
+    bool threw_oob = false;
+    try {
+        (void)apply_deepstack_residual_bf16(x.data(), mask, ds.data(), /*too small*/ static_cast<size_t>(D), D);
+    } catch (const std::runtime_error&) {
+        threw_oob = true;
+    }
+    check_true(threw_oob, "qwen3vl deepstack throws on out-of-bounds feature buffer");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -421,6 +515,7 @@ int main() {
     test_qwen3_asr_q8_0_dequant_scalar();
     test_hunyuan_q4k_and_rope_qk_rms_scalar();
     test_qwen2vl_window_rope_and_mrope_scalar();
+    test_qwen3vl_tile_mrope_and_deepstack_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

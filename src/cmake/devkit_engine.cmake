@@ -125,6 +125,17 @@ function(flm_add_devkit_engine target_name)
             "${_devkit_root}/detail/gemm/*.cpp"
         )
         target_sources("${target_name}" PRIVATE ${_qwen2vl_extra})
+    elseif(target_name STREQUAL "qwen3vl_npu")
+        target_sources("${target_name}" PRIVATE
+            "${_devkit_root}/detail/vision_common/conv3dPatchEmbedding.cpp"
+            "${_devkit_root}/detail/vision_common/pos_embed_interpolate.cpp"
+        )
+        file(GLOB _qwen3vl_extra CONFIGURE_DEPENDS
+            "${_devkit_root}/detail/dequant/*.cpp"
+            "${_devkit_root}/detail/gemm/*.cpp"
+            "${_devkit_root}/detail/lm_head/*.cpp"
+        )
+        target_sources("${target_name}" PRIVATE ${_qwen3vl_extra})
     endif()
 
     find_package(OpenMP REQUIRED)

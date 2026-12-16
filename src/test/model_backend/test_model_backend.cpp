@@ -488,6 +488,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_asr_npu>::windows_module) == "qwen3_asr_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_rerank_npu>::flush_symbol) == "qwen3_rerank_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_rerank_npu>::windows_module) == "qwen3_rerank_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3vl_npu>::flush_symbol) == "qwen3vl_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3vl_npu>::windows_module) == "qwen3vl_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_npu>::flush_symbol) == "gemma_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_npu>::windows_module) == "gemma_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::flush_symbol) == "gemma_text_npu_flush_profile");

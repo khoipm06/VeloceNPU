@@ -380,6 +380,7 @@ jobs:
             dist-xrt/lib/libllama_npu.so \
             dist-xrt/lib/libqwen3_npu.so \
             dist-xrt/lib/libqwen3_rerank_npu.so \
+            dist-xrt/lib/libqwen3vl_npu.so \
             dist-xrt/lib/libgemma_embedding.so \
             dist-xrt/lib/libwhisper_npu.so \
             dist-xrt/lib/libqwen2_npu.so \

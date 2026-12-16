@@ -196,6 +196,7 @@ if(NOT WIN32 AND NOT FLM_USE_HRX
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_npu.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen3vl_npu/qwen3vl_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/gemma_embedding/gemma_embedding.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/whisper_npu/whisper_npu.cpp"
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../flm-dev-kit/FLM_DLL/detail/qwen2_npu/qwen2_npu.cpp"
@@ -680,6 +681,7 @@ if(FLM_BUILD_AIE2_ENGINES)
     flm_add_devkit_engine(llama_npu)
     flm_add_devkit_engine(qwen3_npu)
     flm_add_devkit_engine(qwen3_rerank_npu)
+    flm_add_devkit_engine(qwen3vl_npu)
     flm_add_devkit_engine(gemma_embedding)
     flm_add_devkit_engine(whisper_npu)
     flm_add_devkit_engine(qwen2_npu)
@@ -1067,7 +1069,7 @@ else()
         install(TARGETS lfm3_npu LIBRARY DESTINATION "${FLM_ENGINE_LIB_DESTINATION}")
     endif()
     if(FLM_BUILD_AIE2_ENGINES)
-        set(_flm_aie2_install_engines lfm2_npu llama_npu qwen3_npu qwen3_rerank_npu gemma_embedding whisper_npu qwen2_npu qwen2vl_npu phi4_npu gemma_text_npu gemma_npu nanbeige_npu hunyuan_npu)
+        set(_flm_aie2_install_engines lfm2_npu llama_npu qwen3_npu qwen3_rerank_npu qwen3vl_npu gemma_embedding whisper_npu qwen2_npu qwen2vl_npu phi4_npu gemma_text_npu gemma_npu nanbeige_npu hunyuan_npu)
         if(FLM_ENABLE_AUDIO)
             list(APPEND _flm_aie2_install_engines parakeet_tdt_npu cohere_asr_npu qwen3_asr_npu)
         endif()
