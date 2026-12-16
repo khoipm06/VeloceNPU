@@ -99,6 +99,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libboost-dev \
             libboost-program-options-dev \
+            libcurl4-openssl-dev \
             zstd
 
       - name: Build and run host & runtime CPU test suites
@@ -109,6 +110,7 @@ jobs:
             auto_route
             http_session
             http_guard
+            d1_contract
             d3_contract
             chat_continue
             message_roles
@@ -125,9 +127,13 @@ jobs:
             cli_switches
             log_privacy
             local_model_npu
+            model_config_tolerance
+            model_list_path
+            oga_hipep_linux
             prefix_slot_cache
             sampler
             raw_rgb8
+            whisper_window
           )
           for suite in "${suites[@]}"; do
             echo "::group::${suite}"

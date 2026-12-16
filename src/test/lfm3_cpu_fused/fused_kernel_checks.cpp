@@ -244,16 +244,109 @@ void verify_qmat_case(int rows, int cols, bool is_signed, int vblocks, int slice
     check_true(cos5 >= 0.999999, tag + ": L=5 cosine >= 0.999999");
 }
 
-} // namespace
-
-int run_lfm3_fused_avx512_tests() {
-    test_f2bf_512_edge_bits();
+void test_lfm3_rmsnorm_and_elemwise() {
+    // Null and non-positive bounds safety checks
     {
         uint16_t y[4] = {0xBEEFu, 0, 0, 0};
         rms_norm_vec(y, y, y, 0, 1e-6f);
         rms_norm_vec(y, y, y, -4, 1e-6f);
-        check_true(y[0] == 0xBEEFu, "lfm3_cpu::rms_norm_vec n<=0 is a safe no-op");
+        rms_norm_vec(nullptr, y, y, 4, 1e-6f);
+        rms_norm_rows(y, y, y, 0, 4, 1e-6f);
+        rms_norm_rows(y, y, y, 2, 0, 1e-6f);
+        rms_norm_residual_rows(y, y, y, 0, 4, 1e-6f);
+        rms_norm_residual_rows(y, y, y, 2, -1, 1e-6f);
+        mul_bf16_array(y, y, y, 0);
+        mul_bf16_array(nullptr, y, y, 4);
+        check_true(y[0] == 0xBEEFu, "lfm3_cpu rms_norm*/mul_bf16_array invalid-arg no-op");
     }
+
+    // Exercise 32-wide, 16-wide, and scalar tail paths (n = 53 = 32 + 16 + 5) across >=16 rows (OMP path)
+    std::mt19937 rng(0x4C464D33u);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    constexpr int rows = 19;
+    constexpr int n = 53;
+    constexpr float eps = 1e-5f;
+
+    std::vector<uint16_t> x(static_cast<size_t>(rows) * n);
+    std::vector<uint16_t> w(n);
+    std::vector<uint16_t> res_init(static_cast<size_t>(rows) * n);
+    for (auto& v : x) v = f2bf(dist(rng));
+    for (auto& v : w) v = f2bf(dist(rng));
+    for (auto& v : res_init) v = f2bf(dist(rng));
+
+    // Scalar reference for rms_norm_rows & rms_norm_residual_rows
+    std::vector<uint16_t> norm_ref(static_cast<size_t>(rows) * n);
+    std::vector<uint16_t> res_ref = res_init;
+    for (int t = 0; t < rows; ++t) {
+        const uint16_t* xr = x.data() + static_cast<size_t>(t) * n;
+        uint16_t* nr = norm_ref.data() + static_cast<size_t>(t) * n;
+        uint16_t* rr = res_ref.data() + static_cast<size_t>(t) * n;
+        float ss = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            const float vf = bf2f(xr[i]);
+            ss += vf * vf;
+        }
+        const float r = 1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
+        for (int i = 0; i < n; ++i) {
+            const uint16_t normed = f2bf(bf2f(xr[i]) * r);
+            const uint16_t post = f2bf(bf2f(w[i]) * bf2f(normed));
+            nr[i] = post;
+            rr[i] = f2bf(bf2f(rr[i]) + bf2f(post));
+        }
+    }
+
+    std::vector<uint16_t> norm_got(static_cast<size_t>(rows) * n, 0);
+    rms_norm_rows(norm_got.data(), x.data(), w.data(), rows, n, eps);
+    float max_norm_diff = 0.0f;
+    for (size_t i = 0; i < norm_got.size(); ++i) {
+        max_norm_diff = std::max(max_norm_diff, std::fabs(bf2f(norm_got[i]) - bf2f(norm_ref[i])));
+    }
+    check_true(max_norm_diff <= 0.02f, "lfm3_cpu::rms_norm_rows matches scalar reference (32+16+tail)");
+
+    // In-place aliasing check on rms_norm_vec
+    std::vector<uint16_t> inplace(x.begin(), x.begin() + n);
+    rms_norm_vec(inplace.data(), inplace.data(), w.data(), n, eps);
+    bool inplace_exact = true;
+    for (int i = 0; i < n; ++i) {
+        if (inplace[i] != norm_got[i]) {
+            inplace_exact = false;
+            break;
+        }
+    }
+    check_true(inplace_exact, "lfm3_cpu::rms_norm_vec in-place aliasing matches out-of-place");
+
+    std::vector<uint16_t> res_got = res_init;
+    rms_norm_residual_rows(res_got.data(), x.data(), w.data(), rows, n, eps);
+    float max_res_diff = 0.0f;
+    for (size_t i = 0; i < res_got.size(); ++i) {
+        max_res_diff = std::max(max_res_diff, std::fabs(bf2f(res_got[i]) - bf2f(res_ref[i])));
+    }
+    check_true(max_res_diff <= 0.03f, "lfm3_cpu::rms_norm_residual_rows matches scalar reference");
+
+    // mul_bf16_array exact parity (both small tail and >65536 OMP path)
+    constexpr size_t mul_n = 65541;
+    std::vector<uint16_t> ma(mul_n), mb(mul_n), mgot(mul_n, 0);
+    for (size_t i = 0; i < mul_n; ++i) {
+        ma[i] = x[i % x.size()];
+        mb[i] = res_init[i % res_init.size()];
+    }
+    mul_bf16_array(mgot.data(), ma.data(), mb.data(), mul_n);
+    bool mul_ok = true;
+    for (size_t i = 0; i < mul_n; ++i) {
+        const uint16_t ref = f2bf(bf2f(ma[i]) * bf2f(mb[i]));
+        if (mgot[i] != ref) {
+            mul_ok = false;
+            break;
+        }
+    }
+    check_true(mul_ok, "lfm3_cpu::mul_bf16_array exact bit parity across OMP and tail elements");
+}
+
+} // namespace
+
+int run_lfm3_fused_avx512_tests() {
+    test_f2bf_512_edge_bits();
+    test_lfm3_rmsnorm_and_elemwise();
     verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
     verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
     verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");
