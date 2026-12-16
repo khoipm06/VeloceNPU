@@ -383,6 +383,7 @@ jobs:
             dist-xrt/lib/libgemma_embedding.so \
             dist-xrt/lib/libwhisper_npu.so \
             dist-xrt/lib/libqwen2_npu.so \
+            dist-xrt/lib/libqwen2vl_npu.so \
             dist-xrt/lib/libphi4_npu.so \
             dist-xrt/lib/libgemma_text_npu.so \
             dist-xrt/lib/libgemma_npu.so \

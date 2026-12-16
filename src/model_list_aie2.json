@@ -35,6 +35,7 @@
             "qwen3-it:4b",
             "qwen3-reranker:8b",
             "qwen2.5-it:3b",
+            "qwen2.5vl-it:3b",
             "nanbeige4.1:3b",
             "hy-mt2-flash:1.8b",
             "hy-mt3-flash:1.8b"

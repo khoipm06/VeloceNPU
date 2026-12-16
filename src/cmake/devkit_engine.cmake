@@ -116,6 +116,15 @@ function(flm_add_devkit_engine target_name)
         endif()
     elseif(target_name STREQUAL "hunyuan_npu")
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+    elseif(target_name STREQUAL "qwen2vl_npu")
+        target_sources("${target_name}" PRIVATE
+            "${_devkit_root}/detail/vision_common/conv3dPatchEmbedding.cpp"
+        )
+        file(GLOB _qwen2vl_extra CONFIGURE_DEPENDS
+            "${_devkit_root}/detail/dequant/*.cpp"
+            "${_devkit_root}/detail/gemm/*.cpp"
+        )
+        target_sources("${target_name}" PRIVATE ${_qwen2vl_extra})
     endif()
 
     find_package(OpenMP REQUIRED)

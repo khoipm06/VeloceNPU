@@ -16,6 +16,7 @@ class llama_npu;
 class nanbeige_npu;
 class phi4_npu;
 class qwen2_npu;
+class qwen2vl_npu;
 class qwen3_asr_npu;
 class qwen3_npu;
 class qwen3_rerank_npu;
@@ -45,6 +46,12 @@ template <>
 struct EngineProfileTraits<qwen2_npu> {
     static constexpr const char* flush_symbol = "qwen2_npu_flush_profile";
     static constexpr const char* windows_module = "qwen2_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<qwen2vl_npu> {
+    static constexpr const char* flush_symbol = "qwen2vl_npu_flush_profile";
+    static constexpr const char* windows_module = "qwen2vl_npu.dll";
 };
 
 template <>

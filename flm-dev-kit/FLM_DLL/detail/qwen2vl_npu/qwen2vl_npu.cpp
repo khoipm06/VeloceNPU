@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "qwen2vl_npu_detail.hpp"
+#include "qwen2vl_npu_aie2.hpp"
 #include <algorithm>
 
 qwen2vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
@@ -18,6 +19,10 @@ qwen2vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
     float log2_MAX_L = std::log2(this->MAX_L);
     if (log2_MAX_L != std::floor(log2_MAX_L)){
         this->MAX_L = 1 << ((int)std::floor(log2_MAX_L) + 1);
+    }
+
+    if (this->_aie2_try_init(npu_instance)){
+        return;
     }
 
     this->sequence = std::make_unique<qwen2vl_npu_sequence>(this->config, this->MAX_L);
@@ -67,6 +72,10 @@ qwen2vl_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
 
 void qwen2vl_npu::Impl::load_weights(Q4NX &q4nx)
 {
+    if (this->aie2){
+        this->_aie2_load_weights(q4nx);
+        return;
+    }
     if (is_vlm){
         SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
         this->qwen2vl_image_encoder->init_weights(vision_weights);
@@ -106,6 +115,9 @@ void qwen2vl_npu::Impl::set_context_length(int L, int new_general_token_idx)
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->aie2){
+        return;
+    }
 
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
     if (!this->npu->is_preemption_enabled()){
@@ -120,6 +132,9 @@ void qwen2vl_npu::Impl::set_context_length(int L, int new_general_token_idx)
 
 buffer<bf16> qwen2vl_npu::Impl::forward(int ids)
 {
+    if (this->aie2){
+        return this->_aie2_forward(ids);
+    }
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -142,6 +157,9 @@ buffer<bf16> qwen2vl_npu::Impl::forward(int ids)
 
 buffer<bf16> qwen2vl_npu::Impl::prefill(std::vector<int> &ids, void *payload)
 {
+    if (this->aie2){
+        return this->_aie2_prefill(ids, payload);
+    }
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -252,6 +270,9 @@ buffer<bf16> qwen2vl_npu::Impl::_prefill_with_mm(std::vector<int> &ids, void *pa
 
 buffer<bf16> qwen2vl_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
+    if (this->aie2){
+        return this->_aie2_get_k_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     memcpy(k_cache.data(), this->kv_caches[layer_idx].data() + (size_t)idx * desc.DK, desc.DK * sizeof(bf16));
@@ -260,6 +281,9 @@ buffer<bf16> qwen2vl_npu::Impl::get_k_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen2vl_npu::Impl::get_v_cache(int layer_idx, int idx)
 {
+    if (this->aie2){
+        return this->_aie2_get_v_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     memcpy(v_cache.data(), this->kv_caches[layer_idx].data() + this->V_offset + (size_t)idx * desc.DV, desc.DV * sizeof(bf16));
@@ -268,6 +292,9 @@ buffer<bf16> qwen2vl_npu::Impl::get_v_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen2vl_npu::Impl::get_logits(buffer<bf16> &predict)
 {
+    if (this->aie2){
+        return this->_aie2_get_logits(predict);
+    }
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -278,6 +305,10 @@ buffer<bf16> qwen2vl_npu::Impl::get_logits(buffer<bf16> &predict)
 
 void qwen2vl_npu::Impl::clear_context()
 {
+    if (this->aie2){
+        this->_aie2_clear_context();
+        return;
+    }
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
         this->kv_caches[i].memset((bf16)0);
         this->kv_caches[i].sync_to_device();
@@ -301,17 +332,26 @@ std::unique_ptr<hybrid_engine_state> qwen2vl_npu::Impl::new_state()
 
 int qwen2vl_npu::Impl::read_state(hybrid_engine_state& state, int kv_from)
 {
+    if (this->aie2){
+        return this->_aie2_read_state(state, kv_from);
+    }
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
     return kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from, this->general_token_idx);
 }
 
 int qwen2vl_npu::Impl::write_state_kv(const hybrid_engine_state& state)
 {
+    if (this->aie2){
+        return this->_aie2_write_state_kv(state);
+    }
     return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
 }
 
 int qwen2vl_npu::Impl::write_state(const hybrid_engine_state& state)
 {
+    if (this->aie2){
+        return this->_aie2_write_state(state);
+    }
     const int length = kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
     if (length < 0)
     {
@@ -355,6 +395,10 @@ int qwen2vl_npu::Impl::restore()
 
 void qwen2vl_npu::Impl::update_max_length(uint32_t MAX_L)
 {
+    if (this->aie2){
+        this->_aie2_update_max_length(MAX_L);
+        return;
+    }
     if (MAX_L <= this->MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
@@ -388,6 +432,7 @@ qwen2vl_npu::Impl::~Impl() = default;
 qwen2vl_npu::qwen2vl_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
 {
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> qwen2vl_npu::forward(int ids)
@@ -478,5 +523,8 @@ extern "C" const flm_state_api* qwen2vl_npu_state_api(void* engine)
 
 qwen2vl_npu::~qwen2vl_npu()
 {
-    delete this->_impl;
+    if (this->_impl){
+        this->_impl->_aie2_unregister(this);
+        delete this->_impl;
+    }
 }

@@ -5,6 +5,7 @@
 #include "gemma_npu_aie2.hpp"
 #include "qwen3_asr_npu_aie2.hpp"
 #include "hunyuan_npu_aie2.hpp"
+#include "qwen2vl_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -317,6 +318,52 @@ void test_hunyuan_q4k_and_rope_qk_rms_scalar() {
     check_true(got == ref, "flm::hunyuan_aie2::rope_then_qk_rms_head_scalar exact order");
 }
 
+void test_qwen2vl_window_rope_and_mrope_scalar() {
+    using namespace flm::qwen2vl_aie2;
+    // Two images: 10x6 (5x3 merged blocks: non-multiple of 4-block window) + 8x8 (4x4 = 1 full 64-tok window).
+    const std::vector<std::pair<int, int>> hw = {{10, 6}, {8, 8}};
+    std::vector<int> win_idx, cu_win, cu_full;
+    std::vector<float> cos_e, sin_e;
+    build_vision_window_and_rope(hw, /*merge=*/2, /*patch=*/14, /*win_px=*/112, /*hd=*/80,
+                                 win_idx, cu_win, cu_full, cos_e, sin_e);
+
+    const int total = 10 * 6 + 8 * 8;
+    check_true(static_cast<int>(win_idx.size()) == total, "qwen2vl window_index total length");
+    check_true(cu_full.size() == 3 && cu_full[0] == 0 && cu_full[1] == 60 && cu_full[2] == total,
+               "qwen2vl cu_full_seqlens exact image boundaries");
+    // Image 1: 5x3 blocks -> windows of (4x3=12)*4=48 and (1x3=3)*4=12. Image 2: (4x4=16)*4=64.
+    const std::vector<int> exp_cu_win = {0, 48, 60, 124};
+    check_true(cu_win == exp_cu_win, "qwen2vl cu_window_seqlens exact non-aligned window boundaries");
+
+    // Verify window_index is a valid bijection over [0, total).
+    std::vector<int> seen(static_cast<size_t>(total), 0);
+    for (int idx : win_idx) {
+        if (idx >= 0 && idx < total) seen[static_cast<size_t>(idx)] += 1;
+    }
+    bool perm_ok = true;
+    for (int c : seen) {
+        if (c != 1) { perm_ok = false; break; }
+    }
+    check_true(perm_ok, "qwen2vl window_index is a bijection");
+
+    // Verify 3-axis M-RoPE section split [16, 24, 24] for DH=128.
+    std::vector<float> inv_freq(64), c_out(64), s_out(64);
+    for (int j = 0; j < 64; ++j) inv_freq[static_cast<size_t>(j)] = 0.01f * static_cast<float>(j + 1);
+    fill_mrope_cos_sin(c_out.data(), s_out.data(), /*t=*/2, /*h=*/5, /*w=*/9, 64, inv_freq.data());
+    bool mrope_ok = true;
+    for (int j = 0; j < 64; ++j) {
+        const int axis = (j < 16) ? 2 : (j < 40 ? 5 : 9);
+        const float ec = std::cos(inv_freq[static_cast<size_t>(j)] * static_cast<float>(axis));
+        const float es = std::sin(inv_freq[static_cast<size_t>(j)] * static_cast<float>(axis));
+        if (std::fabs(c_out[static_cast<size_t>(j)] - ec) > 1e-6f ||
+            std::fabs(s_out[static_cast<size_t>(j)] - es) > 1e-6f) {
+            mrope_ok = false;
+            break;
+        }
+    }
+    check_true(mrope_ok, "flm::qwen2vl_aie2::fill_mrope_cos_sin [16, 24, 24] split");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -373,6 +420,7 @@ int main() {
     test_gemma_vision_tile_unpack_scalar();
     test_qwen3_asr_q8_0_dequant_scalar();
     test_hunyuan_q4k_and_rope_qk_rms_scalar();
+    test_qwen2vl_window_rope_and_mrope_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;
