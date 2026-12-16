@@ -63,6 +63,7 @@ jobs:
             aie2_q4mv
             lfm3_cpu_fused
             aie2_q4nx_host
+            aie2_asr_hooks
             lfm3_multimodal
           )
           for suite in "${suites[@]}"; do

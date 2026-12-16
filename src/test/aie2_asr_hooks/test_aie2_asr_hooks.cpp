@@ -1,0 +1,157 @@
+/// \file test_aie2_asr_hooks.cpp
+/// \brief Scalar tests + CPUID-guarded AVX-512 launcher for AIE2 ASR hooks (Parakeet-TDT & Cohere ASR).
+
+#include "parakeet_tdt_npu_aie2.hpp"
+
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+int g_failures = 0;
+
+void check_true(bool cond, const char* label) {
+    if (!cond) {
+        std::cerr << "FAIL [" << label << "]\n";
+        ++g_failures;
+    }
+}
+
+/// Scalar reference packer matching parakeet_tdt_cpu::pack_bf16 layout `[Np/16][K][16]`.
+parakeet_tdt_cpu::packed_bf16 pack_bf16_scalar(const uint16_t* B, size_t ldb, int N, int K) {
+    parakeet_tdt_cpu::packed_bf16 p;
+    p.N = N;
+    p.K = K;
+    p.Np = parakeet_tdt_cpu::round_up(N, parakeet_tdt_cpu::PANEL);
+    p.d.assign(static_cast<size_t>(p.Np) * K, 0);
+    for (int n = 0; n < N; ++n) {
+        const int strip = n / 16;
+        const int lane = n % 16;
+        for (int k = 0; k < K; ++k) {
+            p.d[(static_cast<size_t>(strip) * K + k) * 16 + lane] = B[static_cast<size_t>(n) * ldb + k];
+        }
+    }
+    return p;
+}
+
+void test_parakeet_tile_unpack_scalar() {
+    // Non-multiple-of-16 N and non-aligned K with custom ldb and dst_stride padding.
+    constexpr int N = 73;
+    constexpr int K = 53;
+    constexpr int ldb = 61;
+    std::vector<uint16_t> raw(static_cast<size_t>(N) * ldb, 0xDEADu);
+    for (int n = 0; n < N; ++n) {
+        for (int k = 0; k < K; ++k) {
+            raw[static_cast<size_t>(n) * ldb + k] = static_cast<uint16_t>((n * 257 + k * 13 + 7) & 0xFFFFu);
+        }
+    }
+    const auto packed = pack_bf16_scalar(raw.data(), ldb, N, K);
+
+    struct Slice {
+        int n0, k0, nv, kv, stride;
+    };
+    const Slice slices[] = {
+        {0, 0, N, K, K},
+        {0, 0, 16, 16, 32},
+        {13, 5, 23, 19, 24},   // straddles strip boundaries (13..15, 16..31, 32..35)
+        {59, 31, 14, 22, 32},  // ends exactly at N=73 inside partial last strip
+        {15, 0, 2, 1, 8},      // 2-row cross-strip boundary
+    };
+
+    for (const auto& s : slices) {
+        constexpr uint16_t kSentinel = 0xBEEFu;
+        std::vector<uint16_t> out(static_cast<size_t>(s.nv) * s.stride, kSentinel);
+        parakeet_tdt_aie2_enc::unpack_packed_bf16_tile(packed, out.data(), s.stride, s.n0, s.k0, s.nv, s.kv);
+        bool ok = true;
+        for (int r = 0; r < s.nv && ok; ++r) {
+            for (int c = 0; c < s.kv; ++c) {
+                const uint16_t exp = raw[static_cast<size_t>(s.n0 + r) * ldb + (s.k0 + c)];
+                if (out[static_cast<size_t>(r) * s.stride + c] != exp) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = s.kv; c < s.stride; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != kSentinel) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "parakeet_tdt_aie2_enc::unpack_packed_bf16_tile exact roundtrip & stride preservation");
+    }
+}
+
+bool host_has_avx512() {
+#if defined(__GNUC__) || defined(__clang__)
+#if defined(__x86_64__) || defined(_M_X64)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512vl") &&
+           __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("fma");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
+int run_avx512_helper_process() {
+#ifndef FLM_AVX512_HELPER_EXE
+    std::cerr << "FAIL [FLM_AVX512_HELPER_EXE macro not defined]\n";
+    return EXIT_FAILURE;
+#else
+    const char* exe = FLM_AVX512_HELPER_EXE;
+    std::cout.flush();
+    std::cerr.flush();
+#ifdef _WIN32
+    const char* const argv[] = {exe, nullptr};
+    const intptr_t rc = _spawnv(_P_WAIT, exe, argv);
+    return (rc == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        std::cerr << "FAIL [fork for AVX-512 helper failed]\n";
+        return EXIT_FAILURE;
+    }
+    if (pid == 0) {
+        char* const argv[] = {const_cast<char*>(exe), nullptr};
+        execv(exe, argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return EXIT_FAILURE;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS) ? EXIT_SUCCESS : EXIT_FAILURE;
+#endif
+#endif
+}
+
+}  // namespace
+
+int main() {
+    test_parakeet_tile_unpack_scalar();
+    if (g_failures != 0) {
+        std::cerr << g_failures << " scalar test(s) failed\n";
+        return EXIT_FAILURE;
+    }
+    if (!host_has_avx512()) {
+        std::cout << "test_aie2_asr_hooks: scalar checks passed; AVX-512 not supported on this host CPU (runtime AVX-512 checks skipped)\n";
+        return EXIT_SUCCESS;
+    }
+    return run_avx512_helper_process();
+}

@@ -1,0 +1,48 @@
+# Standalone CPU unit tests for VeloceNPU AIE2 ASR hooks:
+# - parakeet_tdt_aie2_enc::unpack_packed_bf16_tile (scalar + packed strip roundtrip)
+# - parakeet_tdt_cpu::scoped_gemm_override nesting, exception safety, and fallback
+# - cohere_asr_simd AVX-512 BF16 rounding, exp, and exact erf GELU parity
+# CPU-only: requires no NPU or XRT headers. AVX-512 checks live in a separate helper executable
+# invoked only after a scalar CPUID guard so no AVX-512 COMDAT code leaks into the launcher.
+cmake_minimum_required(VERSION 3.22)
+project(aie2_asr_hooks_tests LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+find_package(OpenMP)
+
+add_executable(test_aie2_asr_hooks_avx512
+    asr_hooks_avx512_checks.cpp
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/audio/parakeet_tdt_gemm.cpp"
+)
+target_include_directories(test_aie2_asr_hooks_avx512 PRIVATE
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/audio"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/cohere_asr_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/cohere_asr_npu/audio"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/include"
+)
+if(NOT MSVC)
+    target_compile_options(test_aie2_asr_hooks_avx512 PRIVATE
+        -O3 -fno-fast-math -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -include climits)
+else()
+    target_compile_options(test_aie2_asr_hooks_avx512 PRIVATE /arch:AVX512 /O2 /fp:precise /FIclimits)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(test_aie2_asr_hooks_avx512 PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+add_executable(test_aie2_asr_hooks test_aie2_asr_hooks.cpp)
+add_dependencies(test_aie2_asr_hooks test_aie2_asr_hooks_avx512)
+target_include_directories(test_aie2_asr_hooks PRIVATE
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/audio"
+)
+target_compile_definitions(test_aie2_asr_hooks PRIVATE
+    FLM_AVX512_HELPER_EXE="$<TARGET_FILE:test_aie2_asr_hooks_avx512>")
+
+enable_testing()
+add_test(NAME test_aie2_asr_hooks COMMAND test_aie2_asr_hooks)

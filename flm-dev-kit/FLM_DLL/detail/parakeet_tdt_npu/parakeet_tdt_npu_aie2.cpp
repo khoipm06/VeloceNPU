@@ -84,31 +84,6 @@ void bf16_rows_to_f32(const uint16_t* src, int M, int N, const float* bias, floa
     }
 }
 
-/// Unpack a [n_valid, k_valid] submatrix from Parakeet's 16-row-strip packed BF16 layout `[Np/16][K][16]`
-/// into row-major BF16 with row stride `dst_stride`.
-void unpack_packed_bf16_tile(const parakeet_tdt_cpu::packed_bf16& B,
-                             uint16_t* dst, int dst_stride,
-                             int n0, int k0, int n_valid, int k_valid) {
-    const int K = B.K;
-    const uint16_t* src = B.d.data();
-    int r = 0;
-    while (r < n_valid) {
-        const int n = n0 + r;
-        const int strip = n / 16;
-        const int lane0 = n % 16;
-        const int take = std::min(16 - lane0, n_valid - r);
-        const uint16_t* strip_base = src + static_cast<size_t>(strip) * K * 16 + static_cast<size_t>(k0) * 16;
-        for (int dr = 0; dr < take; ++dr) {
-            uint16_t* out_row = dst + static_cast<size_t>(r + dr) * dst_stride;
-            const uint16_t* col_ptr = strip_base + (lane0 + dr);
-            for (int k = 0; k < k_valid; ++k) {
-                out_row[k] = col_ptr[static_cast<size_t>(k) * 16];
-            }
-        }
-        r += take;
-    }
-}
-
 std::string derive_exec_path(const std::string& xclbin_dir) {
     namespace fs = std::filesystem;
     if (!xclbin_dir.empty()) {
@@ -227,7 +202,7 @@ bool parakeet_tdt_aie2_enc::gemm_hook(void* ctx, const float* A, size_t lda, int
 
     const flm::aie2::TileBFillerStrided filler =
         [&B](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
-            unpack_packed_bf16_tile(B, dst, dst_stride, n0, k0, n_valid, k_valid);
+            parakeet_tdt_aie2_enc::unpack_packed_bf16_tile(B, dst, dst_stride, n0, k0, n_valid, k_valid);
         };
     if (!I.engine.gemm_bf16_tiled(M, K, N, I.a_bf16.data(), K, I.c_bf16.data(), N, filler)) {
         return false;
