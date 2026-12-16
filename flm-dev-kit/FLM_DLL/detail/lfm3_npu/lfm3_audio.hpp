@@ -46,6 +46,7 @@ struct AudioLayerWeights {
     FlexWeight conv_in;                  // [3D, D]
     FlexWeight conv_out;                 // [D, D]
     std::vector<uint16_t> conv_taps;     // [D, K]
+    std::vector<uint16_t> conv_taps_kd;  // [K, D] contiguous in D for AVX-512 depthwise conv
     // Attention layer
     FlexWeight q_proj;                   // [D, D]
     FlexWeight k_proj;                   // [DK, D]
@@ -249,6 +250,13 @@ public:
                 Lfm3VisionEncoder::load_flex(q4nx, lw.conv_in, p + "conv.in_proj.weight", 3 * D, D, mmap_reader);
                 Lfm3VisionEncoder::load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D, mmap_reader);
                 Lfm3VisionEncoder::load_bf16_vec(q4nx, lw.conv_taps, p + "conv.conv.weight", static_cast<size_t>(D) * K, mmap_reader);
+                lw.conv_taps_kd.resize(static_cast<size_t>(K) * static_cast<size_t>(D));
+                for (int d = 0; d < D; ++d) {
+                    for (int k_idx = 0; k_idx < K; ++k_idx) {
+                        lw.conv_taps_kd[static_cast<size_t>(k_idx) * D + d] =
+                            lw.conv_taps[static_cast<size_t>(d) * K + k_idx];
+                    }
+                }
             }
         }
         Lfm3VisionEncoder::load_bf16_vec(q4nx, final_norm, "audio_encoder.lfm.embedding_norm.weight", static_cast<size_t>(D), mmap_reader);
@@ -352,13 +360,8 @@ public:
             const int N_pos = static_cast<int>(N_pos64);
             std::vector<uint16_t> pw_out(static_cast<size_t>(N_pos) * C);
             bf16_fn(pw_out.data(), C, pw_w.data(), C, C, dw_out.data(), C, N_pos, tag);
-            #pragma omp parallel for if (N_pos >= 16) num_threads(host_threads()) schedule(static)
-            for (int pos = 0; pos < N_pos; ++pos) {
-                uint16_t* row = &pw_out[static_cast<size_t>(pos) * C];
-                for (int c = 0; c < C; ++c) {
-                    row[c] = f2bf(lfm3_silu_f32(bf2f(f2bf(bf2f(row[c]) + bf2f(pw_b[static_cast<size_t>(c)])))));
-                }
-            }
+            add_bias_rows_bf16(pw_out.data(), C, pw_b.data(), N_pos, C);
+            silu_inplace_bf16(pw_out.data(), static_cast<size_t>(N_pos) * static_cast<size_t>(C));
             return pw_out;
         };
 
@@ -535,23 +538,62 @@ public:
                 for (int t = 0; t < T; ++t) {
                     const uint16_t* row = &bcx[static_cast<size_t>(t) * 3 * D];
                     uint16_t* dst = &bx[static_cast<size_t>(t) * D];
-                    for (int d = 0; d < D; ++d) {
+                    int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                    for (; d + 16 <= D; d += 16) {
+                        const __m512 bv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + d)));
+                        const __m512 xv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 2 * D + d)));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + d), f2bf_512(_mm512_mul_ps(bv, xv)));
+                    }
+#endif
+                    for (; d < D; ++d) {
                         dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));
                     }
                 }
 
-                const uint16_t* taps = lw.conv_taps.data();
+                std::vector<uint16_t> kd_tmp;
+                const uint16_t* taps_kd = nullptr;
+                if (lw.conv_taps_kd.size() == static_cast<size_t>(K) * static_cast<size_t>(D)) {
+                    taps_kd = lw.conv_taps_kd.data();
+                } else {
+                    kd_tmp.resize(static_cast<size_t>(K) * static_cast<size_t>(D));
+                    for (int d = 0; d < D; ++d) {
+                        for (int k_idx = 0; k_idx < K; ++k_idx) {
+                            kd_tmp[static_cast<size_t>(k_idx) * D + d] =
+                                lw.conv_taps[static_cast<size_t>(d) * K + k_idx];
+                        }
+                    }
+                    taps_kd = kd_tmp.data();
+                }
                 #pragma omp parallel for if (T >= 16) num_threads(host_threads()) schedule(static)
                 for (int t = 0; t < T; ++t) {
                     const uint16_t* c_gate = &bcx[static_cast<size_t>(t) * 3 * D + D];
                     uint16_t* out_row = &conv_y[static_cast<size_t>(t) * D];
-                    for (int d = 0; d < D; ++d) {
-                        float acc = 0.0f;
-                        const uint16_t* td = taps + static_cast<size_t>(d) * K;
+                    int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 acc = _mm512_setzero_ps();
                         for (int k_idx = 0; k_idx < K; ++k_idx) {
                             const int src_t = t + k_idx - (K - 1);
                             if (src_t >= 0) {
-                                acc += bf2f(td[k_idx]) * bf2f(bx[static_cast<size_t>(src_t) * D + d]);
+                                acc = _mm512_fmadd_ps(
+                                    bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(taps_kd + static_cast<size_t>(k_idx) * D + d))),
+                                    bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&bx[static_cast<size_t>(src_t) * D + d]))),
+                                    acc);
+                            }
+                        }
+                        const __m512 conv_bf = bf16_to_f32_512(f2bf_512(acc));
+                        const __m512 cv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c_gate + d)));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + d), f2bf_512(_mm512_mul_ps(cv, conv_bf)));
+                    }
+#endif
+                    for (; d < D; ++d) {
+                        float acc = 0.0f;
+                        for (int k_idx = 0; k_idx < K; ++k_idx) {
+                            const int src_t = t + k_idx - (K - 1);
+                            if (src_t >= 0) {
+                                acc += bf2f(taps_kd[static_cast<size_t>(k_idx) * D + d]) *
+                                       bf2f(bx[static_cast<size_t>(src_t) * D + d]);
                             }
                         }
                         out_row[d] = f2bf(bf2f(c_gate[d]) * bf2f(f2bf(acc)));
@@ -570,11 +612,7 @@ public:
             }
             lw.w1.project(ffn_a.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w1");
             lw.w3.project(ffn_b.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w3");
-            #pragma omp parallel for if (static_cast<size_t>(T) * I >= 1024) num_threads(host_threads()) schedule(static)
-            for (int64_t i = 0; i < static_cast<int64_t>(T) * I; ++i) {
-                const uint16_t s = f2bf(lfm3_silu_f32(bf2f(ffn_a[i])));
-                ffn_a[i] = f2bf(bf2f(s) * bf2f(ffn_b[i]));
-            }
+            swiglu_bf16(ffn_a.data(), ffn_a.data(), ffn_b.data(), static_cast<size_t>(T) * static_cast<size_t>(I));
             lw.w2.project(mix.data(), D, ffn_a.data(), I, T, q4_fn, bf16_fn, "aud_w2");
             residual_add(x.data(), mix.data(), static_cast<size_t>(T) * D);
         }

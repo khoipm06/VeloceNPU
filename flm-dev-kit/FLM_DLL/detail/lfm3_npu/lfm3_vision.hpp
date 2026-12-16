@@ -166,7 +166,8 @@ struct VisionLayerWeights {
     // Conv layer
     FlexWeight conv_in;                  // [3D, D]
     FlexWeight conv_out;                 // [D, D]
-    std::vector<uint16_t> spatial_conv;  // [D, K, K]
+    std::vector<uint16_t> spatial_conv;    // [D, K, K]
+    std::vector<uint16_t> spatial_conv_kd; // [K*K, D] contiguous in D for AVX-512 depthwise conv
     // Attention layer
     FlexWeight q_proj;                   // [D, D]
     FlexWeight k_proj;                   // [DK, D]
@@ -361,6 +362,14 @@ public:
                 load_flex(q4nx, lw.conv_out, p + "conv.out_proj.weight", D, D, mmap_reader);
                 load_bf16_vec(q4nx, lw.spatial_conv, p + "conv.spatial_conv.weight",
                               static_cast<size_t>(D) * static_cast<size_t>(K) * static_cast<size_t>(K), mmap_reader);
+                const int kk_area = K * K;
+                lw.spatial_conv_kd.resize(static_cast<size_t>(kk_area) * static_cast<size_t>(D));
+                for (int d = 0; d < D; ++d) {
+                    for (int idx = 0; idx < kk_area; ++idx) {
+                        lw.spatial_conv_kd[static_cast<size_t>(idx) * D + d] =
+                            lw.spatial_conv[static_cast<size_t>(d) * kk_area + idx];
+                    }
+                }
             }
         }
 
@@ -559,31 +568,74 @@ public:
                         const int p = raster_to_merge[static_cast<size_t>(r) * img.grid_w + c];
                         const uint16_t* row = &bcx[static_cast<size_t>(p) * 3 * D];
                         uint16_t* dst = &gated_raster[(static_cast<size_t>(r) * img.grid_w + c) * D];
-                        for (int d = 0; d < D; ++d) {
+                        int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                        for (; d + 16 <= D; d += 16) {
+                            const __m512 bv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + d)));
+                            const __m512 xv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 2 * D + d)));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + d), f2bf_512(_mm512_mul_ps(bv, xv)));
+                        }
+#endif
+                        for (; d < D; ++d) {
                             dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));
                         }
                     }
                 }
 
                 // Depthwise KxK 2D conv over raster, then multiply by C back into merge-block order
-                const uint16_t* kw_ptr = lw.spatial_conv.data();
                 const int kk_area = K * K;
+                std::vector<uint16_t> kd_tmp;
+                const uint16_t* kw_kd = nullptr;
+                if (lw.spatial_conv_kd.size() == static_cast<size_t>(kk_area) * static_cast<size_t>(D)) {
+                    kw_kd = lw.spatial_conv_kd.data();
+                } else {
+                    kd_tmp.resize(static_cast<size_t>(kk_area) * static_cast<size_t>(D));
+                    for (int d = 0; d < D; ++d) {
+                        for (int idx = 0; idx < kk_area; ++idx) {
+                            kd_tmp[static_cast<size_t>(idx) * D + d] =
+                                lw.spatial_conv[static_cast<size_t>(d) * kk_area + idx];
+                        }
+                    }
+                    kw_kd = kd_tmp.data();
+                }
                 #pragma omp parallel for if (N >= 16) num_threads(host_threads()) schedule(static)
                 for (int r = 0; r < img.grid_h; ++r) {
                     for (int c = 0; c < img.grid_w; ++c) {
                         const int p = raster_to_merge[static_cast<size_t>(r) * img.grid_w + c];
                         const uint16_t* c_gate = &bcx[static_cast<size_t>(p) * 3 * D + D];
                         uint16_t* out_row = &conv_y[static_cast<size_t>(p) * D];
-                        for (int d = 0; d < D; ++d) {
-                            float acc = 0.0f;
-                            const uint16_t* wd = kw_ptr + static_cast<size_t>(d) * kk_area;
+                        int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                        for (; d + 16 <= D; d += 16) {
+                            __m512 acc = _mm512_setzero_ps();
                             for (int kh = 0; kh < K; ++kh) {
                                 const int rr = r + kh - K_pad;
                                 if (rr < 0 || rr >= img.grid_h) continue;
                                 for (int kw = 0; kw < K; ++kw) {
                                     const int cc = c + kw - K_pad;
                                     if (cc < 0 || cc >= img.grid_w) continue;
-                                    acc += bf2f(wd[kh * K + kw]) *
+                                    const uint16_t* w_row = kw_kd + static_cast<size_t>(kh * K + kw) * D + d;
+                                    const uint16_t* g_row = &gated_raster[(static_cast<size_t>(rr) * img.grid_w + cc) * D + d];
+                                    acc = _mm512_fmadd_ps(
+                                        bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row))),
+                                        bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_row))),
+                                        acc);
+                                }
+                            }
+                            const __m512 conv_bf = bf16_to_f32_512(f2bf_512(acc));
+                            const __m512 cv = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c_gate + d)));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + d), f2bf_512(_mm512_mul_ps(cv, conv_bf)));
+                        }
+#endif
+                        for (; d < D; ++d) {
+                            float acc = 0.0f;
+                            for (int kh = 0; kh < K; ++kh) {
+                                const int rr = r + kh - K_pad;
+                                if (rr < 0 || rr >= img.grid_h) continue;
+                                for (int kw = 0; kw < K; ++kw) {
+                                    const int cc = c + kw - K_pad;
+                                    if (cc < 0 || cc >= img.grid_w) continue;
+                                    acc += bf2f(kw_kd[static_cast<size_t>(kh * K + kw) * D + d]) *
                                            bf2f(gated_raster[(static_cast<size_t>(rr) * img.grid_w + cc) * D + d]);
                                 }
                             }
@@ -605,11 +657,7 @@ public:
             }
             lw.w1.project(ffn_a.data(), I, h.data(), D, N, q4_fn, bf16_fn, "vis_w1");
             lw.w3.project(ffn_b.data(), I, h.data(), D, N, q4_fn, bf16_fn, "vis_w3");
-            #pragma omp parallel for if (static_cast<size_t>(N) * I >= 1024) num_threads(host_threads()) schedule(static)
-            for (int64_t i = 0; i < static_cast<int64_t>(N) * I; ++i) {
-                const uint16_t s = f2bf(lfm3_silu_f32(bf2f(ffn_a[i])));
-                ffn_a[i] = f2bf(bf2f(s) * bf2f(ffn_b[i]));
-            }
+            swiglu_bf16(ffn_a.data(), ffn_a.data(), ffn_b.data(), static_cast<size_t>(N) * static_cast<size_t>(I));
             lw.w2.project(mix.data(), D, ffn_a.data(), I, N, q4_fn, bf16_fn, "vis_w2");
             residual_add(x.data(), mix.data(), static_cast<size_t>(N) * D);
         }
