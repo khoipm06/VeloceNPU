@@ -2572,6 +2572,42 @@ inline void rope_head_partial(uint16_t* h, const float* cosv, const float* sinv,
     }
 }
 
+/// Precompute RoPE cos/sin tables `[n, half_dim]` for positions `[pos0, pos0 + n)` once per chunk
+/// so transformer layers reuse the same tables instead of recomputing `std::cos`/`std::sin` per layer.
+inline void fill_rope_tables(std::vector<float>& cos_tab,
+                             std::vector<float>& sin_tab,
+                             const float* inv_freq,
+                             int half_dim,
+                             int pos0,
+                             int n,
+                             float scale = 1.0f) {
+    if (!inv_freq || half_dim <= 0 || n <= 0) return;
+    const size_t total = static_cast<size_t>(n) * static_cast<size_t>(half_dim);
+    if (cos_tab.size() < total) cos_tab.resize(total);
+    if (sin_tab.size() < total) sin_tab.resize(total);
+    float* const cos_ptr = cos_tab.data();
+    float* const sin_ptr = sin_tab.data();
+    #pragma omp parallel for if(total >= 4096) num_threads(host_threads()) schedule(static)
+    for (int t = 0; t < n; ++t) {
+        const float pos = static_cast<float>(pos0 + t);
+        float* c = cos_ptr + static_cast<size_t>(t) * half_dim;
+        float* s = sin_ptr + static_cast<size_t>(t) * half_dim;
+        if (scale == 1.0f) {
+            for (int j = 0; j < half_dim; ++j) {
+                const float ang = inv_freq[j] * pos;
+                c[j] = std::cos(ang);
+                s[j] = std::sin(ang);
+            }
+        } else {
+            for (int j = 0; j < half_dim; ++j) {
+                const float ang = inv_freq[j] * pos;
+                c[j] = std::cos(ang) * scale;
+                s[j] = std::sin(ang) * scale;
+            }
+        }
+    }
+}
+
 #if FLM_Q4NX_HAS_RUNTIME_BF16
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
 inline void dense_bf16_matmul_n4_bf16(uint16_t* y, int ldy, const uint16_t* w, int ldw,

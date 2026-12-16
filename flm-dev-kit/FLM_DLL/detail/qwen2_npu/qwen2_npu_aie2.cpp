@@ -360,6 +360,11 @@ buffer<bf16> qwen2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
     }
 
     const int half_dh = DH / 2;
+    static thread_local std::vector<float> rope_cos, rope_sin;
+    fill_rope_tables(rope_cos, rope_sin, desc.inv_freq, half_dh, pos0, n);
+    const float* const rope_cos_ptr = rope_cos.data();
+    const float* const rope_sin_ptr = rope_sin.data();
+
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto& wd = *desc.weight_desc[li];
         const auto& lv = s.layers[li];
@@ -387,40 +392,23 @@ buffer<bf16> qwen2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
         uint16_t* kv = u16p(kv_caches[li].data());
         uint16_t* k_cache = kv;
         uint16_t* v_cache = kv + this->V_offset;
-        #pragma omp parallel if(n >= 4) num_threads(host_threads())
-        {
-            float cos_stack[256];
-            float sin_stack[256];
-            std::vector<float> cos_dyn;
-            std::vector<float> sin_dyn;
-            float* cosv = cos_stack;
-            float* sinv = sin_stack;
-            if (half_dh > 256) {
-                cos_dyn.resize(static_cast<size_t>(half_dh));
-                sin_dyn.resize(static_cast<size_t>(half_dh));
-                cosv = cos_dyn.data();
-                sinv = sin_dyn.data();
+        #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
+        for (int t = 0; t < n; t++) {
+            const int pos = pos0 + t;
+            const float* cosv = rope_cos_ptr + static_cast<size_t>(t) * half_dh;
+            const float* sinv = rope_sin_ptr + static_cast<size_t>(t) * half_dh;
+            for (int hd = 0; hd < nh; hd++) {
+                rope_head(&sc.q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH], cosv, sinv, DH);
             }
-            #pragma omp for schedule(static)
-            for (int t = 0; t < n; t++) {
-                const int pos = pos0 + t;
-                for (int j = 0; j < half_dh; j++) {
-                    cosv[j] = std::cos(desc.inv_freq[j] * pos);
-                    sinv[j] = std::sin(desc.inv_freq[j] * pos);
-                }
-                for (int hd = 0; hd < nh; hd++) {
-                    rope_head(&sc.q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH], cosv, sinv, DH);
-                }
-                for (int kh = 0; kh < nkv; kh++) {
-                    rope_head(&sc.k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], cosv, sinv, DH);
-                }
-                std::memcpy(k_cache + static_cast<size_t>(pos) * DK,
-                            &sc.k[static_cast<size_t>(t) * DK],
-                            static_cast<size_t>(DK) * sizeof(uint16_t));
-                std::memcpy(v_cache + static_cast<size_t>(pos) * DK,
-                            &sc.v[static_cast<size_t>(t) * DK],
-                            static_cast<size_t>(DK) * sizeof(uint16_t));
+            for (int kh = 0; kh < nkv; kh++) {
+                rope_head(&sc.k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], cosv, sinv, DH);
             }
+            std::memcpy(k_cache + static_cast<size_t>(pos) * DK,
+                        &sc.k[static_cast<size_t>(t) * DK],
+                        static_cast<size_t>(DK) * sizeof(uint16_t));
+            std::memcpy(v_cache + static_cast<size_t>(pos) * DK,
+                        &sc.v[static_cast<size_t>(t) * DK],
+                        static_cast<size_t>(DK) * sizeof(uint16_t));
         }
 
         gqa_attention_linear_host(sc.attn_o.data(), sc.q.data(), k_cache, v_cache,

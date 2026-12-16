@@ -789,6 +789,14 @@ buffer<bf16> gemma_npu::Impl::_aie2_run(const int* ids,
     }
 
     const auto& off = s.offsets;
+    static thread_local std::vector<float> rope_cos_glob, rope_sin_glob, rope_cos_loc, rope_sin_loc;
+    fill_rope_tables(rope_cos_glob, rope_sin_glob, this->inv_freq, half_dh, pos0, n);
+    fill_rope_tables(rope_cos_loc, rope_sin_loc, this->inv_freq_local, half_dh, pos0, n);
+    const float* const rope_cos_glob_ptr = rope_cos_glob.data();
+    const float* const rope_sin_glob_ptr = rope_sin_glob.data();
+    const float* const rope_cos_loc_ptr = rope_cos_loc.data();
+    const float* const rope_sin_loc_ptr = rope_sin_loc.data();
+
     for (uint32_t li = 0; li < num_hidden_layers; ++li) {
         const auto& lv = s.layers[li];
         const auto& pbo = s.proj_bos[li];
@@ -814,38 +822,21 @@ buffer<bf16> gemma_npu::Impl::_aie2_run(const int* ids,
         s.runner->linear_bo(sc.k.data(), dk, lv.k_proj, pbo, off.k_off, sc.h_pad.data(), pd, n, "k_proj");
         s.runner->linear_bo(sc.v.data(), dk, lv.v_proj, pbo, off.v_off, sc.h_pad.data(), pd, n, "v_proj");
 
-        const f32* freq = sliding ? this->inv_freq_local : this->inv_freq;
-        #pragma omp parallel if(n >= 4) num_threads(host_threads())
-        {
-            float cos_stack[256];
-            float sin_stack[256];
-            std::vector<float> cos_dyn;
-            std::vector<float> sin_dyn;
-            float* cosv = cos_stack;
-            float* sinv = sin_stack;
-            if (half_dh > 256) {
-                cos_dyn.resize(static_cast<size_t>(half_dh));
-                sin_dyn.resize(static_cast<size_t>(half_dh));
-                cosv = cos_dyn.data();
-                sinv = sin_dyn.data();
+        const float* const rope_cos_ptr = sliding ? rope_cos_loc_ptr : rope_cos_glob_ptr;
+        const float* const rope_sin_ptr = sliding ? rope_sin_loc_ptr : rope_sin_glob_ptr;
+        #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
+        for (int t = 0; t < n; ++t) {
+            const float* cosv = rope_cos_ptr + static_cast<size_t>(t) * half_dh;
+            const float* sinv = rope_sin_ptr + static_cast<size_t>(t) * half_dh;
+            for (uint32_t hd = 0; hd < nh; ++hd) {
+                uint16_t* qh = &sc.q[static_cast<size_t>(t) * dq + static_cast<size_t>(hd) * dh];
+                rms_norm_vec(qh, qh, q_norm_w, dh, eps);
+                rope_head(qh, cosv, sinv, dh);
             }
-            #pragma omp for schedule(static)
-            for (int t = 0; t < n; ++t) {
-                const int pos = pos0 + t;
-                for (int j = 0; j < half_dh; ++j) {
-                    cosv[j] = std::cos(freq[j] * pos);
-                    sinv[j] = std::sin(freq[j] * pos);
-                }
-                for (uint32_t hd = 0; hd < nh; ++hd) {
-                    uint16_t* qh = &sc.q[static_cast<size_t>(t) * dq + static_cast<size_t>(hd) * dh];
-                    rms_norm_vec(qh, qh, q_norm_w, dh, eps);
-                    rope_head(qh, cosv, sinv, dh);
-                }
-                for (uint32_t kh = 0; kh < nkv; ++kh) {
-                    uint16_t* kk = &sc.k[static_cast<size_t>(t) * dk + static_cast<size_t>(kh) * dh];
-                    rms_norm_vec(kk, kk, k_norm_w, dh, eps);
-                    rope_head(kk, cosv, sinv, dh);
-                }
+            for (uint32_t kh = 0; kh < nkv; ++kh) {
+                uint16_t* kk = &sc.k[static_cast<size_t>(t) * dk + static_cast<size_t>(kh) * dh];
+                rms_norm_vec(kk, kk, k_norm_w, dh, eps);
+                rope_head(kk, cosv, sinv, dh);
             }
         }
 

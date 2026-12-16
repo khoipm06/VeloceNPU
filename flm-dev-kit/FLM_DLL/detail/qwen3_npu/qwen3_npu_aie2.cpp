@@ -361,6 +361,11 @@ buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
     }
 
     const int half_dh = DH / 2;
+    static thread_local std::vector<float> rope_cos, rope_sin;
+    fill_rope_tables(rope_cos, rope_sin, desc.inv_freq, half_dh, pos0, n);
+    const float* const rope_cos_ptr = rope_cos.data();
+    const float* const rope_sin_ptr = rope_sin.data();
+
     for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
         const auto& wd = *desc.weight_desc[li];
         const auto& lv = st.layers[li];
@@ -382,43 +387,26 @@ buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
         st.runner->linear_bo(sc.v.data(), DK, lv.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
 
         uint16_t* kv = u16p(kv_caches[li].data());
-        #pragma omp parallel if(n >= 4) num_threads(host_threads())
-        {
-            float cos_stack[256];
-            float sin_stack[256];
-            std::vector<float> cos_dyn;
-            std::vector<float> sin_dyn;
-            float* cosv = cos_stack;
-            float* sinv = sin_stack;
-            if (half_dh > 256) {
-                cos_dyn.resize(static_cast<size_t>(half_dh));
-                sin_dyn.resize(static_cast<size_t>(half_dh));
-                cosv = cos_dyn.data();
-                sinv = sin_dyn.data();
+        #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
+        for (int t = 0; t < n; t++) {
+            const int pos = pos0 + t;
+            const float* cosv = rope_cos_ptr + static_cast<size_t>(t) * half_dh;
+            const float* sinv = rope_sin_ptr + static_cast<size_t>(t) * half_dh;
+            for (int hd = 0; hd < nh; hd++) {
+                uint16_t* qh = &sc.q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
+                rms_norm_vec(qh, qh, q_norm_w, DH, eps);
+                rope_head(qh, cosv, sinv, DH);
             }
-            #pragma omp for schedule(static)
-            for (int t = 0; t < n; t++) {
-                const int pos = pos0 + t;
-                for (int j = 0; j < half_dh; j++) {
-                    cosv[j] = std::cos(desc.inv_freq[j] * pos);
-                    sinv[j] = std::sin(desc.inv_freq[j] * pos);
-                }
-                for (int hd = 0; hd < nh; hd++) {
-                    uint16_t* qh = &sc.q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
-                    rms_norm_vec(qh, qh, q_norm_w, DH, eps);
-                    rope_head(qh, cosv, sinv, DH);
-                }
-                for (int kh = 0; kh < nkv; kh++) {
-                    uint16_t* kk = &sc.k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH];
-                    rms_norm_vec(kk, kk, k_norm_w, DH, eps);
-                    rope_head(kk, cosv, sinv, DH);
-                    const size_t k_off = striped_kv_index(false, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
-                                                          desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
-                    const size_t v_off = striped_kv_index(true, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
-                                                          desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
-                    std::memcpy(kv + k_off, kk, static_cast<size_t>(DH) * sizeof(uint16_t));
-                    std::memcpy(kv + v_off, &sc.v[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], static_cast<size_t>(DH) * sizeof(uint16_t));
-                }
+            for (int kh = 0; kh < nkv; kh++) {
+                uint16_t* kk = &sc.k[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH];
+                rms_norm_vec(kk, kk, k_norm_w, DH, eps);
+                rope_head(kk, cosv, sinv, DH);
+                const size_t k_off = striped_kv_index(false, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
+                                                      desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
+                const size_t v_off = striped_kv_index(true, static_cast<uint32_t>(kh), static_cast<uint32_t>(pos), 0,
+                                                      desc.num_kv_heads, desc.DH, K03_offset, K47_offset, V03_offset, V47_offset);
+                std::memcpy(kv + k_off, kk, static_cast<size_t>(DH) * sizeof(uint16_t));
+                std::memcpy(kv + v_off, &sc.v[static_cast<size_t>(t) * DK + static_cast<size_t>(kh) * DH], static_cast<size_t>(DH) * sizeof(uint16_t));
             }
         }
 

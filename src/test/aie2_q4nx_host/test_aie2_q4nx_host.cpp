@@ -1352,6 +1352,40 @@ int main() {
             check_true(std::memcmp(out_batch.data() + static_cast<size_t>(len_a) * dq, ref_b.data(), ref_b.size() * sizeof(uint16_t)) == 0,
                        "gqa_attention_striped_segmented_host prompt B bit-exact vs standalone (no prompt A leakage)");
         }
+
+        // Verify fill_rope_tables across unit scale, non-unit scale (Phi-4 LongRoPE), OpenMP threshold, and no-op bounds.
+        {
+            const int half_d = 64;
+            const int n_tok = 96;  // 96 * 64 = 6144 >= 4096 OpenMP threshold
+            const int pos0 = 17;
+            std::vector<float> inv_freq(half_d);
+            for (int j = 0; j < half_d; ++j) {
+                inv_freq[j] = std::pow(10000.0f, -2.0f * j / static_cast<float>(half_d * 2));
+            }
+            std::vector<float> ct, st;
+            fill_rope_tables(ct, st, nullptr, half_d, pos0, n_tok);
+            check_true(ct.empty() && st.empty(), "fill_rope_tables null inv_freq no-op");
+
+            for (float sc : {1.0f, 1.07312f}) {
+                fill_rope_tables(ct, st, inv_freq.data(), half_d, pos0, n_tok, sc);
+                bool ok = (static_cast<int>(ct.size()) >= n_tok * half_d &&
+                           static_cast<int>(st.size()) >= n_tok * half_d);
+                for (int t = 0; t < n_tok && ok; ++t) {
+                    const float p = static_cast<float>(pos0 + t);
+                    for (int j = 0; j < half_d; ++j) {
+                        const float ang = inv_freq[j] * p;
+                        const float rc = std::cos(ang) * sc;
+                        const float rs = std::sin(ang) * sc;
+                        if (std::fabs(ct[static_cast<size_t>(t) * half_d + j] - rc) > 1e-6f ||
+                            std::fabs(st[static_cast<size_t>(t) * half_d + j] - rs) > 1e-6f) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                check_true(ok, "fill_rope_tables matches scalar cos/sin for scale=" + std::to_string(sc));
+            }
+        }
     }
 
     if (host_has_avx512()) {
