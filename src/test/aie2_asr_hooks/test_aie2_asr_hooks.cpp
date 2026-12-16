@@ -3,6 +3,7 @@
 
 #include "parakeet_tdt_npu_aie2.hpp"
 #include "gemma_npu_aie2.hpp"
+#include "qwen3_asr_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -142,6 +143,72 @@ void test_gemma_vision_tile_unpack_scalar() {
     }
 }
 
+void test_qwen3_asr_q8_0_dequant_scalar() {
+    using namespace flm::qwen3_asr_aie2;
+    constexpr int N = 64;   // 2 row blocks of 32
+    constexpr int K = 512;  // 2 col blocks of 256
+    constexpr int row_blocks = N / kQ8RowsPerBlock;
+    constexpr int col_blocks = K / kQ8ColsPerBlock;
+
+    std::vector<uint8_t> blocks(static_cast<size_t>(row_blocks) * col_blocks * kQ8BlockBytes, 0);
+    std::vector<uint16_t> expected(static_cast<size_t>(N) * K, 0);
+
+    for (int rb = 0; rb < row_blocks; ++rb) {
+        for (int cb = 0; cb < col_blocks; ++cb) {
+            uint8_t* blk = blocks.data() + (static_cast<size_t>(rb) * col_blocks + cb) * kQ8BlockBytes;
+            auto* scales = reinterpret_cast<uint16_t*>(blk);
+            auto* qs = reinterpret_cast<int8_t*>(blk + kQ8ScaleBytes);
+            for (int g = 0; g < kQ8ColsPerBlock / kQ8Group; ++g) {
+                for (int r = 0; r < kQ8RowsPerBlock; ++r) {
+                    const float sc_raw = 0.0078125f * static_cast<float>(1 + ((rb * 31 + cb * 17 + g * 7 + r) % 29));
+                    const uint16_t sc_bf = f32_to_bf16_rne(sc_raw);
+                    scales[g * kQ8RowsPerBlock + r] = sc_bf;
+                    const float sc = bf16_to_f32(sc_bf);
+                    for (int cc = 0; cc < kQ8Group; ++cc) {
+                        const int c = g * kQ8Group + cc;
+                        const int qv = ((rb * 53 + cb * 23 + c * 11 + r * 5) % 256) - 128;  // covers [-128, 127]
+                        qs[static_cast<size_t>(c) * kQ8RowsPerBlock + r] = static_cast<int8_t>(qv);
+                        const int n_idx = rb * kQ8RowsPerBlock + r;
+                        const int k_idx = cb * kQ8ColsPerBlock + c;
+                        expected[static_cast<size_t>(n_idx) * K + k_idx] = f32_to_bf16_rne(sc * static_cast<float>(qv));
+                    }
+                }
+            }
+        }
+    }
+
+    struct Slice {
+        int n0, k0, nv, kv, stride;
+    };
+    const Slice slices[] = {
+        {0, 0, N, K, K},
+        {29, 250, 9, 17, 24},    // straddles 32-row, 256-col, and 32-col group boundaries
+        {31, 31, 33, 257, 264},  // straddles multiple row/col/group boundaries with stride padding
+        {0, 0, 1, 1, 8},
+    };
+    for (const auto& s : slices) {
+        constexpr uint16_t kSentinel = 0x5A5Au;
+        std::vector<uint16_t> out(static_cast<size_t>(s.nv) * s.stride, kSentinel);
+        dequant_q8_0_submatrix_bf16(out.data(), s.stride, blocks.data(), K, s.n0, s.k0, s.nv, s.kv);
+        bool ok = true;
+        for (int r = 0; r < s.nv && ok; ++r) {
+            for (int c = 0; c < s.kv; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != expected[static_cast<size_t>(s.n0 + r) * K + (s.k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = s.kv; c < s.stride; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != kSentinel) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::qwen3_asr_aie2::dequant_q8_0_submatrix_bf16 exact roundtrip & stride preservation");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -196,6 +263,7 @@ int run_avx512_helper_process() {
 int main() {
     test_parakeet_tile_unpack_scalar();
     test_gemma_vision_tile_unpack_scalar();
+    test_qwen3_asr_q8_0_dequant_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

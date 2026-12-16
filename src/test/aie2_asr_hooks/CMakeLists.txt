@@ -41,9 +41,11 @@ target_include_directories(test_aie2_asr_hooks PRIVATE
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/parakeet_tdt_npu/audio"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/gemma_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu"
 )
 target_compile_definitions(test_aie2_asr_hooks PRIVATE
     FLM_GEMMA_AIE2_HELPERS_ONLY=1
+    FLM_QWEN3_ASR_AIE2_HELPERS_ONLY=1
     FLM_AVX512_HELPER_EXE="$<TARGET_FILE:test_aie2_asr_hooks_avx512>")
 
 enable_testing()

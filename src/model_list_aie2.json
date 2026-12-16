@@ -16,6 +16,7 @@
             "parakeet-tdt-v2:0.6b",
             "parakeet-tdt-v3:0.6b",
             "cohere-transcribe2:nano",
+            "r2t2:1.7b",
             "gemma3:1b",
             "gemma3:4b",
             "medgemma:4b",

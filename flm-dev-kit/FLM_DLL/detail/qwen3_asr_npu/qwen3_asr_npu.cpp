@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "qwen3_asr_npu_detail.hpp"
+#include "qwen3_asr_npu_aie2.hpp"
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -28,6 +29,11 @@ qwen3_asr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, in
         this->MAX_L = 1 << ((int)std::floor(log2_MAX_L) + 1);
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
+
+    if (this->_aie2_try_init(npu_instance))
+    {
+        return;
+    }
 
     this->sequence = std::make_unique<qwen3_asr_npu_sequence>(this->desc, config, MAX_L);
 
@@ -75,6 +81,11 @@ qwen3_asr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, in
 
 void qwen3_asr_npu::Impl::load_weights(Q4NX &q4nx)
 {
+    if (this->aie2)
+    {
+        this->_aie2_load_weights(q4nx);
+        return;
+    }
     std::unique_ptr<Q4NX> npu_q4nx;   // the Q4_1 copies of the mixed build (see qwen3_asr_desc::mixed)
     if (this->desc.mixed)
     {
@@ -196,6 +207,10 @@ void qwen3_asr_npu::Impl::set_context_length(int L)
 {
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->aie2)
+    {
+        return;
+    }
 
     this->sequence->gen_layer_rtp_seq(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
@@ -220,6 +235,10 @@ void qwen3_asr_npu::Impl::set_context_length(int L)
 
 buffer<bf16> qwen3_asr_npu::Impl::forward(int ids)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_forward(ids);
+    }
     // QWEN3_ASR_CPU_DECODE=1: decode on the CPU decoder instead of the NPU (accuracy A/B of the NPU decode kernel; the NPU
     // KV cache is not updated in this mode)
     static const bool cpu_decode = std::getenv("QWEN3_ASR_CPU_DECODE") != nullptr;
@@ -457,7 +476,7 @@ buffer<bf16> qwen3_asr_npu::Impl::_prefill_on_cpu(std::vector<int> &ids, const q
         this->stream_cache.prefix_ids.assign(ids.begin(), ids.begin() + std::min(n, head + this->stream_cache.windows * WINDOW_TOKENS));
         this->stream_cache.valid = true;
     }
-    if (payload && !std::getenv("QWEN3_ASR_CPU_DECODE"))   // (the CPU decode mode uses the CPU decoder during the decode)
+    if (payload && !std::getenv("QWEN3_ASR_CPU_DECODE") && !this->aie2)   // (the CPU decode mode uses the CPU decoder during the decode)
         this->_start_background(*payload, streaming);
 
     // logits of the last prompt token. They must not go through the NPU's logits buffer (see prefill_logits in the header).
@@ -516,6 +535,8 @@ void qwen3_asr_npu::Impl::_start_background(const qwen3_asr_payload_t &payload, 
 
 buffer<bf16> qwen3_asr_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+        return this->_aie2_get_k_cache(layer_idx, idx);
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16 *k_cache_ptr = this->kv_caches[layer_idx].data();
@@ -528,6 +549,8 @@ buffer<bf16> qwen3_asr_npu::Impl::get_k_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3_asr_npu::Impl::get_v_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+        return this->_aie2_get_v_cache(layer_idx, idx);
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16 *v_cache_ptr = this->kv_caches[layer_idx].data();
@@ -539,6 +562,8 @@ buffer<bf16> qwen3_asr_npu::Impl::get_v_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3_asr_npu::Impl::get_logits(buffer<bf16> &predict)
 {
+    if (this->aie2)
+        throw std::runtime_error("qwen3_asr_npu: standalone get_logits() is not supported on AIE2");
     std::lock_guard<std::mutex> lock(this->npu_mu);
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
@@ -562,6 +587,8 @@ void qwen3_asr_npu::Impl::clear_context()
 
 void qwen3_asr_npu::Impl::release_host_memory()
 {
+    if (this->aie2)
+        this->_aie2_flush_profile();
     try
     {
         this->_join_prefetch();
@@ -592,7 +619,7 @@ void qwen3_asr_npu::Impl::release_host_memory()
 
 void qwen3_asr_npu::Impl::_kv_rows_sync(size_t from, size_t to, bool to_device)
 {
-    if (to <= from)
+    if (this->aie2 || to <= from)
         return;
     const kv_row_layout l = this->kv_layout();
 #if defined(FLM_USE_HRX)
@@ -619,6 +646,11 @@ void qwen3_asr_npu::Impl::_kv_rows_zero(size_t from, size_t to)
 {
     if (to <= from)
         return;
+    if (this->aie2)
+    {
+        this->_aie2_kv_rows_zero(from, to);
+        return;
+    }
     const kv_row_layout l = this->kv_layout();
     if (!l.striped)
     {
@@ -659,6 +691,8 @@ int qwen3_asr_npu::Impl::restore()
 
 kv_row_layout qwen3_asr_npu::Impl::kv_layout() const
 {
+    if (this->aie2)
+        return this->_aie2_kv_layout();
     kv_row_layout l;
     l.DK = desc.DK; l.DV = desc.DV; l.striped = true;
     l.k47 = K47_offset; l.v03 = V03_offset; l.v47 = V47_offset;
@@ -672,12 +706,16 @@ std::unique_ptr<hybrid_engine_state> qwen3_asr_npu::Impl::new_state()
 
 int qwen3_asr_npu::Impl::read_state(hybrid_engine_state& state, int kv_from)
 {
+    if (this->aie2)
+        return this->_aie2_read_state(state, kv_from);
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
     return kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from);
 }
 
 int qwen3_asr_npu::Impl::write_state_kv(const hybrid_engine_state& state)
 {
+    if (this->aie2)
+        return this->_aie2_write_state_kv(state);
     this->_join_prefetch();
     this->prefetch_done.reset();
     this->npu_kept_rows = 0;
@@ -687,6 +725,8 @@ int qwen3_asr_npu::Impl::write_state_kv(const hybrid_engine_state& state)
 
 int qwen3_asr_npu::Impl::write_state(const hybrid_engine_state& state)
 {
+    if (this->aie2)
+        return this->_aie2_write_state(state);
     const int length = kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
     if (length < 0)
     {
@@ -707,6 +747,11 @@ int qwen3_asr_npu::Impl::write_state(const hybrid_engine_state& state)
 
 void qwen3_asr_npu::Impl::update_max_length(uint32_t MAX_L)
 {
+    if (this->aie2)
+    {
+        this->_aie2_update_max_length(MAX_L);
+        return;
+    }
     if (MAX_L <= this->MAX_L)
     {
         header_print("FLM", "New length is shorter than the current length, no need to update!");
@@ -762,6 +807,7 @@ qwen3_asr_npu::Impl::~Impl(){
 qwen3_asr_npu::qwen3_asr_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
 {
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> qwen3_asr_npu::forward(int ids)
@@ -858,5 +904,9 @@ extern "C" const flm_state_api* qwen3_asr_npu_state_api(void* engine)
 
 qwen3_asr_npu::~qwen3_asr_npu()
 {
-    delete this->_impl;
+    if (this->_impl)
+    {
+        this->_impl->_aie2_unregister(this);
+        delete this->_impl;
+    }
 }

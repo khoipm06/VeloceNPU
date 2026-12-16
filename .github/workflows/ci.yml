@@ -388,7 +388,8 @@ jobs:
             dist-xrt/lib/libgemma_npu.so \
             dist-xrt/lib/libnanbeige_npu.so \
             dist-xrt/lib/libparakeet_tdt_npu.so \
-            dist-xrt/lib/libcohere_asr_npu.so; do
+            dist-xrt/lib/libcohere_asr_npu.so \
+            dist-xrt/lib/libqwen3_asr_npu.so; do
             test -e "${f}" || { echo "::error::Missing staged file: ${f}"; exit 1; }
           done
           test -d dist-xrt/xclbins_aie2 || { echo "::error::Missing staged xclbins_aie2/"; exit 1; }

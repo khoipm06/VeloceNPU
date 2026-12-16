@@ -74,6 +74,23 @@ struct qwen3_asr_npu::Impl{
     /// (and, offline, prefills) during the decode, and a run of one hw_context while the decode runlist of another is in flight
     /// never completes (ERT_CMD_STATE_TIMEOUT). Declared before the users it outlives.
     std::mutex npu_mu;
+    /// @brief AIE2 (NPU1) 16-core BF16 GEMM engine state (declared before cpu_decoder / audio_encoder so it outlives them)
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_load_weights(Q4NX& q4nx);
+    buffer<bf16> _aie2_forward(int ids);
+    buffer<bf16> _aie2_get_k_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_v_cache(int layer_idx, int idx);
+    void _aie2_kv_rows_zero(size_t from, size_t to);
+    kv_row_layout _aie2_kv_layout() const;
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_update_max_length(uint32_t MAX_L);
+    void _aie2_flush_profile();
+    void _aie2_register(const void* engine);
+    void _aie2_unregister(const void* engine);
     /// @brief the prompt prefill's matrix products on the NPU (prefill.xclbin); declared before cpu_decoder, which uses it
     std::unique_ptr<qwen3_asr_prefill_npu> prefill_mm;
     /// @brief the prompt prefill (created in load_weights, it reads the same model.q4nx); its projections run on prefill_mm

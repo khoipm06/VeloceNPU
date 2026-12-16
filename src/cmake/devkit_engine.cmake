@@ -26,8 +26,10 @@ function(flm_add_devkit_engine target_name)
         "${_engine_dir}/audio/*.cpp"
         "${_engine_dir}/decoder/*.cpp"
         "${_engine_dir}/align/*.cpp"
+        "${_engine_dir}/prefill/*.cpp"
         "${_engine_dir}/npu/*.cpp"
     )
+    list(FILTER _engine_sub_sources EXCLUDE REGEX "/test_[^/]+\\.cpp$")
     if(_engine_sub_sources)
         list(APPEND _engine_sources ${_engine_sub_sources})
         if(MSVC)
@@ -107,6 +109,11 @@ function(flm_add_devkit_engine target_name)
         endif()
     elseif(target_name STREQUAL "gemma_npu" AND NOT MSVC)
         target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+    elseif(target_name STREQUAL "qwen3_asr_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16 -mavx512vnni -mavx512vbmi)
+        endif()
     endif()
 
     find_package(OpenMP REQUIRED)
