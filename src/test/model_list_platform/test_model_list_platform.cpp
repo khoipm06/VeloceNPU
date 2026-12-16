@@ -965,6 +965,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b",
         "qwen3.6-moe:35b-a3b",
         "qwen3.8-mtp:27b",
+        "qwen4:35b-a3b",
+        "qwen4-lowmem:35b-a3b",
+        "qwen4-dflash2:35b-a3b",
         "embed-gemma:300m",
         "whisper-v3:turbo",
         "whisper:medium",
@@ -1008,7 +1011,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
         "llama3", "deepseek-r1",
-        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "qwen3vl", "qwen3.5", "qwen3.6-moe", "qwen3.8-mtp", "deepseek-r1-0528",
+        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "qwen3vl", "qwen3.5", "qwen3.6-moe", "qwen3.8-mtp", "qwen4", "qwen4-dflash2", "deepseek-r1-0528",
         "embed-gemma",
         "whisper-v3",
         "whisper",
@@ -1057,6 +1060,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt:e4b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.6-moe:35b-a3b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.8-mtp:27b"));
+    TEST_REQUIRE(models.is_model_supported("qwen4:35b-a3b"));
+    TEST_REQUIRE(models.is_model_supported("qwen4-lowmem:35b-a3b"));
+    TEST_REQUIRE(models.is_model_supported("qwen4-dflash2:35b-a3b"));
     TEST_REQUIRE(models.is_model_supported("hy-memory:30b-a3b"));
     TEST_REQUIRE(models.is_model_supported("inkling-2:mini"));
     TEST_REQUIRE(models.is_model_supported("inkling-2-dflash2:mini"));

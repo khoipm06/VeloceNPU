@@ -59,6 +59,13 @@ qwen4_moe_npu::Impl::~Impl() {
 }
 
 void qwen4_moe_npu::Impl::make_backends() {
+    if (this->npu && this->npu->get_device_gen() == npu_device::device_npu1) {
+        this->aie2_bridge = std::make_unique<flm::qwen4_moe_aie2::Aie2Bridge>(
+            this->npu, this->config.exec_path, HCD, IN_GDN);
+        this->aie2_mm = std::make_unique<flm::qwen4_moe_aie2::Aie2MmBackend>(*this->aie2_bridge, this->model.w());
+        this->model.set_prefill_backend(this->aie2_mm.get());
+        return;
+    }
     const char* dec_on = std::getenv("Q4M_NPU_DECODE");
     if (dec_on && std::strcmp(dec_on, "0") == 0) return;
     const std::string dir = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name);
@@ -83,6 +90,8 @@ void qwen4_moe_npu::Impl::drop_backends(const std::string& why) {
     this->ver.reset();   // it runs on the decode's buffers
     this->pre.reset();
     this->dec.reset();
+    this->aie2_mm.reset();
+    this->aie2_bridge.reset();
 }
 
 void qwen4_moe_npu::Impl::run(const int* ids, int n, const int* pos, const std::vector<u16>& rows, int next) {
@@ -218,7 +227,7 @@ void qwen4_moe_npu::load_weights(Q4NX& q4nx) {
         d->make_backends();
         d->load_drafter();
         if (d->config.get<bool>("is_vlm", false)) {
-            d->vision = std::make_unique<Qwen4_MOEVLImageEncoder>(d->config, d->npu, d->parent);
+            d->vision = std::make_unique<Qwen4_MOEVLImageEncoder>(d->config, d->npu, d->parent, d->aie2_bridge.get());
             SafeTensors vision_weights(d->config.get<std::string>("vision_model_weight", ""));
             d->vision->init_weights(vision_weights);
         }
@@ -292,11 +301,12 @@ void qwen4_moe_npu::Impl::load_drafter() {
     };
     static_assert(q4m_dflash2::D == D && q4m_dflash2::NTAP == q4m::model::N_TAP && q4m_dflash2::VOCAB == VOCAB,
                   "drafter / target shapes");
+    const bool is_aie2 = this->npu && this->npu->get_device_gen() == npu_device::device_npu1;
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
     const std::string xb = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "verify.xclbin");
-    if (!this->dec) return warn("the decode is not on the NPU");
+    if (!is_aie2 && !this->dec) return warn("the decode is not on the NPU");
     if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
-    if (!std::filesystem::exists(xb)) return warn("no " + xb);
+    if (!is_aie2 && !std::filesystem::exists(xb)) return warn("no " + xb);
     try {
         nlohmann::json dc = cfg.value("draft_config", nlohmann::json::object());
         if (dc.empty())
@@ -310,8 +320,10 @@ void qwen4_moe_npu::Impl::load_drafter() {
         if (mask_id < 0 || mask_id >= VOCAB) throw std::runtime_error("mask_token_id out of range");
         auto dr = std::make_unique<q4m_dflash2::drafter>();
         dr->load(wfile);
-        this->ver = std::make_unique<npu_verify8>(*this->npu, xb, *this->dec, this->model.w());
-        this->model.set_verify_backend(this->ver.get());
+        if (!is_aie2) {
+            this->ver = std::make_unique<npu_verify8>(*this->npu, xb, *this->dec, this->model.w());
+            this->model.set_verify_backend(this->ver.get());
+        }
         this->df_mask_emb.resize(D);
         this->df_anchor_emb.resize(D);
         this->model.embed_token(mask_id, this->df_mask_emb.data());
@@ -389,7 +401,10 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     const int k = std::min(max_draft, BLOCK - 1);
     const int pos = this->model.position();
     // a verify writes BLOCK rows: the block must fit below MAX_L
-    if (!this->df || this->df_broken || !this->ver || !this->dec || k <= 0 || pos <= 0 || pos + BLOCK > this->MAX_L ||
+    const bool have_backend = (this->npu && this->npu->get_device_gen() == npu_device::device_npu1)
+                                  ? (this->aie2_mm != nullptr)
+                                  : (this->ver != nullptr && this->dec != nullptr);
+    if (!this->df || this->df_broken || !have_backend || k <= 0 || pos <= 0 || pos + BLOCK > this->MAX_L ||
         last_token < 0 || last_token >= VOCAB) {
         this->sc.declines++;
         return;
@@ -570,7 +585,10 @@ std::string qwen4_moe_npu::Impl::spec_timing_block() const {
 
 bool qwen4_moe_npu::supports_speculation() const {
     const Impl* d = this->_impl;
-    return d->df != nullptr && !d->df_broken && d->dec != nullptr && d->ver != nullptr;
+    const bool have_backend = (d->npu && d->npu->get_device_gen() == npu_device::device_npu1)
+                                  ? (d->aie2_mm != nullptr)
+                                  : (d->dec != nullptr && d->ver != nullptr);
+    return d->df != nullptr && !d->df_broken && have_backend;
 }
 
 std::vector<int> qwen4_moe_npu::speculate(int last_token, int max_draft) {

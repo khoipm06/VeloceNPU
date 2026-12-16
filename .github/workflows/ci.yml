@@ -384,6 +384,7 @@ jobs:
             dist-xrt/lib/libqwen3_5vl_npu.so \
             dist-xrt/lib/libqwen3_6_moe_npu.so \
             dist-xrt/lib/libqwen3_8mtp_npu.so \
+            dist-xrt/lib/libqwen4_moe_npu.so \
             dist-xrt/lib/libgemma_embedding.so \
             dist-xrt/lib/libwhisper_npu.so \
             dist-xrt/lib/libqwen2_npu.so \

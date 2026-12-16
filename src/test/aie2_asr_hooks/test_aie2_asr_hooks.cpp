@@ -22,6 +22,7 @@
 #include "minicpm5_moe_npu_aie2.hpp"
 #include "minicpm_v_4_7_moe_npu_aie2.hpp"
 #include "qwen3_6_moe_npu_aie2.hpp"
+#include "qwen4_moe_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1771,6 +1772,115 @@ void test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar() {
     }
 }
 
+void test_qwen4_moe_qmat_and_vision_tile_scalar() {
+    using namespace flm::qwen4_moe_aie2;
+
+    // 1. Plain row-major [rb][cb] block offset checks for Q4_K and Q8_0.
+    check_true(q4m_block_offset(0, 0, 2, true) == 0, "qwen4_moe q4k offset(0,0)");
+    check_true(q4m_block_offset(1, 1, 2, true) == 3 * kQ4kBlockBytes, "qwen4_moe q4k offset(1,1)");
+    check_true(q4m_block_offset(1, 0, 2, false) == 2 * kQ80BlockBytes, "qwen4_moe q80 offset(1,0)");
+
+    // 2. Q4_K submatrix dequantization across strided [n0..n0+n_valid) x [k0..k0+k_valid).
+    const int K = 512, N = 64, bpr = K / kQCols;
+    std::vector<uint8_t> q4k_buf(static_cast<size_t>(N / kQRows) * bpr * kQ4kBlockBytes, 0);
+    for (int rb = 0; rb < N / kQRows; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            uint8_t* blk = q4k_buf.data() + q4m_block_offset(rb, cb, bpr, true);
+            uint16_t S[kQRows], M[kQRows];
+            for (int r = 0; r < kQRows; ++r) {
+                S[r] = f32_to_bf16_rne(0.25f * static_cast<float>(1 + ((rb * 3 + r) % 4)));
+                M[r] = f32_to_bf16_rne(-0.5f * static_cast<float>(1 + ((cb + r) % 3)));
+            }
+            std::memcpy(blk + 4608, S, sizeof(S));
+            std::memcpy(blk + 4672, M, sizeof(M));
+            for (int g = 0; g < kQGroups; ++g) {
+                for (int r = 0; r < kQRows; ++r) {
+                    blk[g * 32 + r]       = static_cast<uint8_t>(1 + ((g + r) % 5));
+                    blk[256 + g * 32 + r] = static_cast<uint8_t>((g * 2 + r) % 4);
+                }
+            }
+            for (int c = 0; c < kQCols; ++c) {
+                for (int rp = 0; rp < 16; ++rp) {
+                    const uint8_t lo = static_cast<uint8_t>((rb * 5 + cb * 3 + c + 2 * rp) & 0x0F);
+                    const uint8_t hi = static_cast<uint8_t>((rb * 5 + cb * 3 + c + 2 * rp + 1) & 0x0F);
+                    blk[512 + c * 16 + rp] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        }
+    }
+    const int n0 = 28, k0 = 250, nv = 10, kv = 14, stride = 16;
+    std::vector<uint16_t> out(static_cast<size_t>(nv) * stride, 0xFFFF);
+    dequant_q4m_qmat_submatrix_bf16(q4k_buf.data(), K, N, true, out.data(), stride, n0, k0, nv, kv);
+    for (int dn = 0; dn < nv; ++dn) {
+        const int row = n0 + dn, rb = row / kQRows, r = row % kQRows;
+        for (int dk = 0; dk < kv; ++dk) {
+            const int col = k0 + dk, cb = col / kQCols, c = col % kQCols, g = c >> 5;
+            const float Sr  = bf16_to_f32_scalar(f32_to_bf16_rne(0.25f * static_cast<float>(1 + ((rb * 3 + r) % 4))));
+            const float Mr  = bf16_to_f32_scalar(f32_to_bf16_rne(-0.5f * static_cast<float>(1 + ((cb + r) % 3))));
+            const float sc  = Sr * static_cast<float>(1 + ((g + r) % 5));
+            const float mn  = Mr * static_cast<float>((g * 2 + r) % 4);
+            const uint8_t q = static_cast<uint8_t>((rb * 5 + cb * 3 + c + r) & 0x0F);
+            const uint16_t want = f32_to_bf16_rne(sc * static_cast<float>(q) + mn);
+            check_true(out[static_cast<size_t>(dn) * stride + dk] == want, "qwen4_moe q4k submatrix dequant");
+        }
+    }
+
+    // 3. Q8_0 submatrix dequantization across strided submatrix.
+    std::vector<uint8_t> q80_buf(static_cast<size_t>(N / kQRows) * bpr * kQ80BlockBytes, 0);
+    for (int rb = 0; rb < N / kQRows; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            uint8_t* blk = q80_buf.data() + q4m_block_offset(rb, cb, bpr, false);
+            for (int g = 0; g < kQGroups; ++g) {
+                for (int r = 0; r < kQRows; ++r) {
+                    const uint16_t d = f32_to_bf16_rne(0.125f * static_cast<float>(1 + ((rb + cb + g + r) % 7)));
+                    std::memcpy(blk + (g * kQRows + r) * sizeof(uint16_t), &d, sizeof(uint16_t));
+                }
+            }
+            auto* qs = reinterpret_cast<int8_t*>(blk + 512);
+            for (int c = 0; c < kQCols; ++c) {
+                for (int r = 0; r < kQRows; ++r) {
+                    qs[c * 32 + r] = static_cast<int8_t>(((rb * 7 + cb * 11 + c + r * 3) % 19) - 9);
+                }
+            }
+        }
+    }
+    std::fill(out.begin(), out.end(), uint16_t{0xFFFF});
+    dequant_q4m_qmat_submatrix_bf16(q80_buf.data(), K, N, false, out.data(), stride, n0, k0, nv, kv);
+    for (int dn = 0; dn < nv; ++dn) {
+        const int row = n0 + dn, rb = row / kQRows, r = row % kQRows;
+        for (int dk = 0; dk < kv; ++dk) {
+            const int col = k0 + dk, cb = col / kQCols, c = col % kQCols, g = c >> 5;
+            const float d  = bf16_to_f32_scalar(f32_to_bf16_rne(0.125f * static_cast<float>(1 + ((rb + cb + g + r) % 7))));
+            const int8_t q = static_cast<int8_t>(((rb * 7 + cb * 11 + c + r * 3) % 19) - 9);
+            const uint16_t want = f32_to_bf16_rne(d * static_cast<float>(q));
+            check_true(out[static_cast<size_t>(dn) * stride + dk] == want, "qwen4_moe q80 submatrix dequant");
+        }
+    }
+
+    // 4. Out-of-bounds zero fill guard + Vision blocked (tile_n, tile_k) unpack.
+    std::fill(out.begin(), out.end(), uint16_t{0x1234});
+    dequant_q4m_qmat_submatrix_bf16(nullptr, K, N, false, out.data(), stride, 0, 0, nv, kv);
+    check_true(out[0] == 0 && out[static_cast<size_t>(nv - 1) * stride + kv - 1] == 0, "qwen4_moe null base zero fill");
+
+    const int VN = 16, VK = 32, TN = 8, TK = 16;
+    std::vector<uint16_t> wb(static_cast<size_t>(VN) * VK, 0);
+    for (int r = 0; r < VN; ++r) {
+        for (int c = 0; c < VK; ++c) {
+            wb[(static_cast<size_t>(r / TN) * (VK / TK) + (c / TK)) * TN * TK +
+               static_cast<size_t>(r % TN) * TK + (c % TK)] =
+                static_cast<uint16_t>((r * 29 + c * 7 + 3) & 0x7FFF);
+        }
+    }
+    std::vector<uint16_t> vout(6 * 8, 0xFFFF);
+    unpack_vision_blocked_bf16_tile(wb.data(), VN, VK, TN, TK, vout.data(), 8, 6, 12, 6, 8);
+    for (int dr = 0; dr < 6; ++dr) {
+        for (int dc = 0; dc < 8; ++dc) {
+            const uint16_t want = static_cast<uint16_t>(((6 + dr) * 29 + (12 + dc) * 7 + 3) & 0x7FFF);
+            check_true(vout[static_cast<size_t>(dr) * 8 + dc] == want, "qwen4_moe vision blocked tile unpack");
+        }
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1844,6 +1954,7 @@ int main() {
     test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar();
     test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar();
     test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar();
+    test_qwen4_moe_qmat_and_vision_tile_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

@@ -16,6 +16,7 @@
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_image.hpp"
+#include "qwen4_moe_npu_aie2.hpp"
 #include "qwen4_moe_prefill.hpp"
 #include "qwen4_moe_verify.hpp"
 #include "speculate/dflash2_draft.hpp"
@@ -105,6 +106,9 @@ struct qwen4_moe_npu::Impl {
     std::unique_ptr<q4m::npu_prefill> pre;
     // the verify of a speculative block (8 rows) on verify.xclbin: built with the drafter, on the decode's buffers
     std::unique_ptr<q4m::npu_verify8> ver;
+    // AIE2 (NPU1) 16-core BF16 GEMM bridge + mm_backend
+    std::unique_ptr<flm::qwen4_moe_aie2::Aie2Bridge> aie2_bridge;
+    std::unique_ptr<flm::qwen4_moe_aie2::Aie2MmBackend> aie2_mm;
     // the vision tower (null: a text-only package); the image rows of the whole sequence, for a host replay
     std::unique_ptr<Qwen4_MOEVLImageEncoder> vision;
     std::vector<q4m::u16> seq_rows;   // [image tokens so far][D] bf16

@@ -36,6 +36,7 @@ class qwen3vl_npu;
 class qwen3_5vl_npu;
 class qwen3_6_moe_npu;
 class qwen3_8mtp_npu;
+class qwen4_moe_npu;
 class whisper_npu;
 
 namespace flm::backend {
@@ -152,6 +153,12 @@ template <>
 struct EngineProfileTraits<qwen3_8mtp_npu> {
     static constexpr const char* flush_symbol = "qwen3_8mtp_npu_flush_profile";
     static constexpr const char* windows_module = "qwen3_8mtp_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<qwen4_moe_npu> {
+    static constexpr const char* flush_symbol = "qwen4_moe_npu_flush_profile";
+    static constexpr const char* windows_module = "qwen4_moe_npu.dll";
 };
 
 template <>
