@@ -21,6 +21,7 @@
 #include "d1_attn_seq.hpp"
 #include "d1_host.hpp"
 #include "d1_launch.hpp"
+#include "d1_npu_aie2.hpp"
 #include "tensor_utils/mapped_file.hpp"
 #include <algorithm>
 #include <array>
@@ -115,6 +116,14 @@ struct d1_lfm2::Impl {
     struct set_entry { std::vector<int> key; npu_app app; };
     std::list<set_entry> set_apps;      // most recent first
     stage_timer T;
+    std::unique_ptr<flm::d1_aie2::Aie2Bridge> aie2;
+
+    template <typename T>
+    buffer<T> alloc_buf(size_t n) {
+        return aie2 ? buffer<T>(n) : bo_maker.create_bo_buffer<T>(n);
+    }
+    void sync_to_dev(bytes& b) { if (!aie2) b.sync_to_device(); }
+    void sync_from_dev_exact(bytes& b, size_t off, size_t sz) { if (!aie2) b.sync_range_from_device_exact(off, sz); }
 
     Impl(LM_Config c, npu_xclbin_manager* n, int ml) : config(c), npu(n), max_len(ml) {
         const std::vector<std::string> types = config._json_config.value("layer_types", std::vector<std::string>());
@@ -132,23 +141,27 @@ struct d1_lfm2::Impl {
             layers[i].attn = types[i] == "full_attention";
         }
 
-        const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-        const char* xd = std::getenv("D1_XCLBIN_DIR");
-        const std::string d = xd ? std::string(xd) : dir;
-        mgr[APP_MMQ] = npu->register_xclbin(utils::path_join(d, "mmq.xclbin"));
-        // d1q.switches (FLM_Xclbin/LiquidAI/d1q_switches, built against this mmq.xclbin): mm16 and the attention
-        // run in mmq's context; runlists need preemption off
-        if (!npu->is_preemption_enabled() && ll.ensure(mgr[APP_MMQ], utils::path_join(d, "d1q.switches"))) {
-            header_print("d1", "mm16 and the attention share the mmq hardware context (control-packet switches)");
-            mgr[APP_MM16] = mgr[APP_ATTN] = mgr[APP_MMQ];
+        if (npu && npu->get_device_gen() == npu_device::device_npu1) {
+            aie2 = std::make_unique<flm::d1_aie2::Aie2Bridge>(npu, config.exec_path, I, 2 * I);
         } else {
-            mgr[APP_MM16] = npu->register_xclbin(utils::path_join(d, "mm16.xclbin"));
-            mgr[APP_ATTN] = npu->register_xclbin(utils::path_join(d, "attn.xclbin"));
+            const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+            const char* xd = std::getenv("D1_XCLBIN_DIR");
+            const std::string d = xd ? std::string(xd) : dir;
+            mgr[APP_MMQ] = npu->register_xclbin(utils::path_join(d, "mmq.xclbin"));
+            // d1q.switches (FLM_Xclbin/LiquidAI/d1q_switches, built against this mmq.xclbin): mm16 and the attention
+            // run in mmq's context; runlists need preemption off
+            if (!npu->is_preemption_enabled() && ll.ensure(mgr[APP_MMQ], utils::path_join(d, "d1q.switches"))) {
+                header_print("d1", "mm16 and the attention share the mmq hardware context (control-packet switches)");
+                mgr[APP_MM16] = mgr[APP_ATTN] = mgr[APP_MMQ];
+            } else {
+                mgr[APP_MM16] = npu->register_xclbin(utils::path_join(d, "mm16.xclbin"));
+                mgr[APP_ATTN] = npu->register_xclbin(utils::path_join(d, "attn.xclbin"));
+            }
+            bo_maker = mgr[APP_MMQ]->create_app();
         }
-        bo_maker = mgr[APP_MMQ]->create_app();
-        y_in = bo_maker.create_bo_buffer<bf16>((size_t)CHUNK * W_IN);
-        y_o = bo_maker.create_bo_buffer<bf16>((size_t)CHUNK * D);
-        hid = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::hid_bytes(CHUNK, I));
+        y_in = alloc_buf<bf16>((size_t)CHUNK * W_IN);
+        y_o = alloc_buf<bf16>((size_t)CHUNK * D);
+        hid = alloc_buf<uint8_t>(d1_acc16::hid_bytes(CHUNK, I));
     }
 
     void grow(size_t rows) {
@@ -156,11 +169,11 @@ struct d1_lfm2::Impl {
         size_t c = std::max<size_t>(cap_rows ? cap_rows : 2048, 2048);
         while (c < rows) c *= 2;
         cap_rows = c;
-        xp = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::x_bytes(c, D));
-        q = bo_maker.create_bo_buffer<bf16>(CALLS * c * QW);
-        o = bo_maker.create_bo_buffer<bf16>(CALLS * c * QW);
-        kv = bo_maker.create_bo_buffer<bf16>(CALLS * 2 * c * KW);
-        kvp = bo_maker.create_bo_buffer<uint8_t>(CALLS * d1_attn::kv_bytes((int)c));
+        xp = alloc_buf<uint8_t>(d1_acc16::x_bytes(c, D));
+        q = alloc_buf<bf16>(CALLS * c * QW);
+        o = alloc_buf<bf16>(CALLS * c * QW);
+        kv = alloc_buf<bf16>(CALLS * 2 * c * KW);
+        kvp = alloc_buf<uint8_t>(CALLS * d1_attn::kv_bytes((int)c));
         // the padding dims of q / K / V stay zero (only dims 0..63 of a slot are written)
         std::memset(q.data(), 0, q.size() * 2);
         std::memset(kv.data(), 0, kv.size() * 2);
@@ -207,7 +220,7 @@ struct d1_lfm2::Impl {
             load_bf16(q4nx, b, name, n);
             return to_f32(b);
         };
-        auto new_bo = [&](buffer<uint8_t>& dst, size_t n) { dst = bo_maker.create_bo_buffer<uint8_t>(n); };
+        auto new_bo = [&](buffer<uint8_t>& dst, size_t n) { dst = alloc_buf<uint8_t>(n); };
         // Q4_K blocks of a whole tensor (rows x Din) into dst at byte off, in the kernel's order
         auto q4k_into = [&](buffer<uint8_t>& dst, size_t off, const std::string& name, uint32_t Din, uint32_t rows) {
             d1_acc16q::reorder(dst.data() + off, bytes_of(name, d1_acc16q::q4k_bytes(Din, rows)), Din, rows);
@@ -215,14 +228,14 @@ struct d1_lfm2::Impl {
         auto q4k_one = [&](buffer<uint8_t>& dst, const std::string& name, uint32_t Din, uint32_t rows) {
             new_bo(dst, d1_acc16q::q4k_bytes(Din, rows));
             q4k_into(dst, 0, name, Din, rows);
-            dst.sync_to_device();
+            sync_to_dev(dst);
             owned.clear();
         };
         auto w16_one = [&](buffer<uint8_t>& dst, const std::string& name, uint32_t Din, uint32_t Dout) {
             const size_t n = d1_acc16::w16_bytes(Din, Dout);
             new_bo(dst, n);
             std::memcpy(dst.data(), bytes_of(name, n), n);
-            dst.sync_to_device();
+            sync_to_dev(dst);
             owned.clear();
         };
 
@@ -256,7 +269,7 @@ struct d1_lfm2::Impl {
                     q4k_into(L.w_in, 0, p + "self_attn.q_proj.q4k", D, NH * HD);
                     q4k_into(L.w_in, d1_acc16q::q4k_bytes(D, NH * HD), p + "self_attn.k_proj.q4k", D, NKV * HD);
                     q4k_into(L.w_in, d1_acc16q::q4k_bytes(D, (NH + NKV) * HD), p + "self_attn.v_proj.q4k", D, NKV * HD);
-                    L.w_in.sync_to_device();
+                    sync_to_dev(L.w_in);
                     owned.clear();
                 }
                 q4k_one(L.w_o, p + "self_attn.out_proj.q4k", D, D);
@@ -272,7 +285,7 @@ struct d1_lfm2::Impl {
                 d1_acc16q::reorder(L.w_glu.data() + d1_acc16q::q4k_bytes(D, 1024 * s), up + d1_acc16q::q4k_bytes(D, 512 * s), D, 512);
                 d1_acc16q::reorder(L.w_glu.data() + d1_acc16q::q4k_bytes(D, 1024 * s + 512), gate + d1_acc16q::q4k_bytes(D, 512 * s), D, 512);
             }
-            L.w_glu.sync_to_device();
+            sync_to_dev(L.w_glu);
             owned.clear();
             L.down_w16 = q4nx.has_tensor(p + "feed_forward.w2.w16");
             if (L.down_w16) w16_one(L.w_down, p + "feed_forward.w2.w16", I, D);
@@ -553,6 +566,25 @@ struct d1_lfm2::Impl {
     /// start the part's matmul: x rows from xp, y at the part's output row; Q_GLU also runs the down projection
     submission mm_start(int kind, layer& L, const part& pt) {
         const size_t off = d1_acc16::x_bytes(pt.r0, D);
+        if (aie2) {
+            if (kind == Q_GLU) {
+                uint8_t* h_ptr = hid.data() + (size_t)pt.y0 * I * 2;
+                aie2->mm_q4k(h_ptr, xp.data() + off, L.w_glu.data(), pt.rows, D, 2 * I, 5, false);
+                if (L.down_w16)
+                    aie2->mm_w16(u16p(y_o.data()) + (size_t)pt.y0 * D, h_ptr, L.w_down.data(), pt.rows, I, D, 0, true);
+                else
+                    aie2->mm_q4k(u16p(y_o.data()) + (size_t)pt.y0 * D, h_ptr, L.w_down.data(), pt.rows, I, D, 0, true);
+                return submission();
+            }
+            const uint32_t W = kind == Q_O ? D : kind == Q_IN ? W_IN : W_QKV;
+            buffer<bf16>& y = kind == Q_O ? y_o : y_in;
+            buffer<uint8_t>& w = kind == Q_O ? L.w_o : L.w_in;
+            if (kind == W_QKV_16)
+                aie2->mm_w16(u16p(y.data()) + (size_t)pt.y0 * W, xp.data() + off, w.data(), pt.rows, D, W, 0, false);
+            else
+                aie2->mm_q4k(u16p(y.data()) + (size_t)pt.y0 * W, xp.data() + off, w.data(), pt.rows, D, W, 0, false);
+            return submission();
+        }
         xp.sync_range_to_device_exact(off, d1_acc16::x_bytes(pt.rows, D));
         const bound_arg x{&xp, off};
         std::vector<job> jobs;
@@ -580,7 +612,7 @@ struct d1_lfm2::Impl {
             cur.wait();
             if (steps[j].npu_name) T.tick(steps[j].npu_name);
             const bool has_next = j + 1 < steps.size() && steps[j + 1].npu;
-            const bool early = has_next && !serial && nparts > 1 && !steps[j + 1].barrier;
+            const bool early = has_next && !serial && !aie2 && nparts > 1 && !steps[j + 1].barrier;
             if (early) next = steps[j + 1].npu();
             if (steps[j].host) { steps[j].host(); T.tick(steps[j].host_name); }
             if (has_next && !early) next = steps[j + 1].npu();
@@ -592,7 +624,7 @@ struct d1_lfm2::Impl {
     /// in_proj rows [B | C | x] of a conv layer: B * x, the 3-tap conv over the rows before (prv, prv2), times C, packed
     template <typename F>
     void conv_host(layer& L, const part& pt, const std::vector<int>& prv, const std::vector<int>& prv2, F&& real, int nt) {
-        y_in.sync_range_from_device_exact((size_t)pt.y0 * W_IN * 2, (size_t)pt.rows * W_IN * 2);
+        sync_from_dev_exact(y_in, (size_t)pt.y0 * W_IN * 2, (size_t)pt.rows * W_IN * 2);
         const uint16_t* y = u16p(y_in.data()) + (size_t)pt.y0 * W_IN;
         const uint32_t c0 = pt.r0;
         #pragma omp parallel for num_threads(nt) schedule(static)
@@ -631,7 +663,7 @@ struct d1_lfm2::Impl {
         const size_t cap = cap_rows;
         uint16_t* qh = u16p(q.data());
         uint16_t* kvh = u16p(kv.data());
-        y_in.sync_range_from_device_exact((size_t)pt.y0 * W_QKV * 2, (size_t)pt.rows * W_QKV * 2);
+        sync_from_dev_exact(y_in, (size_t)pt.y0 * W_QKV * 2, (size_t)pt.rows * W_QKV * 2);
         const uint16_t* y = u16p(y_in.data()) + (size_t)pt.y0 * W_QKV;
         #pragma omp parallel for num_threads(nt) schedule(static)
         for (int i = 0; i < (int)pt.rows; i++) {
@@ -689,6 +721,25 @@ struct d1_lfm2::Impl {
     /// the attention of every sequence (the tree mask), o synced back
     void attention(const std::vector<seq_rows>& S) {
         const size_t cap = cap_rows;
+        if (aie2) {
+            const uint16_t* qh = u16p(q.data());
+            const uint16_t* kvh = u16p(kv.data());
+            uint16_t* oh = u16p(o.data());
+            for (const seq_rows& s : S) {
+                flm::d1_aie2::AttnMask m{};
+                m.n = s.set.n;
+                m.has_set = true;
+                m.tree = true;
+                m.ng = s.set.ng;
+                for (int g = 0; g <= s.set.ng; ++g) m.e[g] = s.set.e[g];
+                for (uint32_t c = 0; c < CALLS; ++c) {
+                    const size_t qo_el = ((size_t)c * cap + s.r0) * QW;
+                    const uint16_t* ks = kvh + (size_t)c * 2 * cap * KW + (size_t)2 * s.r0 * KW;
+                    aie2->attention(oh + qo_el, qh + qo_el, ks, ks + (size_t)s.Lp * KW, (int)s.Lp, (int)s.Lp, m);
+                }
+            }
+            return;
+        }
         uint32_t R = 0;
         for (auto& s : S) R = std::max(R, s.r0 + s.Lp);
         for (uint32_t c = 0; c < CALLS; c++) q.sync_range_to_device_exact((size_t)c * cap * QW * 2, (size_t)R * QW * 2);
@@ -752,7 +803,7 @@ struct d1_lfm2::Impl {
     /// X += y_o rows, then the next matmul's x = norm(X) (weight next; none: the last layer)
     template <typename F>
     void res_host(const part& pt, const std::vector<float>* next, F&& real, int nt) {
-        y_o.sync_range_from_device_exact((size_t)pt.y0 * D * 2, (size_t)pt.rows * D * 2);
+        sync_from_dev_exact(y_o, (size_t)pt.y0 * D * 2, (size_t)pt.rows * D * 2);
         const uint16_t* y = u16p(y_o.data()) + (size_t)pt.y0 * D;
         #pragma omp parallel for num_threads(nt) schedule(static)
         for (int g = 0; g < (int)pt.rows / 8; g++) {
@@ -817,9 +868,9 @@ struct d1_lfm2::Impl {
                 std::memcpy(&B[r0], u16p(b.data()), (size_t)p.rows * 2);
                 r0 += p.rows;
             }
-            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
+            dst = alloc_buf<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
             d1_acc16::pack_w16(dst.data(), [&](uint32_t r, uint32_t k) { return &W[(size_t)r * Din + k]; }, Din, Dout, B.data());
-            dst.sync_to_device();
+            sync_to_dev(dst);
         };
         const std::string t = "model.vision_tower.vision_model.";
         lin(vw_patch, VPATCH, VCO, {{t + "embeddings.patch_embedding", VC, VPATCH}});
@@ -898,20 +949,31 @@ struct d1_lfm2::Impl {
             v_cap = rows;
             VX.assign(rows * VC, 0.0f);
             VS.assign(rows * VC, 0);
-            vy = bo_maker.create_bo_buffer<bf16>(rows * VFFO);
-            vxf = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::x_bytes(std::max<size_t>(rows, CHUNK), VFFK));
+            vy = alloc_buf<bf16>(rows * VFFO);
+            vxf = alloc_buf<uint8_t>(d1_acc16::x_bytes(std::max<size_t>(rows, CHUNK), VFFK));
         }
         const size_t hb = std::max(rows * VCP, tok_rows * VMERGED);
         if (VH.size() < hb) VH.assign(hb, 0);
         const size_t xb = std::max(d1_acc16::x_bytes(rows, VCP), d1_acc16::x_bytes(tok_rows, VMERGED));
         if (xb > v_xcap) {
             v_xcap = xb;
-            vxp = bo_maker.create_bo_buffer<uint8_t>(xb);
+            vxp = alloc_buf<uint8_t>(xb);
         }
     }
 
     /// one bfp16 matmul of `rows` rows (x at byte xo, Din columns) into y, waited for
     void vmm(int kind, uint32_t rows, uint32_t Din, buffer<bf16>& y, buffer<uint8_t>& x, size_t xo, buffer<uint8_t>& w) {
+        if (aie2) {
+            uint32_t Dout = VCO;
+            switch (kind) {
+                case V_PATCH: Dout = VCO; break;
+                case V_P1:    Dout = VPROJ; break;
+                case V_P2:    Dout = D; break;
+                default:      Dout = VCO; break;
+            }
+            aie2->mm_w16(y.data(), x.data() + xo, w.data(), rows, Din, Dout, 0, false);
+            return;
+        }
         x.sync_range_to_device_exact(xo, d1_acc16::x_bytes(rows, Din));
         std::vector<job> jobs;
         jobs.push_back({APP_MM16, mm_app(kind, rows).create_run(bound_arg{&y, 0}, bound_arg{&x, xo}, w)});
@@ -975,6 +1037,15 @@ struct d1_lfm2::Impl {
     /// start a stream's matmul (x: Din columns from row s.r0) as jobs of at most CHUNK rows in one submission; the
     /// outputs at vy from row s.r0 (pitch VFFO), back to back at the kind's width W
     submission vis_mm(int kind, const vis_stream& s, uint32_t Din, uint32_t W, buffer<uint8_t>& x, buffer<uint8_t>& w) {
+        if (aie2) {
+            const int act = (kind == V_FC1) ? 2 : 0;
+            for (uint32_t c0 = 0; c0 < s.rows; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, s.rows - c0);
+                aie2->mm_w16(u16p(vy.data()) + (size_t)s.r0 * VFFO + (size_t)c0 * W,
+                             x.data() + d1_acc16::x_bytes(s.r0 + c0, Din), w.data(), rows, Din, W, act, false);
+            }
+            return submission();
+        }
         x.sync_range_to_device_exact(d1_acc16::x_bytes(s.r0, Din), d1_acc16::x_bytes(s.rows, Din));
         std::vector<job> jobs;
         for (uint32_t c0 = 0; c0 < s.rows; c0 += CHUNK) {
@@ -987,7 +1058,7 @@ struct d1_lfm2::Impl {
 
     /// a stream's matmul output rows (width W), synced back
     const uint16_t* vis_y(const vis_stream& s, uint32_t W) {
-        vy.sync_range_from_device_exact((size_t)s.r0 * VFFO * 2, (size_t)s.rows * W * 2);
+        sync_from_dev_exact(vy, (size_t)s.r0 * VFFO * 2, (size_t)s.rows * W * 2);
         return u16p(vy.data()) + (size_t)s.r0 * VFFO;
     }
 
@@ -1013,6 +1084,7 @@ struct d1_lfm2::Impl {
                 std::memcpy(kd + (size_t)v.Lp * 512, row + 2 * VC + h * VHD, VHD * 2);
             }
         }
+        if (aie2) return;
         std::vector<std::array<uint32_t, 3>> jobs;   // (crop, call, 16-key block)
         for (size_t b = s.b0; b < s.b1; b++)
             for (uint32_t c = 0; c < 4; c++)
@@ -1032,6 +1104,25 @@ struct d1_lfm2::Impl {
     /// (vattn_apps keeps 32, so no app of the pending window dies); the last window is left running.
     submission vis_attn(const vis_stream& s, const std::vector<vis_img>& V) {
         submission sub;
+        if (aie2) {
+            uint16_t* oh = u16p(vo.data());
+            const uint16_t* qh = u16p(vq.data());
+            for (size_t b = s.b0; b < s.b1; b++) {
+                const vis_img& v = V[b];
+                flm::d1_aie2::AttnMask m{};
+                m.n = (int)v.n;
+                m.has_set = true;
+                m.ng = 0;
+                m.e[0] = (int)v.n;
+                for (uint32_t c = 0; c < 4; c++) {
+                    const size_t qo_el = v.q0 + (size_t)c * v.Lq * 2048;
+                    const size_t kve = v.kv0 + (size_t)c * 2 * v.Lp * 512;
+                    aie2->attention(oh + qo_el, qh + qo_el, &VKV[kve], &VKV[kve + (size_t)v.Lp * 512],
+                                    (int)v.Lq, (int)v.Lp, m);
+                }
+            }
+            return sub;
+        }
 #if !defined(FLM_USE_HRX)
         std::vector<d1_launch::hop> hops(1);
         hops[0].to = "mmq_then_attn";
@@ -1070,7 +1161,7 @@ struct d1_lfm2::Impl {
 
     /// a stream's attention output (per head its call's slot), packed as the o matmul's x
     void vis_o_host(const vis_stream& s, const std::vector<vis_img>& V, int nt) {
-        vo.sync_range_from_device_exact(s.q0 * 2, s.q_n * 2);
+        sync_from_dev_exact(vo, s.q0 * 2, s.q_n * 2);
         const uint16_t* oh = u16p(vo.data());
         #pragma omp parallel for num_threads(nt) schedule(static)
         for (int g = 0; g < (int)s.rows / 8; g++) {
@@ -1166,8 +1257,8 @@ struct d1_lfm2::Impl {
         }
         const uint32_t Rp = R;
         vis_grow(Rp, Tp);
-        if (q_el > v_qcap) { v_qcap = q_el; vq = bo_maker.create_bo_buffer<bf16>(q_el); vo = bo_maker.create_bo_buffer<bf16>(q_el); }
-        if (kv_el > v_kvcap) { v_kvcap = kv_el; vkvp = bo_maker.create_bo_buffer<uint8_t>(kv_el * 9 / 8); }
+        if (q_el > v_qcap) { v_qcap = q_el; vq = alloc_buf<bf16>(q_el); vo = alloc_buf<bf16>(q_el); }
+        if (kv_el > v_kvcap) { v_kvcap = kv_el; vkvp = alloc_buf<uint8_t>(kv_el * 9 / 8); }
         if (VKV.size() < kv_el) VKV.resize(kv_el);
         // the padding (dims 72..127, q slots past the crop) stays zero over the layers
         std::memset(vq.data(), 0, q_el * 2);
@@ -1193,7 +1284,7 @@ struct d1_lfm2::Impl {
         for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
             const uint32_t rows = std::min(CHUNK, Rp - c0);
             vmm(V_PATCH, rows, VPATCH, y_o, vxp, d1_acc16::x_bytes(c0, VPATCH), vw_patch);
-            y_o.sync_range_from_device_exact(0, (size_t)rows * VCO * 2);
+            sync_from_dev_exact(y_o, 0, (size_t)rows * VCO * 2);
             const uint16_t* y = u16p(y_o.data());
             #pragma omp parallel for num_threads(nt) schedule(static)
             for (int i = 0; i < (int)rows; i++) {
@@ -1272,7 +1363,7 @@ struct d1_lfm2::Impl {
         for (uint32_t c0 = 0; c0 < Tp; c0 += CHUNK) {
             const uint32_t rows = std::min(CHUNK, Tp - c0);
             vmm(V_P1, rows, VMERGED, y_o, vxp, d1_acc16::x_bytes(c0, VMERGED), vw_p1);
-            y_o.sync_range_from_device_exact(0, (size_t)rows * VPROJ * 2);
+            sync_from_dev_exact(y_o, 0, (size_t)rows * VPROJ * 2);
             T.tick("v_mm_p1");
             const uint16_t* y = u16p(y_o.data());
             #pragma omp parallel for num_threads(nt) schedule(static)
@@ -1286,7 +1377,7 @@ struct d1_lfm2::Impl {
             }
             T.tick("v_gelu");
             vmm(V_P2, rows, VPROJ, y_o, vxf, 0, vw_p2);
-            y_o.sync_range_from_device_exact(0, (size_t)rows * D * 2);
+            sync_from_dev_exact(y_o, 0, (size_t)rows * D * 2);
             const uint16_t* y2 = u16p(y_o.data());
             for (size_t b = 0; b < V.size(); b++) {
                 const uint32_t t0 = V[b].t0, tn = V[b].n / 4;

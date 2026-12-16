@@ -19,6 +19,7 @@
 #include "AutoDecisionModel/decision_image.hpp"
 #include "decision/d3_contract.hpp"                    // smart_resize
 #include "models/d1/flm/aie2p/d1_npu.hpp"
+#include "utils/npu_platform.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "tokenizer/tokenizer.hpp"
 #include "utils/utils.hpp"
@@ -103,7 +104,8 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     config_ = std::make_unique<LM_Config>();
     config_->from_pretrained(model_path);
     if (!xclbin_folder.empty()) config_->model_name = xclbin_folder;   // the engine looks its xclbins up under model_name
-    npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, npu_device_inst_, enable_preemption);
+    const npu_device dev = utils::is_aie2_host() ? npu_device::device_npu1 : npu_device::device_npu2;
+    npu_ = std::make_unique<npu_xclbin_manager>(dev, npu_device_inst_, enable_preemption);
     engine_ = std::make_unique<d1_npu>(*config_, npu_.get(), MAX_INPUT_TOKENS);
     {
         Q4NX q4nx(model_path);

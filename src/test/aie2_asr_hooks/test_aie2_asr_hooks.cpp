@@ -24,6 +24,7 @@
 #include "qwen3_6_moe_npu_aie2.hpp"
 #include "qwen4_moe_npu_aie2.hpp"
 #include "gpt_oss_npu_aie2.hpp"
+#include "d1_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1997,6 +1998,134 @@ void test_gpt_oss_q41_mxfp4_and_swiglu_scalar() {
     check_true(std::fabs(sw_neg_u - sw_neg_w) < 1e-4f, "gpt_oss swiglu up lower clamp");
 }
 
+void test_d1_bfp16_w16_q4k_and_attn_masks_scalar() {
+    using namespace flm::d1_aie2;
+
+    // 1. BFP16 block scale edge cases (zero < 6, subnormal == 6, normal >= 7) and round-trip unpack.
+    check_true(bfp16_scale(0) == 0.0f && bfp16_scale(5) == 0.0f, "d1 bfp16_scale < 6 is zero");
+    check_true(bfp16_scale(6) > 0.0f && bfp16_scale(6) == std::bit_cast<float>(0x00400000U),
+               "d1 bfp16_scale == 6 is exact 2^-127 subnormal");
+    check_true(bfp16_scale(133) == 1.0f, "d1 bfp16_scale(133) == 1.0");
+    {
+        uint8_t blk[9] = {127, 64, static_cast<uint8_t>(-32), 0, 96, 16, static_cast<uint8_t>(-64), 127, static_cast<uint8_t>(-128)};
+        float vals[8];
+        unpack_bfp16_block8(blk, vals);
+        check_true(std::fabs(vals[0] - 1.0f) < 1e-6f, "d1 bfp16 unpack +1.0");
+        check_true(std::fabs(vals[1] - (-0.5f)) < 1e-6f, "d1 bfp16 unpack -0.5");
+        check_true(std::fabs(vals[3] - 1.5f) < 1e-6f, "d1 bfp16 unpack +1.5");
+        check_true(std::fabs(vals[7] - (-2.0f)) < 1e-6f, "d1 bfp16 unpack -2.0");
+    }
+
+    // 2. BFP16 x unpack (pack_group inverse) + w16 plain/GLU/bias unpack.
+    constexpr uint32_t Din = 256, Dout = 128;
+    std::vector<uint8_t> x_packed(8 * (Din / 8) * kBfpTileBytes, 0);
+    {
+        // Row r=5, col group kt=3 (cols 24..31): exponent 133 (scale 1.0), mantissa 7 at c=2 -> col 26 = 7.0f
+        uint8_t* blk = x_packed.data() + 3 * kBfpTileBytes + 5 * 9;
+        blk[0] = 133;
+        blk[1 + 2] = 7;
+    }
+    std::vector<uint16_t> x_out(8 * Din, 0xFFFF);
+    unpack_x_bfp16_rows_bf16(x_packed.data(), 8, Din, x_out.data());
+    check_true(x_out[5 * Din + 26] == f32_to_bf16(7.0f), "d1 unpack_x_bfp16_rows_bf16 exact value");
+    check_true(x_out[5 * Din + 25] == 0, "d1 unpack_x_bfp16_rows_bf16 zero lane");
+
+    // w16 plain + bias extraction: place row 77 (p=0, b=2, j=1, r=5), col 147 (s=0, kh=1, kt=2, c=3) = -3.5f
+    std::vector<uint8_t> w16(static_cast<size_t>(Dout / 128) * (Din / 256) * 2 * kW16HalfBytes, 0);
+    {
+        uint8_t* h = w16.data() + 1 * kW16HalfBytes;  // p=0, s=0, kh=1
+        uint8_t* blk = h + (2 * 16 + 2) * 4 * kBfpTileBytes + 1 * kBfpTileBytes + 5 * 9;
+        blk[0] = 132;  // scale = 0.5
+        blk[1 + 3] = static_cast<uint8_t>(-7);  // -3.5f
+        // Bias at s=0, kh=0 for row 77
+        uint16_t* bh = reinterpret_cast<uint16_t*>(w16.data() + 4 * 16 * 4 * kBfpTileBytes);
+        bh[77] = f32_to_bf16(1.25f);
+    }
+    std::vector<uint16_t> w_sub(4 * 16, 0xFFFF);
+    unpack_w16_submatrix_bf16(w16.data(), Din, w_sub.data(), 16, 76, 140, 4, 16, 0);
+    check_true(w_sub[1 * 16 + 7] == f32_to_bf16(-3.5f), "d1 unpack_w16_submatrix_bf16 plain");
+    std::vector<float> bias(Dout, 0.0f);
+    check_true(extract_w16_bias_f32(w16.data(), Din, Dout, bias.data()), "d1 extract_w16_bias_f32 nonzero");
+    check_true(std::fabs(bias[77] - 1.25f) < 1e-6f, "d1 extract_w16_bias_f32 value");
+
+    // Verify w16_glu_packed_row is exact inverse of d1_acc16::glu_row over 0..1023
+    for (uint32_t ch = 0; ch < 1024; ++ch) {
+        for (int g = 0; g < 2; ++g) {
+            const uint32_t pr = w16_glu_packed_row(ch, g == 1);
+            const uint32_t grp = pr / 128U, s = grp / 8U, c = grp % 8U, i = pr % 128U;
+            check_true((i >= 64U) == (g == 1) && (512U * s + 64U * c + (i % 64U)) == ch,
+                       "d1 w16_glu_packed_row inverse");
+        }
+    }
+
+    // 3. Q4_K reordered plain + GLU up/gate dequant.
+    constexpr uint32_t QN = 1024, QK = 256;
+    std::vector<uint8_t> w_q4k((QN / 32) * (QK / 256) * kQ4kBlockBytes, 0);
+    {
+        // Place gate channel 7 (raw_row = 512 + 7 = 519 => rb=16, r=7), col 13: q=5, s8=2, S=0.5, m8=1, negM=-1.0 => 4.0f
+        const uint32_t raw_row = q4k_glu_raw_row(7, true);
+        check_true(raw_row == 519U, "d1 q4k_glu_raw_row gate channel 7");
+        uint8_t* blk = w_q4k.data() + q4k_reordered_block_offset(static_cast<int>(raw_row / 32), 0, 1);
+        const int r = static_cast<int>(raw_row % 32);
+        blk[0 * 32 + r] = 2;
+        blk[256 + 0 * 32 + r] = 1;
+        const uint16_t S = f32_to_bf16(0.5f);
+        const uint16_t M = f32_to_bf16(-1.0f);
+        std::memcpy(blk + 4608 + r * 2, &S, 2);
+        std::memcpy(blk + 4672 + r * 2, &M, 2);
+        blk[512 + 13 * 16 + (r >> 1)] = static_cast<uint8_t>(5U << ((r & 1) << 2));
+    }
+    std::vector<uint16_t> q_sub(4 * 8, 0xFFFF);
+    dequant_q4k_reordered_submatrix_bf16(w_q4k.data(), QK, q_sub.data(), 8, 6, 10, 4, 8, 2);
+    check_true(q_sub[1 * 8 + 3] == f32_to_bf16(4.0f), "d1 dequant_q4k_reordered_submatrix_bf16 GLU gate");
+
+    // 4. Attention mask predicates across all 4 modes + scalar attention sanity.
+    {
+        AttnMask swa{};
+        swa.n = 6; swa.sliding = true; swa.window = 3;
+        check_true(d1_attn_allows(4, 2, swa) && d1_attn_allows(4, 4, swa) && !d1_attn_allows(4, 1, swa) && !d1_attn_allows(4, 5, swa),
+                   "d1 sliding window mask");
+
+        AttnMask bidir{};
+        bidir.n = 5; bidir.has_set = true; bidir.ng = 0; bidir.e[0] = 5;
+        check_true(d1_attn_allows(0, 4, bidir) && d1_attn_allows(7, 4, bidir) && !d1_attn_allows(0, 5, bidir),
+                   "d1 vision bidirectional mask");
+
+        // Set mask: state [0,2), q1 [2,4), q2 [4,6)
+        AttnMask setm{};
+        setm.n = 6; setm.has_set = true; setm.tree = false; setm.ng = 2;
+        setm.e[0] = 2; setm.e[1] = 4; setm.e[2] = 6;
+        check_true(d1_attn_allows(0, 5, setm) && d1_attn_allows(2, 1, setm) && d1_attn_allows(2, 3, setm) &&
+                   !d1_attn_allows(2, 4, setm) && !d1_attn_allows(4, 2, setm) && d1_attn_allows(4, 5, setm),
+                   "d1 set mask semantics");
+
+        // Tree mask: causal trunk [0,2), causal branches q1 [2,4), q2 [4,6)
+        AttnMask treem = setm;
+        treem.tree = true;
+        check_true(d1_attn_allows(0, 0, treem) && !d1_attn_allows(0, 1, treem) &&
+                   d1_attn_allows(2, 1, treem) && !d1_attn_allows(2, 3, treem) &&
+                   d1_attn_allows(3, 2, treem) && d1_attn_allows(5, 1, treem) &&
+                   !d1_attn_allows(5, 3, treem) && d1_attn_allows(5, 4, treem),
+                   "d1 tree mask semantics");
+
+        // Scalar attention output check with tree mask: query 4 (branch 2 start) sees trunk [0,1] + self 4, NOT branch 1 [2,3].
+        std::vector<uint16_t> q(6 * 16 * 128, 0), k(6 * 4 * 128, 0), v(6 * 4 * 128, 0), o(6 * 16 * 128, 0xFFFF);
+        // Set huge K[3] (branch 1, masked out for q=4) with V[3]=99.0, and uniform K[0,1,4]=0 with V[0]=1, V[1]=2, V[4]=3 -> avg = 2.0f
+        k[3 * 4 * 128 + 0] = f32_to_bf16(100.0f);
+        q[4 * 16 * 128 + 0] = f32_to_bf16(1.0f);
+        v[0 * 4 * 128 + 0] = f32_to_bf16(1.0f);
+        v[1 * 4 * 128 + 0] = f32_to_bf16(2.0f);
+        v[3 * 4 * 128 + 0] = f32_to_bf16(99.0f);
+        v[4 * 4 * 128 + 0] = f32_to_bf16(3.0f);
+        d1_attention_scalar(o.data(), q.data(), k.data(), v.data(), 6, 6, treem);
+        check_true(std::fabs(bf16_to_f32(o[4 * 16 * 128 + 0]) - 2.0f) < 1e-2f, "d1 tree attention masks sibling branch");
+    }
+
+    // 5. Tanh-GELU check (SigLIP2 V_FC1).
+    check_true(std::fabs(gelu_tanh_f32(0.0f)) < 1e-6f, "d1 gelu_tanh(0) == 0");
+    check_true(std::fabs(gelu_tanh_f32(1.0f) - 0.841192f) < 1e-4f, "d1 gelu_tanh(1.0)");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -2072,6 +2201,7 @@ int main() {
     test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar();
     test_qwen4_moe_qmat_and_vision_tile_scalar();
     test_gpt_oss_q41_mxfp4_and_swiglu_scalar();
+    test_d1_bfp16_w16_q4k_and_attn_masks_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

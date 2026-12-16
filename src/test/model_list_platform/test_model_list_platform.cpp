@@ -1002,6 +1002,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "minicpm-v-4.7-q80:1b",
         "minicpm-v-4.7-moe:35b-a3b",
         "d1-omni:600m",
+        "d1-omni:2b",
+        "d1:2b",
+        "d1:3b",
         "d3:edge",
         "d3:lite",
         "d3:nano",
@@ -1054,6 +1057,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     }
     TEST_REQUIRE(actual_qualified_tags == expected_aie2_tags);
     TEST_REQUIRE(models.is_model_supported("d1-omni:600m"));
+    TEST_REQUIRE(models.is_model_supported("d1-omni:2b"));
+    TEST_REQUIRE(models.is_model_supported("d1:2b"));
+    TEST_REQUIRE(models.is_model_supported("d1:3b"));
     TEST_REQUIRE(models.is_model_supported("d3:edge"));
     TEST_REQUIRE(models.is_model_supported("d3:lite"));
     TEST_REQUIRE(models.is_model_supported("d3:turbo"));
@@ -1078,9 +1084,6 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(!models.is_model_supported("qwen3.5-dflash2:4b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3vl-flash:4b"));
     TEST_REQUIRE(!models.is_model_supported("gemma4-it-flash:e4b"));
-    TEST_REQUIRE(!models.is_model_supported("d1-omni:2b"));
-    TEST_REQUIRE(!models.is_model_supported("d1:2b"));
-    TEST_REQUIRE(!models.is_model_supported("d1:3b"));
 }
 
 void test_aie2_overlay_manifests_and_edge_cases() {

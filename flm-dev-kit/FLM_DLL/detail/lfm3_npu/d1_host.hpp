@@ -104,9 +104,9 @@ inline void load_bf16(SafeTensors& st, buffer<bf16>& b, const std::string& name,
 /// converter run with --weights bfp16) as they are, else fill(dst) packs the BF16 weights here
 template <typename F>
 void load_w16(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout,
-              const std::string& key, F&& fill) {
+              const std::string& key, F&& fill, bool is_aie2 = false) {
     const size_t n = d1_acc16::w16_bytes(Din, Dout);
-    dst = bo_maker.create_bo_buffer<uint8_t>(n);
+    dst = is_aie2 ? buffer<uint8_t>(n) : bo_maker.create_bo_buffer<uint8_t>(n);
     if (st.has_tensor(key)) {
         const tensor_metadata m = st.get_tensor_metadata(key);
         if (m.dtype != "U8" || m.byte_size != n)
@@ -116,7 +116,7 @@ void load_w16(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t
     } else {
         fill(dst);
     }
-    dst.sync_to_device();
+    if (!is_aie2) dst.sync_to_device();
 }
 
 inline std::vector<float> to_f32(const buffer<bf16>& b) {
