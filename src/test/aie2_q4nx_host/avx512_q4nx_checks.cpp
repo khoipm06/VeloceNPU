@@ -580,26 +580,44 @@ int run_aie2_q4nx_avx512_tests() {
         bg_got = gate_v;
         bias_gelu_tanh_bf16(bg_got.data(), bias_v.data(), static_cast<int>(n_act));
 
+        auto signed_bf16_ulp = [](uint16_t a, uint16_t b) -> int {
+            auto to_ord = [](uint16_t h) -> int {
+                return (h & 0x8000u) ? -static_cast<int>(h & 0x7FFFu) : static_cast<int>(h);
+            };
+            return std::abs(to_ord(a) - to_ord(b));
+        };
+        auto silu_fp64 = [](double x) -> double {
+            if (x <= -88.0) return 0.0;
+            if (x >= 88.0) return x;
+            return x / (1.0 + std::exp(-x));
+        };
+        auto gelu_fp64 = [](double x) -> double {
+            if (x <= -10.0) return 0.0;
+            if (x >= 10.0) return x;
+            constexpr double kSqrt2OverPi = 0.7978845608028654;
+            const double inner = kSqrt2OverPi * (x + 0.044715 * x * x * x);
+            return x / (1.0 + std::exp(-2.0 * inner));
+        };
+
         bool bf16_act_ok = true;
         for (size_t i = 0; i < n_act; ++i) {
-            const float gf = bf2f(gate_v[i]);
-            const float uf = bf2f(up_v[i]);
-            const uint16_t sw_ref = f2bf(bf2f(f2bf(siluf(gf))) * uf);
-            const uint16_t ge_ref = f2bf(bf2f(f2bf(gelu_tanh_f32(gf))) * uf);
-            const uint16_t si_ref = f2bf(siluf(gf));
-            const uint16_t bg_ref = f2bf(gelu_tanh_f32(gf + bf2f(bias_v[i])));
-            auto ulp_diff = [](uint16_t a, uint16_t b) -> int {
-                if (a == b) return 0;
-                if (bf2f(a) == 0.0f && bf2f(b) == 0.0f) return 0;
-                return std::abs(static_cast<int>(a) - static_cast<int>(b));
-            };
-            if (ulp_diff(sw_got[i], sw_ref) > 1 || ulp_diff(ge_got[i], ge_ref) > 1 ||
-                ulp_diff(si_got[i], si_ref) > 1 || ulp_diff(bg_got[i], bg_ref) > 1) {
+            const double gf = static_cast<double>(bf2f(gate_v[i]));
+            const double uf = static_cast<double>(bf2f(up_v[i]));
+            const double bf = static_cast<double>(bf2f(bias_v[i]));
+            const uint16_t si_ref = f2bf(static_cast<float>(silu_fp64(gf)));
+            const uint16_t bg_ref = f2bf(static_cast<float>(gelu_fp64(gf + bf)));
+            const uint16_t sw_ref = f2bf(static_cast<float>(static_cast<double>(bf2f(si_ref)) * uf));
+            const uint16_t ge_ref = f2bf(static_cast<float>(static_cast<double>(bf2f(f2bf(static_cast<float>(gelu_fp64(gf))))) * uf));
+            // Single-rounded BF16 activations stay within <=1 ULP of FP64 exact; double-rounded
+            // SwiGLU/GeGLU (`bf16(bf16(act(g)) * u)`) can shift by <=2 BF16 ULPs when `act(g)`
+            // sits within 1 FP32 ULP of an exact BF16 halfway tie (e.g. silu(5.9375) = 5.9218744 vs 5.921875).
+            if (signed_bf16_ulp(si_got[i], si_ref) > 1 || signed_bf16_ulp(bg_got[i], bg_ref) > 1 ||
+                signed_bf16_ulp(sw_got[i], sw_ref) > 2 || signed_bf16_ulp(ge_got[i], ge_ref) > 2) {
                 bf16_act_ok = false;
                 break;
             }
         }
-        check_true(bf16_act_ok, "swiglu_bf16/geglu_bf16/silu_inplace_bf16/bias_gelu_tanh_bf16 <= 1 BF16 ULP across 20013 elements");
+        check_true(bf16_act_ok, "swiglu_bf16/geglu_bf16 (<=2 ULP) and silu_inplace/bias_gelu_tanh (<=1 ULP) vs FP64");
     }
 
     // Verify bf16_dot_bf16_f32 and AVX-512 BF16 dense_bf16_matmul across odd & aligned dims with strided canaries.

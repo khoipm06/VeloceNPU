@@ -34,6 +34,10 @@
 #include <immintrin.h>
 #endif
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 #if !defined(_WIN32) && !defined(FLM_USE_HRX) && !defined(FLM_AIE2_CPU_ONLY)
 #define FLM_AIE2_HAS_XRT 1
 #include <xrt/xrt_bo.h>
@@ -524,6 +528,10 @@ public:
         }
 
         if (needs_k_accum) {
+#if defined(_OPENMP)
+            const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+            #pragma omp parallel for if(static_cast<size_t>(M) * static_cast<size_t>(N) >= 65536) num_threads(nthr) schedule(static)
+#endif
             for (int r = 0; r < M; ++r) {
                 convert_fp32_to_bf16_row(Y + static_cast<size_t>(r) * ldy,
                                          accum_buf_.data() + static_cast<size_t>(r) * N, N);
@@ -592,16 +600,18 @@ public:
     }
 
 private:
+    static constexpr int kAPoolSlots = 8;
+
     struct OverlayRuntime {
         OverlayShape shape;
         xrt::hw_context hw_ctx;
         xrt::kernel kernel;
         xrt::bo instr_bo;
         uint32_t ninstr = 0;
-        xrt::bo a_bo[2];
+        xrt::bo a_bo[kAPoolSlots];
         xrt::bo b_bo[2];
         xrt::bo c_bo[2];
-        uint16_t* a_map[2] = {nullptr, nullptr};
+        uint16_t* a_map[kAPoolSlots] = {};
         uint16_t* b_map[2] = {nullptr, nullptr};
         float* c_map[2] = {nullptr, nullptr};
         xrt::run run[2];
@@ -641,17 +651,20 @@ private:
         const size_t b_bytes = static_cast<size_t>(rt.shape.N) * rt.shape.K * sizeof(uint16_t);
         const size_t c_bytes = static_cast<size_t>(rt.shape.M) * rt.shape.N * sizeof(float);
 
+        for (int as = 0; as < kAPoolSlots; ++as) {
+            rt.a_bo[as] = xrt::bo(*device_, a_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(3));
+            rt.a_map[as] = rt.a_bo[as].map<uint16_t*>();
+            std::memset(rt.a_map[as], 0, a_bytes);
+            rt.a_bo[as].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
+
         for (int s = 0; s < 2; ++s) {
-            rt.a_bo[s] = xrt::bo(*device_, a_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(3));
             rt.b_bo[s] = xrt::bo(*device_, b_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(4));
             rt.c_bo[s] = xrt::bo(*device_, c_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(5));
-            rt.a_map[s] = rt.a_bo[s].map<uint16_t*>();
             rt.b_map[s] = rt.b_bo[s].map<uint16_t*>();
             rt.c_map[s] = rt.c_bo[s].map<float*>();
-            std::memset(rt.a_map[s], 0, a_bytes);
             std::memset(rt.b_map[s], 0, b_bytes);
             std::memset(rt.c_map[s], 0, c_bytes);
-            rt.a_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             rt.b_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             rt.c_bo[s].sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
@@ -669,10 +682,11 @@ private:
     }
 
     struct SlotCache {
-        int a_m0[2] = {-1, -1};
-        int a_mv[2] = {-1, -1};
-        int a_k0[2] = {-1, -1};
-        int a_kv[2] = {-1, -1};
+        int a_m0[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int a_mv[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int a_k0[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int a_kv[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int a_next_evict = 0;
         int b_k0[2] = {-1, -1};
         int b_kv[2] = {-1, -1};
         int b_n0[2] = {-1, -1};
@@ -691,7 +705,7 @@ private:
         const auto t0 = std::chrono::steady_clock::now();
 
         int target_a = -1;
-        for (int as = 0; as < 2; ++as) {
+        for (int as = 0; as < kAPoolSlots; ++as) {
             if (cache.a_m0[as] == job.m0 && cache.a_mv[as] == job.m_valid &&
                 cache.a_k0[as] == job.k0 && cache.a_kv[as] == job.k_valid) {
                 target_a = as;
@@ -699,7 +713,11 @@ private:
             }
         }
         if (target_a < 0) {
-            target_a = (in_flight_a == 0) ? 1 : 0;
+            target_a = cache.a_next_evict;
+            if (target_a == in_flight_a) {
+                target_a = (target_a + 1) % kAPoolSlots;
+            }
+            cache.a_next_evict = (target_a + 1) % kAPoolSlots;
             uint16_t* a_dst = rt.a_map[target_a];
             for (int r = 0; r < job.m_valid; ++r) {
                 uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
@@ -829,17 +847,27 @@ private:
                 cur_b = next_b;
             }
 
-            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-            const float* c_src = rt.c_map[cur];
             const TileJob& job = jobs[idx];
+            const size_t valid_c_bytes =
+                static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_len) * sizeof(float);
+            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE, valid_c_bytes, 0);
+            const float* c_src = rt.c_map[cur];
 
             if (needs_k_accum) {
+#if defined(_OPENMP)
+                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
+#endif
                 for (int r = 0; r < job.m_valid; ++r) {
                     accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                    c_src + static_cast<size_t>(r) * job.n_len,
                                    job.n_valid);
                 }
             } else {
+#if defined(_OPENMP)
+                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
+#endif
                 for (int r = 0; r < job.m_valid; ++r) {
                     convert_fp32_to_bf16_row(Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
                                              c_src + static_cast<size_t>(r) * job.n_len,
