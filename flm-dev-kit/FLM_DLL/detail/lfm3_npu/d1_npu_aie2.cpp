@@ -299,15 +299,19 @@ void Aie2Bridge::attention(uint16_t* o,
     const int active_q = (mask.has_set && mask.ng == 0) ? Lq : std::min(Lq, mask.n);
     const int nt = flm::q4nx::host_threads();
 
-    #pragma omp parallel for num_threads(nt) schedule(static)
-    for (int qi = 0; qi < Lq; ++qi) {
-        uint16_t* orow = o + static_cast<size_t>(qi) * kHeads * kDH;
-        if (qi >= active_q) {
-            std::memset(orow, 0, static_cast<size_t>(kHeads * kDH) * sizeof(uint16_t));
-            continue;
-        }
-        const uint16_t* qrow = q + static_cast<size_t>(qi) * kHeads * kDH;
-        std::vector<float> scores(static_cast<size_t>(std::max(1, active_k)));
+    #pragma omp parallel num_threads(nt)
+    {
+        static thread_local std::vector<float> scores;
+        const size_t need_scores = static_cast<size_t>(std::max(1, active_k));
+        if (scores.size() < need_scores) scores.resize(need_scores);
+        #pragma omp for schedule(static)
+        for (int qi = 0; qi < Lq; ++qi) {
+            uint16_t* orow = o + static_cast<size_t>(qi) * kHeads * kDH;
+            if (qi >= active_q) {
+                std::memset(orow, 0, static_cast<size_t>(kHeads * kDH) * sizeof(uint16_t));
+                continue;
+            }
+            const uint16_t* qrow = q + static_cast<size_t>(qi) * kHeads * kDH;
 
         for (int h = 0; h < kHeads; ++h) {
             const int kv_h = h / kGroup;
@@ -364,6 +368,7 @@ void Aie2Bridge::attention(uint16_t* o,
             for (int i = 0; i < 8; ++i) {
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + i * 16), f32_to_bf16_rne_512(acc[i]));
             }
+        }
         }
     }
 }

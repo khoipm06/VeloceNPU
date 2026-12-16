@@ -365,14 +365,10 @@ void q80_matvec_bf16(bf16* y, const bf16* x, const uint8_t* blocks, int K, int N
 }
 
 void swiglu_bf16(bf16* dst, const bf16* gate, const bf16* up, size_t count) {
-    const int nt = host_threads();
-#pragma omp parallel for num_threads(nt) schedule(static) if (count >= 8192)
-    for (int64_t i = 0; i < static_cast<int64_t>(count); ++i) {
-        const float g = static_cast<float>(gate[i]);
-        const float u = static_cast<float>(up[i]);
-        const float silu = g / (1.0f + std::exp(-g));
-        dst[i] = static_cast<bf16>(silu * u);
-    }
+    flm::q4nx::swiglu_bf16(reinterpret_cast<uint16_t*>(dst),
+                           reinterpret_cast<const uint16_t*>(gate),
+                           reinterpret_cast<const uint16_t*>(up),
+                           count);
 }
 
 double cosine_bf16(const bf16* a, const bf16* b, size_t n) {

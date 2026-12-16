@@ -75,18 +75,8 @@ inline float silu_f32(float x) {
     return x / (1.0f + std::exp(-x));
 }
 
-inline float gelu_tanh_f32(float x) {
-    constexpr float kSqrt2OverPi = 0.79788456080286535588f;
-    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
-}
-
 void silu_inplace_bf16(uint16_t* p, size_t n) {
-    const int threads = flm::q4nx::host_threads();
-    #pragma omp parallel for num_threads(threads) schedule(static) if (n >= 8192)
-    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-        const float v = flm::q4nx::bf2f(p[i]);
-        p[i] = flm::q4nx::f2bf(v / (1.0f + std::exp(-v)));
-    }
+    flm::q4nx::silu_inplace_bf16(p, n);
 }
 
 void rms_norm_rows_bf16(uint16_t* y, const uint16_t* x, const uint16_t* w, int D, int L, float eps = 1e-6f) {
@@ -706,10 +696,10 @@ void apply_vision_bias_gelu(uint16_t* y, const uint16_t* bias, int M, int N_pad,
     #pragma omp parallel for num_threads(threads) schedule(static) if (M >= 4)
     for (int m = 0; m < M; ++m) {
         uint16_t* row = y + static_cast<size_t>(m) * N_pad;
-        for (int n = 0; n < N_real; ++n) {
-            float v = flm::q4nx::bf2f(row[n]) + flm::q4nx::bf2f(bias[n]);
-            if (do_gelu) v = gelu_tanh_f32(v);
-            row[n] = flm::q4nx::f2bf(v);
+        if (do_gelu) {
+            flm::q4nx::bias_gelu_tanh_bf16(row, bias, N_real);
+        } else {
+            flm::q4nx::residual_add(row, bias, static_cast<size_t>(N_real));
         }
         if (N_pad > N_real) {
             std::memset(row + N_real, 0, static_cast<size_t>(N_pad - N_real) * sizeof(uint16_t));

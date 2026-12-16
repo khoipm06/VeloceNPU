@@ -118,15 +118,13 @@ void vision_linear(flm::q4nx::Aie2LinearRunner* runner,
         flm::gemma_aie2::unpack_vision_blocked_bf16_tile(w_blocked, K, w_dense.data(), K, 0, 0, N, K);
         dense_bf16_matmul(dst, N, w_dense.data(), K, src, K, M, K, N);
     }
-    if (bias) {
-        add_bias_rows_bf16(dst, N, bias, M, N);
-    }
     if (apply_gelu) {
-        const size_t total = static_cast<size_t>(M) * N;
-        #pragma omp parallel for num_threads(host_threads()) schedule(static)
-        for (int64_t i = 0; i < static_cast<int64_t>(total); ++i) {
-            dst[i] = f2bf(gelu_tanh_f32(bf2f(dst[i])));
+        #pragma omp parallel for if(static_cast<size_t>(M) * N >= 16384) num_threads(host_threads()) schedule(static)
+        for (int m = 0; m < M; ++m) {
+            bias_gelu_tanh_bf16(dst + static_cast<size_t>(m) * N, bias, N);
         }
+    } else if (bias) {
+        add_bias_rows_bf16(dst, N, bias, M, N);
     }
     if (valid_cols < N) {
         const size_t tail = static_cast<size_t>(N - valid_cols) * sizeof(uint16_t);

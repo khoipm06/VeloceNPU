@@ -15,6 +15,7 @@
 #endif
 
 #include "modules/aie2_gemm.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 namespace {
@@ -282,40 +283,27 @@ void Aie2Bridge::vision_mha(void* out_bf16,
     for (const auto& g : grid_thw) {
         const int n = g[0] * g[1] * g[2];
         if (n <= 0) continue;
-#pragma omp parallel for collapse(2) schedule(dynamic)
-        for (int h = 0; h < num_heads; ++h) {
-            for (int qi = 0; qi < n; ++qi) {
-                const uint16_t* qp = qkv + static_cast<size_t>(row0 + qi) * qkv_stride + h * head_dim;
-                std::vector<float> scores(static_cast<size_t>(n));
-                float max_s = -1.0e30f;
-                for (int ki = 0; ki < n; ++ki) {
-                    const uint16_t* kp = qkv + static_cast<size_t>(row0 + ki) * qkv_stride + H_real + h * head_dim;
-                    float dot = 0.0f;
-                    for (int d = 0; d < head_dim; ++d) {
-                        dot += bf16_to_f32_fast(qp[d]) * bf16_to_f32_fast(kp[d]);
-                    }
-                    const float s = dot * scale;
-                    scores[static_cast<size_t>(ki)] = s;
-                    if (s > max_s) max_s = s;
-                }
-                float sum_e = 0.0f;
-                for (int ki = 0; ki < n; ++ki) {
-                    const float e = std::exp(scores[static_cast<size_t>(ki)] - max_s);
-                    scores[static_cast<size_t>(ki)] = e;
-                    sum_e += e;
-                }
-                const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-                std::vector<float> acc(static_cast<size_t>(head_dim), 0.0f);
-                for (int ki = 0; ki < n; ++ki) {
-                    const float w = scores[static_cast<size_t>(ki)] * inv_sum;
-                    const uint16_t* vp = qkv + static_cast<size_t>(row0 + ki) * qkv_stride + 2 * H_real + h * head_dim;
-                    for (int d = 0; d < head_dim; ++d) {
-                        acc[static_cast<size_t>(d)] += w * bf16_to_f32_fast(vp[d]);
-                    }
-                }
-                uint16_t* op = out + static_cast<size_t>(row0 + qi) * out_stride + h * head_dim;
-                for (int d = 0; d < head_dim; ++d) {
-                    op[d] = f32_to_bf16_fast(acc[static_cast<size_t>(d)]);
+        #pragma omp parallel num_threads(flm::q4nx::host_threads())
+        {
+            static thread_local std::vector<float> scores;
+            static thread_local std::vector<float> acc;
+            if (scores.size() < static_cast<size_t>(n)) scores.resize(static_cast<size_t>(n));
+            if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
+            #pragma omp for collapse(2) schedule(dynamic, 8)
+            for (int h = 0; h < num_heads; ++h) {
+                for (int qi = 0; qi < n; ++qi) {
+                    const uint16_t* qp = qkv + static_cast<size_t>(row0 + qi) * qkv_stride + h * head_dim;
+                    const uint16_t* kp = qkv + static_cast<size_t>(row0) * qkv_stride + H_real + h * head_dim;
+                    const uint16_t* vp = qkv + static_cast<size_t>(row0) * qkv_stride + 2 * H_real + h * head_dim;
+                    float max_s = -3.4e38f;
+                    flm::q4nx::gqa_scores_strided_run(scores.data(), qp, kp, static_cast<size_t>(qkv_stride),
+                                                      n, static_cast<uint32_t>(head_dim), scale, max_s, true);
+                    flm::q4nx::gqa_softmax_inplace(scores.data(), n, max_s);
+                    std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
+                    flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), vp, static_cast<size_t>(qkv_stride),
+                                                       n, static_cast<uint32_t>(head_dim));
+                    flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(row0 + qi) * out_stride + h * head_dim,
+                                              acc.data(), static_cast<uint32_t>(head_dim));
                 }
             }
         }

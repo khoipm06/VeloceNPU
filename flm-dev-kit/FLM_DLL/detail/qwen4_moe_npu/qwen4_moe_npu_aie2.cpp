@@ -73,11 +73,6 @@ inline float silu_f32(float x) {
     return x / (1.0f + std::exp(-c));
 }
 
-inline float gelu_tanh_f32(float x) {
-    constexpr float kSqrt2OverPi = 0.79788456080286535588f;
-    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
-}
-
 void f32_to_bf16_rows(uint16_t* dst, const float* src, int rows, int cols) {
     const int threads = flm::q4nx::host_threads();
     #pragma omp parallel for num_threads(threads) schedule(static) if (rows >= 8)
@@ -112,9 +107,7 @@ void apply_vision_bias_gelu(uint16_t* y, const uint16_t* bias, int M, int N_pad,
     for (int m = 0; m < M; ++m) {
         uint16_t* row = y + static_cast<size_t>(m) * N_pad;
         if (do_gelu) {
-            for (int n = 0; n < N_real; ++n) {
-                row[n] = flm::q4nx::f2bf(gelu_tanh_f32(flm::q4nx::bf2f(row[n]) + flm::q4nx::bf2f(bias[n])));
-            }
+            flm::q4nx::bias_gelu_tanh_bf16(row, bias, N_real);
         } else {
             int n = 0;
             for (; n + 16 <= N_real; n += 16) {

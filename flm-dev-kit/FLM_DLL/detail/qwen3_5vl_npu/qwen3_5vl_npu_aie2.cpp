@@ -689,12 +689,25 @@ void causal_gqa_host(uint16_t* out,
 
 void attn_gate_mul_inplace(uint16_t* out, const uint16_t* g, size_t n) {
     const int threads = flm::q4nx::host_threads();
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t nvec = static_cast<int64_t>(n / 16);
+    #pragma omp parallel for num_threads(threads) schedule(static) if (n >= 16384)
+    for (int64_t v = 0; v < nvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        const __m512 gv = flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(g + i)));
+        const __m512 ov = flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(out + i)));
+        const __m512 sig = flm::q4nx::sigmoid_ps_avx512(gv);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), flm::q4nx::f2bf_512(_mm512_mul_ps(ov, sig)));
+    }
+    for (size_t i = static_cast<size_t>(nvec) * 16; i < n; ++i) {
+        out[i] = flm::q4nx::f2bf(flm::q4nx::bf2f(out[i]) * flm::q4nx::sigmoidf(flm::q4nx::bf2f(g[i])));
+    }
+#else
     #pragma omp parallel for num_threads(threads) schedule(static) if (n >= 8192)
     for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-        const float gv = flm::q4nx::bf2f(g[i]);
-        const float sig = 1.0f / (1.0f + std::exp(-gv));
-        out[i] = flm::q4nx::f2bf(flm::q4nx::bf2f(out[i]) * sig);
+        out[i] = flm::q4nx::f2bf(flm::q4nx::bf2f(out[i]) * flm::q4nx::sigmoidf(flm::q4nx::bf2f(g[i])));
     }
+#endif
 }
 
 void exp_glu_interleaved(uint16_t* hid, const uint16_t* upgate, int L, int intermediate_size, int slab) {
@@ -709,10 +722,17 @@ void exp_glu_interleaved(uint16_t* hid, const uint16_t* upgate, int L, int inter
             const uint16_t* up_s = src + static_cast<size_t>(s) * slice_stride;
             const uint16_t* gate_s = up_s + slab;
             uint16_t* out_s = dst + static_cast<size_t>(s) * slab;
-            for (int i = 0; i < slab; ++i) {
-                const float uv = flm::q4nx::bf2f(up_s[i]);
-                const float gv = flm::q4nx::bf2f(gate_s[i]);
-                out_s[i] = flm::q4nx::f2bf(uv * (gv / (1.0f + std::exp(-gv))));
+            int i = 0;
+#if FLM_Q4NX_HAS_AVX512
+            for (; i + 16 <= slab; i += 16) {
+                const __m512 uv = flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(up_s + i)));
+                const __m512 gv = flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(gate_s + i)));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_s + i),
+                                    flm::q4nx::f2bf_512(_mm512_mul_ps(uv, flm::q4nx::silu_ps_avx512(gv))));
+            }
+#endif
+            for (; i < slab; ++i) {
+                out_s[i] = flm::q4nx::f2bf(flm::q4nx::bf2f(up_s[i]) * flm::q4nx::siluf(flm::q4nx::bf2f(gate_s[i])));
             }
         }
     }
@@ -749,22 +769,17 @@ void vision_host_blocked_matmul(uint16_t* y,
 }
 
 void apply_vision_bias_gelu(uint16_t* data, const uint16_t* bias, int M, int N_pad, int N_real, bool do_gelu) {
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kGeluCoeff = 0.044715f;
     const int threads = flm::q4nx::host_threads();
     #pragma omp parallel for num_threads(threads) schedule(static) if (static_cast<int64_t>(M) * N_pad > 8192)
     for (int m = 0; m < M; ++m) {
         uint16_t* row = data + static_cast<size_t>(m) * N_pad;
-        for (int n = 0; n < N_real; ++n) {
-            float v = flm::q4nx::bf2f(row[n]) + (bias ? flm::q4nx::bf2f(bias[n]) : 0.0f);
-            if (do_gelu) {
-                const float inner = kSqrt2OverPi * (v + kGeluCoeff * v * v * v);
-                v = 0.5f * v * (1.0f + std::tanh(inner));
-            }
-            row[n] = flm::q4nx::f2bf(v);
+        if (do_gelu) {
+            flm::q4nx::bias_gelu_tanh_bf16(row, bias, N_real);
+        } else if (bias) {
+            flm::q4nx::residual_add(row, bias, static_cast<size_t>(N_real));
         }
-        for (int n = N_real; n < N_pad; ++n) {
-            row[n] = 0;
+        if (N_pad > N_real) {
+            std::memset(row + N_real, 0, static_cast<size_t>(N_pad - N_real) * sizeof(uint16_t));
         }
     }
 }

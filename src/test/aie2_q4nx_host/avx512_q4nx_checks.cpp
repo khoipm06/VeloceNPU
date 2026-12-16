@@ -539,6 +539,67 @@ int run_aie2_q4nx_avx512_tests() {
         if (out[0] != 1.0f) exp_ok = false;
         for (int i = 1; i < 16; ++i) if (out[i] != 0.0f) exp_ok = false;
         check_true(exp_ok, "exp_ps_avx512 matches FP64 std::exp (<2e-6 rel) and flushes underflow cleanly");
+
+        // Verify 16-wide sigmoid_ps_avx512, silu_ps_avx512, gelu_tanh_ps_avx512 + BF16 wrappers
+        // across extremes (<= -88, -10, 0, +10, >= +88), non-multiple-of-16 tails, and in-place aliasing.
+        alignas(64) const float edge_in[16] = {
+            -200.0f, -88.0f, -87.5f, -15.0f, -10.0f, -3.5f, -1.0f, -0.0f,
+            0.0f, 0.25f, 1.0f, 3.5f, 10.0f, 15.0f, 88.0f, 200.0f
+        };
+        alignas(64) float sig_out[16], silu_out[16], gelu_out[16];
+        _mm512_store_ps(sig_out, sigmoid_ps_avx512(_mm512_load_ps(edge_in)));
+        _mm512_store_ps(silu_out, silu_ps_avx512(_mm512_load_ps(edge_in)));
+        _mm512_store_ps(gelu_out, gelu_tanh_ps_avx512(_mm512_load_ps(edge_in)));
+        bool act_ok = true;
+        for (int i = 0; i < 16; ++i) {
+            const float x = edge_in[i];
+            const float r_sig  = sigmoidf(x);
+            const float r_silu = siluf(x);
+            const float r_gelu = gelu_tanh_f32(x);
+            if (!std::isfinite(sig_out[i]) || std::fabs(sig_out[i] - r_sig) > 2e-6f) act_ok = false;
+            if (!std::isfinite(silu_out[i]) || std::fabs(silu_out[i] - r_silu) > 2e-6f * (std::fabs(r_silu) + 1.0f)) act_ok = false;
+            if (!std::isfinite(gelu_out[i]) || std::fabs(gelu_out[i] - r_gelu) > 5e-6f * (std::fabs(r_gelu) + 1.0f)) act_ok = false;
+        }
+        check_true(act_ok, "sigmoid_ps/silu_ps/gelu_tanh_ps_avx512 match scalar across extremes");
+
+        const size_t n_act = 20013;  // crosses OpenMP threshold (>= 16384) with non-16 tail
+        std::vector<uint16_t> gate_v(n_act), up_v(n_act), bias_v(n_act);
+        std::vector<uint16_t> sw_got(n_act), ge_got(n_act), si_got(n_act), bg_got(n_act);
+        std::mt19937 act_rng(20261216);
+        std::uniform_real_distribution<float> act_dist(-14.0f, 14.0f);
+        for (size_t i = 0; i < n_act; ++i) {
+            gate_v[i] = f2bf(act_dist(act_rng));
+            up_v[i]   = f2bf(act_dist(act_rng));
+            bias_v[i] = f2bf(act_dist(act_rng) * 0.25f);
+        }
+        sw_got = gate_v;  // test in-place aliasing out == gate
+        swiglu_bf16(sw_got.data(), sw_got.data(), up_v.data(), n_act);
+        geglu_bf16(ge_got.data(), gate_v.data(), up_v.data(), n_act);
+        si_got = gate_v;
+        silu_inplace_bf16(si_got.data(), n_act);
+        bg_got = gate_v;
+        bias_gelu_tanh_bf16(bg_got.data(), bias_v.data(), static_cast<int>(n_act));
+
+        bool bf16_act_ok = true;
+        for (size_t i = 0; i < n_act; ++i) {
+            const float gf = bf2f(gate_v[i]);
+            const float uf = bf2f(up_v[i]);
+            const uint16_t sw_ref = f2bf(bf2f(f2bf(siluf(gf))) * uf);
+            const uint16_t ge_ref = f2bf(bf2f(f2bf(gelu_tanh_f32(gf))) * uf);
+            const uint16_t si_ref = f2bf(siluf(gf));
+            const uint16_t bg_ref = f2bf(gelu_tanh_f32(gf + bf2f(bias_v[i])));
+            auto ulp_diff = [](uint16_t a, uint16_t b) -> int {
+                if (a == b) return 0;
+                if (bf2f(a) == 0.0f && bf2f(b) == 0.0f) return 0;
+                return std::abs(static_cast<int>(a) - static_cast<int>(b));
+            };
+            if (ulp_diff(sw_got[i], sw_ref) > 1 || ulp_diff(ge_got[i], ge_ref) > 1 ||
+                ulp_diff(si_got[i], si_ref) > 1 || ulp_diff(bg_got[i], bg_ref) > 1) {
+                bf16_act_ok = false;
+                break;
+            }
+        }
+        check_true(bf16_act_ok, "swiglu_bf16/geglu_bf16/silu_inplace_bf16/bias_gelu_tanh_bf16 <= 1 BF16 ULP across 20013 elements");
     }
 
     // Verify bf16_dot_bf16_f32 and AVX-512 BF16 dense_bf16_matmul across odd & aligned dims with strided canaries.

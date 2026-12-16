@@ -134,10 +134,13 @@ void q41_host_matmul(uint16_t* y,
     const int threads  = flm::q4nx::host_threads();
 
     // Pre-convert x[L, K_pad] to FP32 once for clean FMA inner loops
-    std::vector<float> xf(static_cast<size_t>(L) * K_pad);
+    static thread_local std::vector<float> xf;
+    const size_t xf_need = static_cast<size_t>(L) * K_pad;
+    if (xf.size() < xf_need) xf.resize(xf_need);
+    float* const xf_ptr = xf.data();
     for (int l = 0; l < L; ++l) {
         const uint16_t* xr = x + static_cast<size_t>(l) * ldx;
-        float* xf_row      = xf.data() + static_cast<size_t>(l) * K_pad;
+        float* xf_row      = xf_ptr + static_cast<size_t>(l) * K_pad;
         int k = 0;
         for (; k + 16 <= K_pad; k += 16) {
             _mm512_storeu_ps(xf_row + k, load_bf16_as_f32_512(xr + k));
@@ -147,78 +150,84 @@ void q41_host_matmul(uint16_t* y,
 
     const __m128i mask_lo = _mm_set1_epi8(0x0F);
 
-    #pragma omp parallel for num_threads(threads) schedule(static)
-    for (int rb = 0; rb < row_blks; ++rb) {
-        const int n0 = rb * kQRows;
-        const int nr = std::min(kQRows, N_real - n0);
-        std::vector<float> acc(static_cast<size_t>(L) * kQRows, 0.0f);
-        if (bias) {
-            for (int l = 0; l < L; ++l) {
-                for (int r = 0; r < nr; ++r) {
-                    acc[static_cast<size_t>(l) * kQRows + r] = bf16_to_f32_scalar(bias[n0 + r]);
-                }
-            }
-        }
-
-        for (int cb = 0; cb < bpr; ++cb) {
-            const uint8_t* blk = w_base + q41_block_offset(rb, cb, bpr, vblocks);
-            const auto* d_u16  = reinterpret_cast<const uint16_t*>(blk);
-            const auto* m_u16  = reinterpret_cast<const uint16_t*>(blk + 256);
-            const uint8_t* qs  = blk + 512;
-
-            for (int g = 0; g < kQGroups; ++g) {
-                const __m512 d0 = load_bf16_as_f32_512(d_u16 + g * kQRows);
-                const __m512 d1 = load_bf16_as_f32_512(d_u16 + g * kQRows + 16);
-                const __m512 m0 = load_bf16_as_f32_512(m_u16 + g * kQRows);
-                const __m512 m1 = load_bf16_as_f32_512(m_u16 + g * kQRows + 16);
-
+    #pragma omp parallel num_threads(threads)
+    {
+        static thread_local std::vector<float> acc;
+        const size_t acc_need = static_cast<size_t>(L) * kQRows;
+        if (acc.size() < acc_need) acc.resize(acc_need);
+        #pragma omp for schedule(static)
+        for (int rb = 0; rb < row_blks; ++rb) {
+            const int n0 = rb * kQRows;
+            const int nr = std::min(kQRows, N_real - n0);
+            std::fill_n(acc.data(), acc_need, 0.0f);
+            if (bias) {
                 for (int l = 0; l < L; ++l) {
-                    const float* x_grp = xf.data() + static_cast<size_t>(l) * K_pad + cb * kQCols + g * 32;
-                    __m512 g0 = _mm512_setzero_ps();
-                    __m512 g1 = _mm512_setzero_ps();
-                    float x_sum = 0.0f;
-
-                    for (int ci = 0; ci < 32; ++ci) {
-                        const float xv = x_grp[ci];
-                        x_sum += xv;
-                        const __m512 vxv = _mm512_set1_ps(xv);
-                        const int c      = g * 32 + ci;
-
-                        // Plane 0 (rows 0..15): 8 bytes at qs[c * 8]
-                        const __m128i b0  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + c * 8));
-                        const __m128i lo0 = _mm_and_si128(b0, mask_lo);
-                        const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(b0, 4), mask_lo);
-                        const __m512  q0  = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo0, hi0)));
-                        g0 = _mm512_fmadd_ps(vxv, q0, g0);
-
-                        // Plane 1 (rows 16..31): 8 bytes at qs[(128 + c) * 8]
-                        const __m128i b1  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + (kQCols + c) * 8));
-                        const __m128i lo1 = _mm_and_si128(b1, mask_lo);
-                        const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(b1, 4), mask_lo);
-                        const __m512  q1  = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo1, hi1)));
-                        g1 = _mm512_fmadd_ps(vxv, q1, g1);
+                    for (int r = 0; r < nr; ++r) {
+                        acc[static_cast<size_t>(l) * kQRows + r] = bf16_to_f32_scalar(bias[n0 + r]);
                     }
-
-                    const __m512 vxs = _mm512_set1_ps(x_sum);
-                    float* ar        = acc.data() + static_cast<size_t>(l) * kQRows;
-                    __m512 a0        = _mm512_loadu_ps(ar);
-                    __m512 a1        = _mm512_loadu_ps(ar + 16);
-                    a0 = _mm512_fmadd_ps(d0, g0, _mm512_fmadd_ps(m0, vxs, a0));
-                    a1 = _mm512_fmadd_ps(d1, g1, _mm512_fmadd_ps(m1, vxs, a1));
-                    _mm512_storeu_ps(ar, a0);
-                    _mm512_storeu_ps(ar + 16, a1);
                 }
             }
-        }
 
-        for (int l = 0; l < L; ++l) {
-            const float* ar = acc.data() + static_cast<size_t>(l) * kQRows;
-            uint16_t* yr    = y + static_cast<size_t>(l) * ldy + n0;
-            if (nr == kQRows) {
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(_mm512_loadu_ps(ar)));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(_mm512_loadu_ps(ar + 16)));
-            } else {
-                for (int r = 0; r < nr; ++r) yr[r] = f32_to_bf16_rne(ar[r]);
+            for (int cb = 0; cb < bpr; ++cb) {
+                const uint8_t* blk = w_base + q41_block_offset(rb, cb, bpr, vblocks);
+                const auto* d_u16  = reinterpret_cast<const uint16_t*>(blk);
+                const auto* m_u16  = reinterpret_cast<const uint16_t*>(blk + 256);
+                const uint8_t* qs  = blk + 512;
+
+                for (int g = 0; g < kQGroups; ++g) {
+                    const __m512 d0 = load_bf16_as_f32_512(d_u16 + g * kQRows);
+                    const __m512 d1 = load_bf16_as_f32_512(d_u16 + g * kQRows + 16);
+                    const __m512 m0 = load_bf16_as_f32_512(m_u16 + g * kQRows);
+                    const __m512 m1 = load_bf16_as_f32_512(m_u16 + g * kQRows + 16);
+
+                    for (int l = 0; l < L; ++l) {
+                        const float* x_grp = xf_ptr + static_cast<size_t>(l) * K_pad + cb * kQCols + g * 32;
+                        __m512 g0 = _mm512_setzero_ps();
+                        __m512 g1 = _mm512_setzero_ps();
+                        float x_sum = 0.0f;
+
+                        for (int ci = 0; ci < 32; ++ci) {
+                            const float xv = x_grp[ci];
+                            x_sum += xv;
+                            const __m512 vxv = _mm512_set1_ps(xv);
+                            const int c      = g * 32 + ci;
+
+                            // Plane 0 (rows 0..15): 8 bytes at qs[c * 8]
+                            const __m128i b0  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + c * 8));
+                            const __m128i lo0 = _mm_and_si128(b0, mask_lo);
+                            const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(b0, 4), mask_lo);
+                            const __m512  q0  = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo0, hi0)));
+                            g0 = _mm512_fmadd_ps(vxv, q0, g0);
+
+                            // Plane 1 (rows 16..31): 8 bytes at qs[(128 + c) * 8]
+                            const __m128i b1  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + (kQCols + c) * 8));
+                            const __m128i lo1 = _mm_and_si128(b1, mask_lo);
+                            const __m128i hi1 = _mm_and_si128(_mm_srli_epi16(b1, 4), mask_lo);
+                            const __m512  q1  = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo1, hi1)));
+                            g1 = _mm512_fmadd_ps(vxv, q1, g1);
+                        }
+
+                        const __m512 vxs = _mm512_set1_ps(x_sum);
+                        float* ar        = acc.data() + static_cast<size_t>(l) * kQRows;
+                        __m512 a0        = _mm512_loadu_ps(ar);
+                        __m512 a1        = _mm512_loadu_ps(ar + 16);
+                        a0 = _mm512_fmadd_ps(d0, g0, _mm512_fmadd_ps(m0, vxs, a0));
+                        a1 = _mm512_fmadd_ps(d1, g1, _mm512_fmadd_ps(m1, vxs, a1));
+                        _mm512_storeu_ps(ar, a0);
+                        _mm512_storeu_ps(ar + 16, a1);
+                    }
+                }
+            }
+
+            for (int l = 0; l < L; ++l) {
+                const float* ar = acc.data() + static_cast<size_t>(l) * kQRows;
+                uint16_t* yr    = y + static_cast<size_t>(l) * ldy + n0;
+                if (nr == kQRows) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(_mm512_loadu_ps(ar)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(_mm512_loadu_ps(ar + 16)));
+                } else {
+                    for (int r = 0; r < nr; ++r) yr[r] = f32_to_bf16_rne(ar[r]);
+                }
             }
         }
     }
@@ -243,10 +252,13 @@ void mxfp4_host_matmul(uint16_t* y,
     const int row_blks = (N_real + kQRows - 1) / kQRows;
     const int threads  = flm::q4nx::host_threads();
 
-    std::vector<float> xf(static_cast<size_t>(L) * K_pad);
+    static thread_local std::vector<float> xf;
+    const size_t xf_need = static_cast<size_t>(L) * K_pad;
+    if (xf.size() < xf_need) xf.resize(xf_need);
+    float* const xf_ptr = xf.data();
     for (int l = 0; l < L; ++l) {
         const uint16_t* xr = x + static_cast<size_t>(l) * ldx;
-        float* xf_row      = xf.data() + static_cast<size_t>(l) * K_pad;
+        float* xf_row      = xf_ptr + static_cast<size_t>(l) * K_pad;
         int k = 0;
         for (; k + 16 <= K_pad; k += 16) {
             _mm512_storeu_ps(xf_row + k, load_bf16_as_f32_512(xr + k));
@@ -257,34 +269,39 @@ void mxfp4_host_matmul(uint16_t* y,
     const __m512 lut = _mm512_loadu_ps(kMxfp4Lut2x);
     const __m128i mask_lo = _mm_set1_epi8(0x0F);
 
-    #pragma omp parallel for num_threads(threads) schedule(static)
-    for (int rb = 0; rb < row_blks; ++rb) {
-        const int n0 = rb * kQRows;
-        const int nr = std::min(kQRows, N_real - n0);
-        std::vector<float> acc(static_cast<size_t>(L) * kQRows, 0.0f);
-        if (bias) {
-            for (int l = 0; l < L; ++l) {
-                for (int r = 0; r < nr; ++r) {
-                    acc[static_cast<size_t>(l) * kQRows + r] = bf16_to_f32_scalar(bias[n0 + r]);
+    #pragma omp parallel num_threads(threads)
+    {
+        static thread_local std::vector<float> acc;
+        const size_t acc_need = static_cast<size_t>(L) * kQRows;
+        if (acc.size() < acc_need) acc.resize(acc_need);
+        #pragma omp for schedule(static)
+        for (int rb = 0; rb < row_blks; ++rb) {
+            const int n0 = rb * kQRows;
+            const int nr = std::min(kQRows, N_real - n0);
+            std::fill_n(acc.data(), acc_need, 0.0f);
+            if (bias) {
+                for (int l = 0; l < L; ++l) {
+                    for (int r = 0; r < nr; ++r) {
+                        acc[static_cast<size_t>(l) * kQRows + r] = bf16_to_f32_scalar(bias[n0 + r]);
+                    }
                 }
             }
-        }
 
-        for (int cb = 0; cb < bpr; ++cb) {
-            const uint8_t* blk = layer_base +
-                mxfp4_expert_block_offset(expert_id, proj_kind, rb, cb, bpr, nrb);
-            const uint8_t* qs = blk + 512;
+            for (int cb = 0; cb < bpr; ++cb) {
+                const uint8_t* blk = layer_base +
+                    mxfp4_expert_block_offset(expert_id, proj_kind, rb, cb, bpr, nrb);
+                const uint8_t* qs = blk + 512;
 
-            for (int g = 0; g < kQGroups; ++g) {
-                alignas(64) float sc[kQRows];
-                for (int r = 0; r < kQRows; ++r) {
-                    sc[r] = mxfp4_scale_half_f32(blk[g * kQRows + r]);
-                }
-                const __m512 sc0 = _mm512_load_ps(sc);
-                const __m512 sc1 = _mm512_load_ps(sc + 16);
+                for (int g = 0; g < kQGroups; ++g) {
+                    alignas(64) float sc[kQRows];
+                    for (int r = 0; r < kQRows; ++r) {
+                        sc[r] = mxfp4_scale_half_f32(blk[g * kQRows + r]);
+                    }
+                    const __m512 sc0 = _mm512_load_ps(sc);
+                    const __m512 sc1 = _mm512_load_ps(sc + 16);
 
-                for (int l = 0; l < L; ++l) {
-                    const float* x_grp = xf.data() + static_cast<size_t>(l) * K_pad + cb * kQCols + g * 32;
+                    for (int l = 0; l < L; ++l) {
+                        const float* x_grp = xf_ptr + static_cast<size_t>(l) * K_pad + cb * kQCols + g * 32;
                     __m512 g0 = _mm512_setzero_ps();
                     __m512 g1 = _mm512_setzero_ps();
 
@@ -323,14 +340,15 @@ void mxfp4_host_matmul(uint16_t* y,
             }
         }
 
-        for (int l = 0; l < L; ++l) {
-            const float* ar = acc.data() + static_cast<size_t>(l) * kQRows;
-            uint16_t* yr    = y + static_cast<size_t>(l) * ldy + n0;
-            if (nr == kQRows) {
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(_mm512_loadu_ps(ar)));
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(_mm512_loadu_ps(ar + 16)));
-            } else {
-                for (int r = 0; r < nr; ++r) yr[r] = f32_to_bf16_rne(ar[r]);
+            for (int l = 0; l < L; ++l) {
+                const float* ar = acc.data() + static_cast<size_t>(l) * kQRows;
+                uint16_t* yr    = y + static_cast<size_t>(l) * ldy + n0;
+                if (nr == kQRows) {
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(_mm512_loadu_ps(ar)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(_mm512_loadu_ps(ar + 16)));
+                } else {
+                    for (int r = 0; r < nr; ++r) yr[r] = f32_to_bf16_rne(ar[r]);
+                }
             }
         }
     }

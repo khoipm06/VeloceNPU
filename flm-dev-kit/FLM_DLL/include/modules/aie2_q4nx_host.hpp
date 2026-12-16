@@ -1956,12 +1956,125 @@ inline float siluf(float v) {
     return v / (1.0f + std::exp(-v));
 }
 
+#if FLM_Q4NX_HAS_AVX512
+inline __m512 bf16_to_f32_512(__m256i b) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(b), 16));
+}
+
+/// 16-wide FP32 exp(x) for softmax and activations (clamps overflow and flushes `x <= -87.3365f` to 0).
+/// Cody-Waite range reduction + degree-6 polynomial achieves < 1 ULP accuracy across `[-87.3, 88.3]`.
+inline __m512 exp_ps_avx512(__m512 x) {
+    const __m512 lo = _mm512_set1_ps(-87.33654475f);
+    const __m512 hi = _mm512_set1_ps(88.3762626647949f);
+    const __mmask16 keep = _mm512_cmp_ps_mask(x, lo, _CMP_GT_OQ);
+    __m512 xc = _mm512_min_ps(_mm512_max_ps(x, lo), hi);
+
+    const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi  = _mm512_set1_ps(0.693145751953125f);
+    const __m512 ln2_lo  = _mm512_set1_ps(1.428606765330187045e-6f);
+
+    __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(xc, inv_ln2),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(kf, ln2_hi, xc);
+    r = _mm512_fnmadd_ps(kf, ln2_lo, r);
+
+    __m512 p = _mm512_set1_ps(0.0013888889f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0083333338f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0416666679f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.1666666716f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+
+    __m512i ki = _mm512_cvtps_epi32(kf);
+    __m512 pow2k = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
+    return _mm512_maskz_mov_ps(keep, _mm512_mul_ps(p, pow2k));
+}
+
+/// 16-wide overflow-free FP32 sigmoid(v): uses exp(-|v|) in [0, 1] for both signs.
+inline __m512 sigmoid_ps_avx512(__m512 v) {
+    const __m512i sign_bit = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    const __m512 neg_abs = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(v), sign_bit));
+    const __m512 e = exp_ps_avx512(neg_abs);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __mmask16 is_neg = _mm512_cmp_ps_mask(v, _mm512_setzero_ps(), _CMP_LT_OQ);
+    const __m512 num = _mm512_mask_mov_ps(one, is_neg, e);
+    return _mm512_div_ps(num, _mm512_add_ps(one, e));
+}
+
+/// 16-wide overflow-free FP32 SiLU(v) = v * sigmoid(v).
+inline __m512 silu_ps_avx512(__m512 v) {
+    const __m512i sign_bit = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    const __m512 neg_abs = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(v), sign_bit));
+    const __m512 e = exp_ps_avx512(neg_abs);
+    const __mmask16 is_neg = _mm512_cmp_ps_mask(v, _mm512_setzero_ps(), _CMP_LT_OQ);
+    const __mmask16 keep_neg = _mm512_kand(is_neg, _mm512_cmp_ps_mask(v, _mm512_set1_ps(-88.0f), _CMP_GT_OQ));
+    __m512 num = _mm512_mask_mov_ps(v, is_neg, _mm512_setzero_ps());
+    num = _mm512_mask_mul_ps(num, keep_neg, v, e);
+    return _mm512_div_ps(num, _mm512_add_ps(_mm512_set1_ps(1.0f), e));
+}
+
+/// 16-wide overflow-free FP32 tanh-GELU: v / (1 + exp(-2 * sqrt(2/pi) * (v + 0.044715 * v^3))).
+inline __m512 gelu_tanh_ps_avx512(__m512 v) {
+    const __m512 vc = _mm512_max_ps(_mm512_set1_ps(-10.0f), _mm512_min_ps(v, _mm512_set1_ps(10.0f)));
+    const __m512 v2 = _mm512_mul_ps(vc, vc);
+    const __m512 u = _mm512_mul_ps(
+        _mm512_set1_ps(0.7978845608028654f),
+        _mm512_fmadd_ps(_mm512_set1_ps(0.044715f), _mm512_mul_ps(v2, vc), vc));
+    const __m512 two_u = _mm512_add_ps(u, u);
+    const __m512i sign_bit = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+    const __m512 neg_abs = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(two_u), sign_bit));
+    const __m512 e = exp_ps_avx512(neg_abs);
+    const __mmask16 is_neg = _mm512_cmp_ps_mask(v, _mm512_setzero_ps(), _CMP_LT_OQ);
+    const __mmask16 keep_neg = _mm512_kand(is_neg, _mm512_cmp_ps_mask(v, _mm512_set1_ps(-10.0f), _CMP_GT_OQ));
+    __m512 num = _mm512_mask_mov_ps(v, is_neg, _mm512_setzero_ps());
+    num = _mm512_mask_mul_ps(num, keep_neg, v, e);
+    return _mm512_div_ps(num, _mm512_add_ps(_mm512_set1_ps(1.0f), e));
+}
+#endif
+
 inline void swiglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t nvec = static_cast<int64_t>(count / 16);
+    #pragma omp parallel for if(count >= 16384) num_threads(host_threads()) schedule(static)
+    for (int64_t v = 0; v < nvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        const __m512 gf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(gate + i)));
+        const __m512 uf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(up + i)));
+        const __m512 sf = bf16_to_f32_512(f2bf_512(silu_ps_avx512(gf)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), f2bf_512(_mm512_mul_ps(sf, uf)));
+    }
+    for (size_t i = static_cast<size_t>(nvec) * 16; i < count; ++i) {
+        const uint16_t s = f2bf(siluf(bf2f(gate[i])));
+        out[i] = f2bf(bf2f(s) * bf2f(up[i]));
+    }
+#else
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
     for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
         const uint16_t s = f2bf(siluf(bf2f(gate[i])));
         out[i] = f2bf(bf2f(s) * bf2f(up[i]));
     }
+#endif
+}
+
+inline void silu_inplace_bf16(uint16_t* data, size_t count) {
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t nvec = static_cast<int64_t>(count / 16);
+    #pragma omp parallel for if(count >= 16384) num_threads(host_threads()) schedule(static)
+    for (int64_t v = 0; v < nvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        const __m512 xf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i), f2bf_512(silu_ps_avx512(xf)));
+    }
+    for (size_t i = static_cast<size_t>(nvec) * 16; i < count; ++i) {
+        data[i] = f2bf(siluf(bf2f(data[i])));
+    }
+#else
+    #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
+    for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
+        data[i] = f2bf(siluf(bf2f(data[i])));
+    }
+#endif
 }
 
 /// Fused single-token SwiGLU MLP projection over row blocks `[rb_begin, rb_end)`:
@@ -1992,15 +2105,15 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_swiglu_fused_range(uint16_t* out, const q
     const float* gs = x_gsum.data();
 
     auto emit_swiglu_block = [](uint16_t* dst, __m512 u0, __m512 u1, __m512 g0, __m512 g1) {
-        alignas(32) uint16_t ub[32], gb[32];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ub), f2bf_512(u0));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ub + 16), f2bf_512(u1));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(gb), f2bf_512(g0));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(gb + 16), f2bf_512(g1));
-        for (int i = 0; i < 32; i++) {
-            const uint16_t s = f2bf(siluf(bf2f(gb[i])));
-            dst[i] = f2bf(bf2f(s) * bf2f(ub[i]));
-        }
+        const __m512 uf0 = bf16_to_f32_512(f2bf_512(u0));
+        const __m512 gf0 = bf16_to_f32_512(f2bf_512(g0));
+        const __m512 sf0 = bf16_to_f32_512(f2bf_512(silu_ps_avx512(gf0)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), f2bf_512(_mm512_mul_ps(sf0, uf0)));
+
+        const __m512 uf1 = bf16_to_f32_512(f2bf_512(u1));
+        const __m512 gf1 = bf16_to_f32_512(f2bf_512(g1));
+        const __m512 sf1 = bf16_to_f32_512(f2bf_512(silu_ps_avx512(gf1)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), f2bf_512(_mm512_mul_ps(sf1, uf1)));
     };
 
     if (W_up.vblocks == 2 && W_gate.vblocks == 2 && num_rb >= 2 && (!use_bf16 || (W_up.is_signed && W_gate.is_signed))) {
@@ -2085,10 +2198,44 @@ inline float gelu_tanh_f32(float v) {
 }
 
 inline void geglu_bf16(uint16_t* out, const uint16_t* gate, const uint16_t* up, size_t count) {
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t nvec = static_cast<int64_t>(count / 16);
+    #pragma omp parallel for if(count >= 16384) num_threads(host_threads()) schedule(static)
+    for (int64_t v = 0; v < nvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        const __m512 gf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(gate + i)));
+        const __m512 uf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(up + i)));
+        const __m512 gv = bf16_to_f32_512(f2bf_512(gelu_tanh_ps_avx512(gf)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), f2bf_512(_mm512_mul_ps(gv, uf)));
+    }
+    for (size_t i = static_cast<size_t>(nvec) * 16; i < count; ++i) {
+        const uint16_t g = f2bf(gelu_tanh_f32(bf2f(gate[i])));
+        out[i] = f2bf(bf2f(g) * bf2f(up[i]));
+    }
+#else
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
     for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
         const uint16_t g = f2bf(gelu_tanh_f32(bf2f(gate[i])));
         out[i] = f2bf(bf2f(g) * bf2f(up[i]));
+    }
+#endif
+}
+
+inline void bias_gelu_tanh_bf16(uint16_t* row, const uint16_t* bias, int cols) {
+    if (!row || cols <= 0) return;
+    int i = 0;
+#if FLM_Q4NX_HAS_AVX512
+    for (; i + 16 <= cols; i += 16) {
+        __m512 v = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + i)));
+        if (bias) {
+            v = _mm512_add_ps(v, bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + i))));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + i), f2bf_512(gelu_tanh_ps_avx512(v)));
+    }
+#endif
+    for (; i < cols; ++i) {
+        float v = bf2f(row[i]) + (bias ? bf2f(bias[i]) : 0.0f);
+        row[i] = f2bf(gelu_tanh_f32(v));
     }
 }
 
@@ -2120,15 +2267,15 @@ FLM_Q4NX_HIDDEN inline void matmul_vec_geglu_fused_range(uint16_t* out, const qm
     const float* gs = x_gsum.data();
 
     auto emit_geglu_block = [](uint16_t* dst, __m512 u0, __m512 u1, __m512 g0, __m512 g1) {
-        alignas(32) uint16_t ub[32], gb[32];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ub), f2bf_512(u0));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(ub + 16), f2bf_512(u1));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(gb), f2bf_512(g0));
-        _mm256_store_si256(reinterpret_cast<__m256i*>(gb + 16), f2bf_512(g1));
-        for (int i = 0; i < 32; i++) {
-            const uint16_t gv = f2bf(gelu_tanh_f32(bf2f(gb[i])));
-            dst[i] = f2bf(bf2f(gv) * bf2f(ub[i]));
-        }
+        const __m512 uf0 = bf16_to_f32_512(f2bf_512(u0));
+        const __m512 gf0 = bf16_to_f32_512(f2bf_512(g0));
+        const __m512 gv0 = bf16_to_f32_512(f2bf_512(gelu_tanh_ps_avx512(gf0)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), f2bf_512(_mm512_mul_ps(gv0, uf0)));
+
+        const __m512 uf1 = bf16_to_f32_512(f2bf_512(u1));
+        const __m512 gf1 = bf16_to_f32_512(f2bf_512(g1));
+        const __m512 gv1 = bf16_to_f32_512(f2bf_512(gelu_tanh_ps_avx512(gf1)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 16), f2bf_512(_mm512_mul_ps(gv1, uf1)));
     };
 
     if (W_up.vblocks == 2 && W_gate.vblocks == 2 && num_rb >= 2 && (!use_bf16 || (W_up.is_signed && W_gate.is_signed))) {
@@ -2302,38 +2449,6 @@ inline float bf16_dot_bf16_f32(const uint16_t* a, const uint16_t* b, int n) {
     }
     return acc;
 }
-
-#if FLM_Q4NX_HAS_AVX512
-/// 16-wide FP32 exp(x) for softmax (`x <= 0` typical; clamps overflow and flushes `x <= -87.3365f` to 0).
-/// Cody-Waite range reduction + degree-6 polynomial achieves < 1 ULP accuracy across `[-87.3, 88.3]`.
-inline __m512 exp_ps_avx512(__m512 x) {
-    const __m512 lo = _mm512_set1_ps(-87.33654475f);
-    const __m512 hi = _mm512_set1_ps(88.3762626647949f);
-    const __mmask16 keep = _mm512_cmp_ps_mask(x, lo, _CMP_GT_OQ);
-    __m512 xc = _mm512_min_ps(_mm512_max_ps(x, lo), hi);
-
-    const __m512 inv_ln2 = _mm512_set1_ps(1.44269504088896341f);
-    const __m512 ln2_hi  = _mm512_set1_ps(0.693145751953125f);
-    const __m512 ln2_lo  = _mm512_set1_ps(1.428606765330187045e-6f);
-
-    __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(xc, inv_ln2),
-                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    __m512 r = _mm512_fnmadd_ps(kf, ln2_hi, xc);
-    r = _mm512_fnmadd_ps(kf, ln2_lo, r);
-
-    __m512 p = _mm512_set1_ps(0.0013888889f);
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0083333338f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0416666679f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.1666666716f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
-    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
-
-    __m512i ki = _mm512_cvtps_epi32(kf);
-    __m512 pow2k = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(ki, _mm512_set1_epi32(127)), 23));
-    return _mm512_maskz_mov_ps(keep, _mm512_mul_ps(p, pow2k));
-}
-#endif
 
 /// FP32 AXPY: acc[0..n-1] += p * bf2f(v[0..n-1]).
 inline void bf16_axpy_f32(float* acc, float p, const uint16_t* v, int n) {
@@ -4628,7 +4743,17 @@ private:
                         const float* u_f = swiglu_npu_f32_.data() + static_cast<size_t>(2 * s) * slice_rows;
                         const float* g_f = u_f + slice_rows;
                         uint16_t* dst = out + static_cast<size_t>(s) * slice_rows;
-                        for (int r = 0; r < slice_rows; ++r) {
+                        int r = 0;
+#if FLM_Q4NX_HAS_AVX512
+                        for (; r + 16 <= slice_rows; r += 16) {
+                            const __m512 gf = bf16_to_f32_512(f2bf_512(_mm512_loadu_ps(g_f + r)));
+                            const __m512 uf = bf16_to_f32_512(f2bf_512(_mm512_loadu_ps(u_f + r)));
+                            const __m512 act = is_geglu ? gelu_tanh_ps_avx512(gf) : silu_ps_avx512(gf);
+                            const __m512 av = bf16_to_f32_512(f2bf_512(act));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + r), f2bf_512(_mm512_mul_ps(av, uf)));
+                        }
+#endif
+                        for (; r < slice_rows; ++r) {
                             const uint16_t gb = f2bf(g_f[r]);
                             const uint16_t ub = f2bf(u_f[r]);
                             const float act = is_geglu ? gelu_tanh_f32(bf2f(gb)) : siluf(bf2f(gb));
