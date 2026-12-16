@@ -3,6 +3,7 @@
 /// \author FastFlowLM Team
 
 #include "AutoModel/modeling_qwen3_5_omni.hpp"
+#include "utils/npu_platform.hpp"
 
 Qwen3_5_Omni::Qwen3_5_Omni(flm_rt::device* npu_device_inst)
     : AutoModel(npu_device_inst) {}
@@ -90,7 +91,8 @@ void Qwen3_5_Omni::load_model(std::string model_path, json model_info, int defau
         header_print("ERROR", "NPU device instance is nullptr");
         exit(1);
     }
-    this->npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, this->npu_device_inst, enable_preemption);
+    const npu_device dev_gen = utils::is_aie2_host() ? npu_device::device_npu1 : npu_device::device_npu2;
+    this->npu = std::make_unique<npu_xclbin_manager>(dev_gen, this->npu_device_inst, enable_preemption);
     this->enable_preemption = enable_preemption;
 
     if (default_context_length != -1) {

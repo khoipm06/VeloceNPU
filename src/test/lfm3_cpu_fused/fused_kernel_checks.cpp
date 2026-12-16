@@ -342,11 +342,125 @@ void test_lfm3_rmsnorm_and_elemwise() {
     check_true(mul_ok, "lfm3_cpu::mul_bf16_array exact bit parity across OMP and tail elements");
 }
 
+void test_lfm3_dspark_primitives() {
+    // 1. f32_to_bf16_16 & round_bf16_f32_16 edge-bit parity (NaN preservation, ties-to-even, +/-Inf, +/-0).
+    const uint32_t bits[16] = {
+        0x7F800001u, 0x7FFF8000u, 0xFF800001u, 0xFFFF8000u,
+        0x7F800000u, 0xFF800000u, 0x7F7FFFFFu, 0x00000000u,
+        0x80000000u, 0x3F800000u, 0x3F808000u, 0x3F818000u,
+        0xBF818000u, 0x40490FDBu, 0xBE800000u, 0xC2C80000u,
+    };
+    alignas(64) float fv[16];
+    std::memcpy(fv, bits, sizeof(fv));
+    uint16_t got_u16[16] = {};
+    f32_to_bf16_16(got_u16, _mm512_load_ps(fv));
+    alignas(64) float got_rf[16] = {};
+    _mm512_store_ps(got_rf, round_bf16_f32_16(_mm512_load_ps(fv)));
+    for (int i = 0; i < 16; ++i) {
+        const bool is_nan = (bits[i] & 0x7FFFFFFFu) > 0x7F800000u;
+        const uint16_t ref = f2bf(fv[i]);
+        uint32_t rf_bits = 0;
+        std::memcpy(&rf_bits, &got_rf[i], sizeof(rf_bits));
+        if (is_nan) {
+            check_true((got_u16[i] & 0x7FFFu) > 0x7F80u, "f32_to_bf16_16 preserves NaN lane " + std::to_string(i));
+            check_true((rf_bits & 0x7FFFFFFFu) > 0x7F800000u, "round_bf16_f32_16 preserves NaN lane " + std::to_string(i));
+        } else {
+            check_true(got_u16[i] == ref, "f32_to_bf16_16 exact lane " + std::to_string(i));
+            check_true(rf_bits == (static_cast<uint32_t>(ref) << 16), "round_bf16_f32_16 exact lane " + std::to_string(i));
+        }
+    }
+
+    // 2. matmul_dense (attention gate projection) across L=1 and L=8 (DSpark verify block size).
+    {
+        constexpr int N = 16, K = 256, L = 8;
+        std::mt19937 rng(0xD59A2Cu);
+        std::normal_distribution<float> dist(0.0f, 0.4f);
+        std::vector<uint16_t> W(static_cast<size_t>(N) * K);
+        std::vector<uint16_t> X(static_cast<size_t>(L) * K);
+        for (auto& v : W) v = f2bf(dist(rng));
+        for (auto& v : X) v = f2bf(dist(rng));
+
+        std::vector<uint16_t> Y(static_cast<size_t>(L) * N, 0);
+        matmul_dense(Y.data(), N, W.data(), N, K, X.data(), K, L);
+
+        double max_abs = 0.0;
+        for (int l = 0; l < L; ++l) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    acc += bf2f(X[static_cast<size_t>(l) * K + k]) * bf2f(W[static_cast<size_t>(n) * K + k]);
+                }
+                max_abs = std::max<double>(max_abs, std::fabs(bf2f(Y[static_cast<size_t>(l) * N + n]) - bf2f(f2bf(acc))));
+            }
+        }
+        check_true(max_abs <= 0.0625, "lfm3_cpu::matmul_dense L=8 matches scalar FP32 reference");
+    }
+
+    // 3. rope_head (DH=128) norm preservation and exact rotation parity.
+    {
+        constexpr int DH = 128;
+        std::mt19937 rng(0x524F5045u);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<uint16_t> q(DH), q_ref(DH);
+        std::vector<float> cs(DH / 2), sn(DH / 2);
+        for (int i = 0; i < DH; ++i) q[i] = q_ref[i] = f2bf(dist(rng));
+        for (int i = 0; i < DH / 2; ++i) {
+            const float angle = 17.0f * std::pow(1000000.0f, -2.0f * static_cast<float>(i) / static_cast<float>(DH));
+            cs[i] = std::cos(angle);
+            sn[i] = std::sin(angle);
+        }
+        rope_head(q.data(), cs.data(), sn.data(), DH);
+        double max_diff = 0.0;
+        for (int i = 0; i < DH / 2; ++i) {
+            const float a = bf2f(q_ref[i]);
+            const float b = bf2f(q_ref[i + DH / 2]);
+            const float r0 = bf2f(f2bf(a * cs[i] - b * sn[i]));
+            const float r1 = bf2f(f2bf(b * cs[i] + a * sn[i]));
+            max_diff = std::max<double>(max_diff, std::fabs(bf2f(q[i]) - r0));
+            max_diff = std::max<double>(max_diff, std::fabs(bf2f(q[i + DH / 2]) - r1));
+        }
+        check_true(max_diff <= 0.02, "lfm3_cpu::rope_head DH=128 matches scalar rotation");
+    }
+
+    // 4. matmul_vec_swiglu_fused parity for both Q4_0 signed and Q4_1 unsigned sliced up/gate weights.
+    for (bool is_signed : {true, false}) {
+        constexpr int rows = 256, cols = 512;
+        qmat W_gate{}, W_up{};
+        auto buf_g = make_synthetic_q4nx(W_gate, rows, cols, is_signed, 2, 0, is_signed ? 4101u : 4201u);
+        auto buf_u = make_synthetic_q4nx(W_up, rows, cols, is_signed, 2, 0, is_signed ? 4102u : 4202u);
+
+        std::mt19937 rng(is_signed ? 5101u : 5201u);
+        std::normal_distribution<float> xdist(0.0f, 0.35f);
+        std::vector<uint16_t> x(cols);
+        for (auto& e : x) e = f2bf(xdist(rng));
+
+        std::vector<uint16_t> y_fused(rows, 0), g_ref(rows, 0), u_ref(rows, 0);
+        matmul_vec_swiglu_fused(y_fused.data(), W_up, W_gate, x.data());
+        matmul_reference(g_ref.data(), rows, W_gate, x.data(), cols, 1);
+        matmul_reference(u_ref.data(), rows, W_up, x.data(), cols, 1);
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 0; i < rows; ++i) {
+            const float gv = bf2f(g_ref[i]);
+            const float uv = bf2f(u_ref[i]);
+            const double ref = static_cast<double>(siluf(gv) * uv);
+            const double got = static_cast<double>(bf2f(y_fused[i]));
+            dot += got * ref;
+            na += got * got;
+            nb += ref * ref;
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        check_true(cos >= 0.99999,
+                   std::string("lfm3_cpu::matmul_vec_swiglu_fused ") + (is_signed ? "Q4_0" : "Q4_1") + " cosine >= 0.99999");
+    }
+}
+
 } // namespace
 
 int run_lfm3_fused_avx512_tests() {
     test_f2bf_512_edge_bits();
     test_lfm3_rmsnorm_and_elemwise();
+    test_lfm3_dspark_primitives();
     verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
     verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
     verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");

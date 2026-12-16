@@ -58,6 +58,7 @@ jobs:
           set -euo pipefail
           suites=(
             model_list_platform
+            model_backend
             think_filter
             aie2_gemm
             aie2_q4mv
@@ -72,6 +73,17 @@ jobs:
             cmake --build "build-test/${suite}" -j"$(nproc)"
             ctest --test-dir "build-test/${suite}" --output-on-failure
             echo "::endgroup::"
+          done
+          # Guard against AVX/AVX-512 COMDAT leaks in CPUID-guarded scalar test launchers.
+          for bin in \
+            build-test/aie2_asr_hooks/test_aie2_asr_hooks \
+            build-test/aie2_q4nx_host/test_aie2_q4nx_host \
+            build-test/lfm3_cpu_fused/test_lfm3_cpu_fused; do
+            avx_hits="$(objdump -d "${bin}" | grep -cE '\b(vmov|vadd|vmul|vfmadd|zmm|ymm)' || true)"
+            if [ "${avx_hits}" -ne 0 ]; then
+              echo "::error::Scalar launcher ${bin} contains ${avx_hits} AVX/AVX-512 instructions"
+              exit 1
+            fi
           done
 
   runtime-tests:
@@ -98,14 +110,53 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            ccache \
             libboost-dev \
             libboost-program-options-dev \
             libcurl4-openssl-dev \
             zstd
 
+      - name: Configure test cache environment
+        id: cache
+        run: |
+          set -euo pipefail
+          {
+            echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ci-cache/ccache-tests"
+            echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=1G"
+          } >> "${GITHUB_ENV}"
+          echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore test ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache-tests
+          key: velocenpu-ccache-tests-ubuntu24.04-${{ github.sha }}
+          restore-keys: velocenpu-ccache-tests-ubuntu24.04-
+
+      - name: Restore Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.cache.outputs.cargo-home }}/registry/index
+            ${{ steps.cache.outputs.cargo-home }}/registry/cache
+            ${{ steps.cache.outputs.cargo-home }}/git/db
+          key: velocenpu-cargo-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/Cargo.lock') }}
+          restore-keys: velocenpu-cargo-ubuntu24.04-
+
+      - name: Restore special_token_ids Rust target cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-test/special_token_ids/tokenizers/release
+          key: velocenpu-rust-target-tests-ubuntu24.04-${{ hashFiles('third_party/tokenizers-cpp/rust/**') }}
+          restore-keys: velocenpu-rust-target-tests-ubuntu24.04-
+
       - name: Build and run host & runtime CPU test suites
         run: |
           set -euo pipefail
+          ccache --zero-stats >/dev/null
           suites=(
             model_residency
             auto_route
@@ -138,7 +189,9 @@ jobs:
           )
           for suite in "${suites[@]}"; do
             echo "::group::${suite}"
-            cmake -S "src/test/${suite}" -B "build-test/${suite}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake -S "src/test/${suite}" -B "build-test/${suite}" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             cmake --build "build-test/${suite}" -j"$(nproc)"
             ctest --test-dir "build-test/${suite}" --output-on-failure
             echo "::endgroup::"
@@ -150,11 +203,21 @@ jobs:
           for hrx in OFF ON; do
             echo "::group::model_extension_contracts (HRX=${hrx})"
             cmake -S src/test/model_extension_contracts -B "build-test/contracts-hrx-${hrx}" \
-              -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLM_USE_HRX="${hrx}"
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DFLM_USE_HRX="${hrx}" \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             cmake --build "build-test/contracts-hrx-${hrx}" -j"$(nproc)"
             ctest --test-dir "build-test/contracts-hrx-${hrx}" --output-on-failure
             echo "::endgroup::"
           done
+          ccache --show-stats
+
+      - name: Save test ccache on main
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/ccache-tests
+          key: velocenpu-ccache-tests-ubuntu24.04-${{ github.sha }}
 
       - name: Check HRX executable-cache key
         run: |
@@ -210,10 +273,30 @@ jobs:
         with:
           arch: x64
 
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Configure Windows test sccache
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force .ci-cache\sccache-wintests | Out-Null
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV,
+            "SCCACHE_DIR=$env:GITHUB_WORKSPACE\.ci-cache\sccache-wintests`nSCCACHE_CACHE_SIZE=2G`nCMAKE_C_COMPILER_LAUNCHER=sccache`nCMAKE_CXX_COMPILER_LAUNCHER=sccache`n", $utf8)
+
+      - name: Restore Windows test sccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/sccache-wintests
+          key: velocenpu-sccache-wintests-${{ github.sha }}
+          restore-keys: velocenpu-sccache-wintests-
+
       - name: Build and run Windows raw_rgb8 and contract tests
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
+          sccache --zero-stats | Out-Null
           cmake -S src/test/raw_rgb8 -B build-raw-rgb8 -G Ninja -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-raw-rgb8 --parallel
@@ -248,7 +331,17 @@ jobs:
 
       - name: Build and run oga-hipep tests
         shell: powershell
-        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+        run: |
+          $ErrorActionPreference = "Stop"
+          .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+          sccache --show-stats
+
+      - name: Save Windows test sccache on main
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-cache/sccache-wintests
+          key: velocenpu-sccache-wintests-${{ github.sha }}
 
   linux-xrt-build:
     name: Linux XRT Build & SDK Check
@@ -421,6 +514,9 @@ jobs:
             echo "${missing_libs}"
             exit 1
           fi
+
+          # Verify zero DSO / GNU-unique symbol clashes across all installed engine libraries.
+          python3 .github/script/ci/devkit_symbol_clash.py dist-xrt/lib
 
           # Verify installed ModelExtension CMake package & schemas
           cmake -S src/test/model_extension_consumer -B build-sdk-consumer-xrt \
