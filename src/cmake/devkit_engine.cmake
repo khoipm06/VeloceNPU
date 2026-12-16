@@ -105,6 +105,8 @@ function(flm_add_devkit_engine target_name)
         else()
             target_compile_options("${target_name}" PRIVATE -fno-fast-math -include climits -mavx512bf16)
         endif()
+    elseif(target_name STREQUAL "gemma_npu" AND NOT MSVC)
+        target_compile_options("${target_name}" PRIVATE -mavx512bf16)
     endif()
 
     find_package(OpenMP REQUIRED)

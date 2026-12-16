@@ -385,6 +385,7 @@ jobs:
             dist-xrt/lib/libqwen2_npu.so \
             dist-xrt/lib/libphi4_npu.so \
             dist-xrt/lib/libgemma_text_npu.so \
+            dist-xrt/lib/libgemma_npu.so \
             dist-xrt/lib/libnanbeige_npu.so \
             dist-xrt/lib/libparakeet_tdt_npu.so \
             dist-xrt/lib/libcohere_asr_npu.so; do

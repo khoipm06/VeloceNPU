@@ -314,4 +314,30 @@ struct gemma_npu::Impl{
 
     int current_context_length;
     int checkpoint_context_length;
+
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_build_views();
+    void _aie2_load_vision_weights();
+    buffer<bf16> _aie2_encode_images(const buffer<bf16>& pixel_values);
+    void _aie2_load_weights(Q4NX& q4nx);
+    buffer<bf16> _aie2_run(const int* ids, int n, bool want_logits,
+                           const bf16* image_embeds, size_t total_image_tokens, size_t& image_cursor);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids, void* payload);
+    buffer<bf16> _aie2_get_k_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_v_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    void _aie2_clear_context();
+    kv_row_layout _aie2_kv_layout() const;
+    std::unique_ptr<hybrid_engine_state> _aie2_new_state();
+    int _aie2_read_state(hybrid_engine_state& state, int kv_from);
+    int _aie2_write_state_kv(const hybrid_engine_state& state);
+    int _aie2_write_state(const hybrid_engine_state& state);
+    void _aie2_allocate_checkpoint_buffers();
+    int _aie2_checkpoint();
+    int _aie2_restore();
+    void _aie2_update_max_length(uint32_t MAX_L);
+    void _aie2_register(const void* engine);
+    void _aie2_unregister(const void* engine);
 };

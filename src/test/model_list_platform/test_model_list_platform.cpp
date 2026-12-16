@@ -971,6 +971,10 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "qwen2.5-it:3b",
         "phi4-mini-it:4b",
         "gemma3:1b",
+        "gemma3:4b",
+        "medgemma:4b",
+        "medgemma1.5:4b",
+        "translategemma:4b",
         "nanbeige4.1:3b",
     };
     const std::set<std::string> allowed_aie2_families = {
@@ -986,6 +990,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "qwen2",
         "phi4",
         "gemma3-text",
+        "gemma3",
         "nanbeige",
     };
     std::set<std::string> actual_qualified_tags;
@@ -999,7 +1004,6 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     }
     TEST_REQUIRE(actual_qualified_tags == expected_aie2_tags);
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
-    TEST_REQUIRE(!models.is_model_supported("gemma3:4b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3.5:2b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3vl-it:4b"));
     TEST_REQUIRE(!models.is_model_supported("gemma4e:e2b"));

@@ -2,6 +2,7 @@
 /// \brief Scalar tests + CPUID-guarded AVX-512 launcher for AIE2 ASR hooks (Parakeet-TDT & Cohere ASR).
 
 #include "parakeet_tdt_npu_aie2.hpp"
+#include "gemma_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -92,6 +93,55 @@ void test_parakeet_tile_unpack_scalar() {
     }
 }
 
+void test_gemma_vision_tile_unpack_scalar() {
+    // Pack a [N_pad][K_pad] matrix into Gemma3 SigLIP's [N_pad/64][K_pad/256][64][256] layout.
+    constexpr int N_pad = 192;  // 3 N-blocks of 64
+    constexpr int K_pad = 512;  // 2 K-blocks of 256
+    std::vector<uint16_t> raw(static_cast<size_t>(N_pad) * K_pad);
+    std::vector<uint16_t> blocked(static_cast<size_t>(N_pad) * K_pad, 0);
+    for (int n = 0; n < N_pad; ++n) {
+        const int nb = n / 64, dn = n % 64;
+        for (int k = 0; k < K_pad; ++k) {
+            const int kb = k / 256, dk = k % 256;
+            const uint16_t v = static_cast<uint16_t>((n * 521 + k * 17 + 3) & 0xFFFFu);
+            raw[static_cast<size_t>(n) * K_pad + k] = v;
+            blocked[((static_cast<size_t>(nb) * (K_pad / 256) + kb) * 64 + dn) * 256 + dk] = v;
+        }
+    }
+
+    struct Slice {
+        int n0, k0, nv, kv, stride;
+    };
+    const Slice slices[] = {
+        {0, 0, N_pad, K_pad, K_pad},
+        {60, 250, 72, 20, 32},   // straddles both 64-row and 256-col block boundaries
+        {127, 255, 65, 257, 260},
+        {0, 0, 1, 1, 8},
+    };
+    for (const auto& s : slices) {
+        constexpr uint16_t kSentinel = 0xCAFEu;
+        std::vector<uint16_t> out(static_cast<size_t>(s.nv) * s.stride, kSentinel);
+        flm::gemma_aie2::unpack_vision_blocked_bf16_tile(
+            blocked.data(), K_pad, out.data(), s.stride, s.n0, s.k0, s.nv, s.kv);
+        bool ok = true;
+        for (int r = 0; r < s.nv && ok; ++r) {
+            for (int c = 0; c < s.kv; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != raw[static_cast<size_t>(s.n0 + r) * K_pad + (s.k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = s.kv; c < s.stride; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != kSentinel) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::gemma_aie2::unpack_vision_blocked_bf16_tile exact roundtrip & stride preservation");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -145,6 +195,7 @@ int run_avx512_helper_process() {
 
 int main() {
     test_parakeet_tile_unpack_scalar();
+    test_gemma_vision_tile_unpack_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

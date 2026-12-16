@@ -328,10 +328,12 @@ bool Gemma3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std:
 // 106 eos
 // 107 \n
 std::string Gemma3::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    ProfileFlushGuard flush_guard(this);
     return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
 }
 
 std::string Gemma3::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {
+    ProfileFlushGuard flush_guard(this);
     if (!this->insert(meta_info, input)) {
         return "";
     }

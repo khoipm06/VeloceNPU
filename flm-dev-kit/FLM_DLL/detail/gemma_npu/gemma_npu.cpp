@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "gemma_npu_detail.hpp"
+#include "gemma_npu_aie2.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -46,6 +47,8 @@ gemma_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MA
     MAX_L = this->MAX_L; // synchronize MAX_L
 
     is_checkpoint_valid = false;
+
+    if (this->_aie2_try_init(npu_instance)) return;
 
     mha_type_t mha_type = mha_d256_q2;
 
@@ -240,6 +243,7 @@ void reorder_cpy(u8* dst, buffer<u8>& src, const int col, const int vertical_blo
 }
 
 void gemma_npu::Impl::load_weights(Q4NX& q4nx){
+    if (this->aie2) { this->_aie2_load_weights(q4nx); return; }
     // read qkv weights
     if (is_vlm){
         SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
@@ -393,6 +397,7 @@ void gemma_npu::Impl::_set_rope_rms_weights(int idx){
 void gemma_npu::Impl::set_context_length(int L, bool defer_retire){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->aie2) return;
 
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, false);
     this->sequence->gen_layer_seq(this->sliding_layer.seq(), L + 1, true);
@@ -466,6 +471,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_logits(buffer<bf16>& predict, int L_effec
 }
 
 buffer<bf16> gemma_npu::Impl::forward(int ids){
+    if (this->aie2) { size_t cur = 0; return this->_aie2_run(&ids, 1, true, nullptr, 0, cur); }
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device(this->x.size());
     if (!this->npu->is_preemption_enabled()){
@@ -498,6 +504,7 @@ buffer<bf16> gemma_npu::Impl::forward(int ids){
 }
 
 buffer<bf16> gemma_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    if (this->aie2) return this->_aie2_prefill(ids, payload);
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids, payload);
@@ -1278,6 +1285,7 @@ buffer<bf16> gemma_npu::Impl::_prefill_with_bfp(std::vector<int>& ids, void* pay
 }
 
 buffer<bf16> gemma_npu::Impl::get_k_cache(int layer_idx, int idx){
+    if (this->aie2) return this->_aie2_get_k_cache(layer_idx, idx);
     buffer<bf16> k_cache(DK);
     if (is_sliding_window(layer_idx)){
         if (idx < this->current_context_length - SLIDING_WINDOW){
@@ -1303,6 +1311,7 @@ buffer<bf16> gemma_npu::Impl::get_k_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> gemma_npu::Impl::get_v_cache(int layer_idx, int idx){
+    if (this->aie2) return this->_aie2_get_v_cache(layer_idx, idx);
     buffer<bf16> v_cache(DV);
     if (is_sliding_window(layer_idx)){
         if (idx < this->current_context_length - SLIDING_WINDOW){
@@ -1329,6 +1338,7 @@ buffer<bf16> gemma_npu::Impl::get_v_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> gemma_npu::Impl::get_logits(buffer<bf16>& predict){
+    if (this->aie2) return this->_aie2_get_logits(predict);
     this->_rms_norm(this->x, predict, this->final_rms_weight);
     this->x.sync_to_device(this->x.size());
     this->logits.sync_to_device(this->logits.size());
@@ -1748,6 +1758,7 @@ void gemma_npu::Impl::_elementwise_mul(buffer<bf16>& dest, buffer<bf16>& a, buff
 }
 
 void gemma_npu::Impl::clear_context(){
+    if (this->aie2) { this->_aie2_clear_context(); return; }
     // prefill attends over whole chunks, so rows past the prompt must not keep
     // an earlier request's k/v: they make identical requests give different logits
     const size_t global_offsets[4] = {this->K01_offset, this->K23_offset, this->V01_offset, this->V23_offset};
@@ -1832,6 +1843,7 @@ void gemma_npu::Impl::_ring_zero_layer(uint32_t layer){
 
 // what clear_context left to the next prefill, done now: before anything else reads or writes the rings or the runlists
 void gemma_npu::Impl::_finish_clear(){
+    if (this->aie2) return;
     for (uint32_t i = 0; i < num_hidden_layers && this->ring_zero_left > 0; i++){
         this->_ring_zero_layer(i);
     }
@@ -1954,6 +1966,7 @@ void gemma_npu::Impl::_kv_bfp16_ensure(int L_next){
 }
 
 kv_row_layout gemma_npu::Impl::kv_layout() const{
+    if (this->aie2) return this->_aie2_kv_layout();
     kv_row_layout l;
     l.DK = DK; l.DV = DV; l.striped = true;
     l.k47 = K23_offset; l.v03 = V01_offset; l.v47 = V23_offset;
@@ -1961,6 +1974,7 @@ kv_row_layout gemma_npu::Impl::kv_layout() const{
 }
 
 std::unique_ptr<hybrid_engine_state> gemma_npu::Impl::new_state(){
+    if (this->aie2) return this->_aie2_new_state();
     size_t ring_bytes = 0, global_layers = 0;
     for (size_t i = 0; i < kv_caches.size(); i++){
         if (attn_mask[i]) global_layers++;
@@ -2049,6 +2063,7 @@ std::vector<gemma_npu::Impl::kv_rows_view> gemma_npu::Impl::_kv_rows_views(size_
 }
 
 int gemma_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
+    if (this->aie2) return this->_aie2_read_state(state, kv_from);
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
     const int L = this->current_context_length;
     auto views = this->_kv_rows_views(static_cast<size_t>(std::clamp(kv_from, 0, L)), static_cast<size_t>(L));
@@ -2065,12 +2080,14 @@ int gemma_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
 }
 
 int gemma_npu::Impl::write_state_kv(const hybrid_engine_state& state){
+    if (this->aie2) return this->_aie2_write_state_kv(state);
     this->_kv_bfp16_invalidate_all();
     auto views = this->_kv_rows_views(static_cast<size_t>(std::max(state.kv_from, 0)), static_cast<size_t>(std::max(state.context_length, 0)));
     return kv_rows_write(state, views, kv_layout(), this->MAX_L, &attn_mask);
 }
 
 int gemma_npu::Impl::write_state(const hybrid_engine_state& state){
+    if (this->aie2) return this->_aie2_write_state(state);
     // check the rings before anything is written
     bool ok = state.state.size() == this->kv_caches.size() && state.context_length >= 0;
     const size_t rows = std::min(static_cast<size_t>(std::max(state.context_length, 0)), static_cast<size_t>(SLIDING_WINDOW));
@@ -2106,6 +2123,7 @@ int gemma_npu::Impl::get_current_context_length(){
 }
 
 void gemma_npu::Impl::update_max_length(uint32_t MAX_L){
+    if (this->aie2) { this->_aie2_update_max_length(MAX_L); return; }
     if (MAX_L <= this->MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
@@ -2159,6 +2177,7 @@ void gemma_npu::Impl::_allocate_checkpoint_buffers(){
 }
 
 int gemma_npu::Impl::checkpoint() {
+    if (this->aie2) return this->_aie2_checkpoint();
     header_print_r("FLM", "Creating checkpoint at context length " + std::to_string(this->current_context_length));
     if (!is_checkpoint_valid) {
         _allocate_checkpoint_buffers();
@@ -2175,6 +2194,7 @@ int gemma_npu::Impl::checkpoint() {
 }
 
 int gemma_npu::Impl::restore() {
+    if (this->aie2) return this->_aie2_restore();
     if (!is_checkpoint_valid) {
         header_print("FLM", "No valid checkpoint found!");
         return -1;
@@ -2228,6 +2248,7 @@ gemma_npu::Impl::~Impl(){
 // ===============================================
 gemma_npu::gemma_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> gemma_npu::forward(int ids){
@@ -2313,5 +2334,6 @@ extern "C" const flm_state_api* gemma_npu_state_api(void* engine){
 }
 
 gemma_npu::~gemma_npu(){
+    this->_impl->_aie2_unregister(this);
     delete this->_impl;
 }

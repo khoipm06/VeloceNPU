@@ -7,6 +7,7 @@
 
 #include "AutoModel/model_backend.hpp"
 
+class gemma_npu;
 class gemma_text_npu;
 class lfm2_npu;
 class lfm3_npu;
@@ -54,6 +55,12 @@ template <>
 struct EngineProfileTraits<qwen3_rerank_npu> {
     static constexpr const char* flush_symbol = "qwen3_rerank_npu_flush_profile";
     static constexpr const char* windows_module = "qwen3_rerank_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<gemma_npu> {
+    static constexpr const char* flush_symbol = "gemma_npu_flush_profile";
+    static constexpr const char* windows_module = "gemma_npu.dll";
 };
 
 template <>
