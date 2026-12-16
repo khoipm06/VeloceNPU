@@ -2,6 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 #include "nanbeige_npu_detail.hpp"
+#include "nanbeige_npu_aie2.hpp"
 
 nanbeige_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
     : config(config), npu(npu_instance){
@@ -17,6 +18,8 @@ nanbeige_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int
         this->MAX_L = 1 << ((int)std::floor(log2_MAX_L) + 1);
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
+
+    if (this->_aie2_try_init(npu_instance)) return;
 
     this->sequence = std::make_unique<nanbeige_npu_sequence>(this->desc, config, MAX_L);
 
@@ -66,6 +69,7 @@ nanbeige_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int
 }
 
 void nanbeige_npu::Impl::load_weights(Q4NX& q4nx){
+    if (this->aie2) { this->_aie2_load_weights(q4nx); return; }
     this->embedding->init_weights(&q4nx, "model.embed_tokens");
     this->desc.load_head_weights(q4nx, this->lm_head_weights, this->final_rms_weight);
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
@@ -91,6 +95,7 @@ void nanbeige_npu::Impl::_set_rope_weights(int idx){
 void nanbeige_npu::Impl::set_context_length(int L){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->aie2) return;
 
     this->sequence->gen_layer_rtp_seq(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
@@ -114,6 +119,7 @@ void nanbeige_npu::Impl::set_context_length(int L){
 }
 
 buffer<bf16> nanbeige_npu::Impl::forward(int ids){
+    if (this->aie2) return this->_aie2_run(&ids, 1, true);
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -136,6 +142,7 @@ buffer<bf16> nanbeige_npu::Impl::forward(int ids){
 }
 
 buffer<bf16> nanbeige_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    if (this->aie2) return this->_aie2_prefill(ids);
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -179,7 +186,7 @@ buffer<bf16> nanbeige_npu::Impl::_prefill_with_mm(std::vector<int>& ids){
 }
 
 buffer<bf16> nanbeige_npu::Impl::get_k_cache(int layer_idx, int idx){
-    this->kv_caches[layer_idx].sync_from_device();
+    if (!this->aie2) this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16* k_cache_ptr = this->kv_caches[layer_idx].data();
     uint32_t offset = idx * desc.DH * 4;
@@ -190,7 +197,7 @@ buffer<bf16> nanbeige_npu::Impl::get_k_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> nanbeige_npu::Impl::get_v_cache(int layer_idx, int idx){
-    this->kv_caches[layer_idx].sync_from_device();
+    if (!this->aie2) this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16* v_cache_ptr = this->kv_caches[layer_idx].data();
     uint32_t offset = idx * desc.DH * 4;
@@ -200,6 +207,7 @@ buffer<bf16> nanbeige_npu::Impl::get_v_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> nanbeige_npu::Impl::get_logits(buffer<bf16>& predict){
+    if (this->aie2) return this->_aie2_get_logits(predict);
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -209,6 +217,7 @@ buffer<bf16> nanbeige_npu::Impl::get_logits(buffer<bf16>& predict){
 }
 
 void nanbeige_npu::Impl::clear_context(){
+    if (this->aie2) { this->_aie2_clear_context(); return; }
     // saved states hold their own copies of the rows; the live ones must not leak into the next conversation
     kv_rows_zero(this->kv_caches, kv_layout(), 0, this->dirty_rows);
     this->dirty_rows = 0;
@@ -251,14 +260,17 @@ std::unique_ptr<hybrid_engine_state> nanbeige_npu::Impl::new_state(){
 
 int nanbeige_npu::Impl::read_state(hybrid_engine_state& state, int kv_from){
     header_print_r("FLM", "Reading state at context length " + std::to_string(this->current_context_length) + ", K/V rows from " + std::to_string(kv_from));
+    if (this->aie2) return this->_aie2_read_state(state, kv_from);
     return kv_rows_read(state, this->kv_caches, kv_layout(), this->current_context_length, kv_from);
 }
 
 int nanbeige_npu::Impl::write_state_kv(const hybrid_engine_state& state){
+    if (this->aie2) return this->_aie2_write_state_kv(state);
     return kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
 }
 
 int nanbeige_npu::Impl::write_state(const hybrid_engine_state& state){
+    if (this->aie2) return this->_aie2_write_state(state);
     const int length = kv_rows_write(state, this->kv_caches, kv_layout(), this->MAX_L);
     if (length < 0){
         header_print_r("FLM", "No valid state to write");
@@ -273,6 +285,7 @@ int nanbeige_npu::Impl::write_state(const hybrid_engine_state& state){
 }
 
 void nanbeige_npu::Impl::update_max_length(uint32_t MAX_L){
+    if (this->aie2) { this->_aie2_update_max_length(MAX_L); return; }
     if (MAX_L <= this->MAX_L){
         header_print("FLM", "New length is shorter than the current length, no need to update!");
         return; // no need to update
@@ -312,6 +325,7 @@ nanbeige_npu::Impl::~Impl() = default;
 // ===============================================
 nanbeige_npu::nanbeige_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> nanbeige_npu::forward(int ids){
@@ -382,6 +396,7 @@ int nanbeige_npu::write_state_kv(const hybrid_engine_state& state){
 }
 
 nanbeige_npu::~nanbeige_npu(){
+    Impl::_aie2_unregister(this);
     delete this->_impl;
 }
 

@@ -383,7 +383,8 @@ jobs:
             dist-xrt/lib/libwhisper_npu.so \
             dist-xrt/lib/libqwen2_npu.so \
             dist-xrt/lib/libphi4_npu.so \
-            dist-xrt/lib/libgemma_text_npu.so; do
+            dist-xrt/lib/libgemma_text_npu.so \
+            dist-xrt/lib/libnanbeige_npu.so; do
             test -e "${f}" || { echo "::error::Missing staged file: ${f}"; exit 1; }
           done
           test -d dist-xrt/xclbins_aie2 || { echo "::error::Missing staged xclbins_aie2/"; exit 1; }

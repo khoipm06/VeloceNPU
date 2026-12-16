@@ -100,6 +100,7 @@ bool Nanbeige::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
 
 std::string Nanbeige::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
     //header_print("is_cancelled", is_cancelled);
+    ProfileFlushGuard profile_flush_guard{this};
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -195,6 +196,7 @@ std::string Nanbeige::generate(chat_meta_info_t& meta_info, int length_limit, st
 }
 
 std::string Nanbeige::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {
+    ProfileFlushGuard profile_flush_guard{this};
     if (!this->insert(meta_info, input)) {
         return "";
     }

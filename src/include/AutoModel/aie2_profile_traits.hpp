@@ -11,6 +11,7 @@ class gemma_text_npu;
 class lfm2_npu;
 class lfm3_npu;
 class llama_npu;
+class nanbeige_npu;
 class phi4_npu;
 class qwen2_npu;
 class qwen3_npu;
@@ -29,6 +30,12 @@ template <>
 struct EngineProfileTraits<llama_npu> {
     static constexpr const char* flush_symbol = "llama_npu_flush_profile";
     static constexpr const char* windows_module = "llama_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<nanbeige_npu> {
+    static constexpr const char* flush_symbol = "nanbeige_npu_flush_profile";
+    static constexpr const char* windows_module = "nanbeige_npu.dll";
 };
 
 template <>

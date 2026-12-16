@@ -968,6 +968,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "qwen2.5-it:3b",
         "phi4-mini-it:4b",
         "gemma3:1b",
+        "nanbeige4.1:3b",
     };
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm2", "lfm2.5-tk",
@@ -979,6 +980,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "qwen2",
         "phi4",
         "gemma3-text",
+        "nanbeige",
     };
     std::set<std::string> actual_qualified_tags;
     for (const auto& tag : models.all_tags) {

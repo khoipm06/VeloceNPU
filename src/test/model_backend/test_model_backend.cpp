@@ -476,6 +476,8 @@ void test_engine_profile_traits() {
 
     TEST_REQUIRE(std::string(EngineProfileTraits<llama_npu>::flush_symbol) == "llama_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<llama_npu>::windows_module) == "llama_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<nanbeige_npu>::flush_symbol) == "nanbeige_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<nanbeige_npu>::windows_module) == "nanbeige_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen2_npu>::flush_symbol) == "qwen2_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen2_npu>::windows_module) == "qwen2_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_npu>::flush_symbol) == "qwen3_npu_flush_profile");
