@@ -16,6 +16,7 @@
 #include "d3_npu_aie2.hpp"
 #include "gemma4_12b_npu_aie2.hpp"
 #include "gemma4e_npu_aie2.hpp"
+#include "gemma4e_dflash_aie2.hpp"
 #include "qwen3_8mtp_npu_aie2.hpp"
 #include "hy_mem_npu_aie2.hpp"
 #include "inkling2_npu_aie2.hpp"
@@ -2175,6 +2176,110 @@ int run_avx512_helper_process() {
 #endif
 }
 
+void test_gemma4e_dflash_swa_and_mtp_ops_scalar() {
+    using namespace flm::gemma4e_dflash_aie2;
+
+    // 1. Linear SWA window indexing vs ring SWA vs global attention.
+    check_true(swa_kv_row_index(1234, 0, 512) == 1234, "gemma4e_dflash global row index");
+    check_true(swa_kv_row_index(1050, 512, 512) == 538, "gemma4e_dflash linear SWA row index");
+    check_true(swa_kv_row_index(512, 512, 512) == 0, "gemma4e_dflash linear SWA base row");
+    check_true(swa_kv_row_index(1050, 512, -1) == 26, "gemma4e_dflash ring SWA fallback");
+
+    // 2. MTP base_head_norm (RMSNorm eps=1e-6 * final_norm).
+    {
+        const uint16_t x[4] = {
+            scalar_f32_to_bf16(3.0f), scalar_f32_to_bf16(4.0f),
+            scalar_f32_to_bf16(0.0f), scalar_f32_to_bf16(0.0f)};
+        const uint16_t w[4] = {
+            scalar_f32_to_bf16(1.0f), scalar_f32_to_bf16(2.0f),
+            scalar_f32_to_bf16(1.0f), scalar_f32_to_bf16(1.0f)};
+        uint16_t out[4] = {};
+        mtp_base_head_norm_scalar(x, w, out, 4);
+        // rms = sqrt((9+16)/4 + 1e-6) = 2.5 -> x0*w0/rms = 1.2, x1*w1/rms = 3.2
+        check_true(std::fabs(scalar_bf16_to_f32(out[0]) - 1.2f) < 0.02f, "gemma4e_dflash mtp base_head_norm[0]");
+        check_true(std::fabs(scalar_bf16_to_f32(out[1]) - 3.2f) < 0.03f, "gemma4e_dflash mtp base_head_norm[1]");
+        check_true(scalar_bf16_to_f32(out[2]) == 0.0f && scalar_bf16_to_f32(out[3]) == 0.0f,
+                   "gemma4e_dflash mtp base_head_norm zeros");
+    }
+
+    // 3. MTP half-split RoPE across 2 heads (dim=4, half=2: lane 0 rotated 90 deg, lane 1 identity 0 deg).
+    {
+        const uint16_t q_in[8] = {
+            scalar_f32_to_bf16(2.0f), scalar_f32_to_bf16(5.0f),
+            scalar_f32_to_bf16(3.0f), scalar_f32_to_bf16(7.0f),
+            scalar_f32_to_bf16(-1.0f), scalar_f32_to_bf16(4.0f),
+            scalar_f32_to_bf16(6.0f), scalar_f32_to_bf16(-2.0f)};
+        const uint16_t cs[4] = {
+            scalar_f32_to_bf16(0.0f), scalar_f32_to_bf16(1.0f),  // cos
+            scalar_f32_to_bf16(1.0f), scalar_f32_to_bf16(0.0f)}; // sin
+        uint16_t q_out[8] = {};
+        mtp_apply_rope_scalar(q_in, cs, q_out, 8, 4);
+        // Head 0: lane0 (2,3)->(-3,2); lane1 (5,7)->(5,7)
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[0]) - (-3.0f)) < 1e-3f, "gemma4e_dflash mtp rope h0 l0");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[1]) - 5.0f) < 1e-3f, "gemma4e_dflash mtp rope h0 l1");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[2]) - 2.0f) < 1e-3f, "gemma4e_dflash mtp rope h0 r0");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[3]) - 7.0f) < 1e-3f, "gemma4e_dflash mtp rope h0 r1");
+        // Head 1: lane0 (-1,6)->(-6,-1); lane1 (4,-2)->(4,-2)
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[4]) - (-6.0f)) < 1e-3f, "gemma4e_dflash mtp rope h1 l0");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[5]) - 4.0f) < 1e-3f, "gemma4e_dflash mtp rope h1 l1");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[6]) - (-1.0f)) < 1e-3f, "gemma4e_dflash mtp rope h1 r0");
+        check_true(std::fabs(scalar_bf16_to_f32(q_out[7]) - (-2.0f)) < 1e-3f, "gemma4e_dflash mtp rope h1 r1");
+    }
+
+    // 4. MTP gelu_mul parity.
+    {
+        const uint16_t g[2] = {scalar_f32_to_bf16(0.0f), scalar_f32_to_bf16(1.0f)};
+        const uint16_t u[2] = {scalar_f32_to_bf16(3.0f), scalar_f32_to_bf16(2.0f)};
+        uint16_t o[2] = {};
+        mtp_gelu_mul_scalar(g, u, o, 2);
+        check_true(scalar_bf16_to_f32(o[0]) == 0.0f, "gemma4e_dflash mtp gelu_mul(0)");
+        check_true(std::fabs(scalar_bf16_to_f32(o[1]) - (0.841192f * 2.0f)) < 0.02f, "gemma4e_dflash mtp gelu_mul(1)");
+    }
+
+    // 5. MTP 4-head GQA 2:1 attention with wrap-around first_slot + empty-KV guard.
+    {
+        constexpr uint32_t cap = 4;
+        constexpr uint32_t d = 2;
+        constexpr uint64_t v_off = cap * 2 * d;
+        std::vector<uint16_t> kv(2 * v_off, 0);
+        // Active tokens: tok=0 -> slot 3, tok=1 -> slot 0 (first_slot=3, valid_length=2).
+        // kvhead 0: slot 3 K=(10,0), V=(1,2); slot 0 K=(0,10), V=(3,4).
+        // kvhead 1: slot 3 K=(0,10), V=(5,6); slot 0 K=(10,0), V=(7,8).
+        auto set_kv = [&](uint64_t base, uint32_t slot, uint32_t kvh, float a, float b) {
+            kv[base + (slot * 2 + kvh) * d + 0] = scalar_f32_to_bf16(a);
+            kv[base + (slot * 2 + kvh) * d + 1] = scalar_f32_to_bf16(b);
+        };
+        set_kv(0, 3, 0, 10.0f, 0.0f);
+        set_kv(v_off, 3, 0, 1.0f, 2.0f);
+        set_kv(0, 0, 0, 0.0f, 10.0f);
+        set_kv(v_off, 0, 0, 3.0f, 4.0f);
+        set_kv(0, 3, 1, 0.0f, 10.0f);
+        set_kv(v_off, 3, 1, 5.0f, 6.0f);
+        set_kv(0, 0, 1, 10.0f, 0.0f);
+        set_kv(v_off, 0, 1, 7.0f, 8.0f);
+
+        // Q heads: h0=(1,0)->kvh0 slot3 V=(1,2); h1=(0,1)->kvh0 slot0 V=(3,4);
+        //          h2=(0,1)->kvh1 slot3 V=(5,6); h3=(1,0)->kvh1 slot0 V=(7,8).
+        const uint16_t q[8] = {
+            scalar_f32_to_bf16(1.0f), scalar_f32_to_bf16(0.0f),
+            scalar_f32_to_bf16(0.0f), scalar_f32_to_bf16(1.0f),
+            scalar_f32_to_bf16(0.0f), scalar_f32_to_bf16(1.0f),
+            scalar_f32_to_bf16(1.0f), scalar_f32_to_bf16(0.0f)};
+        uint16_t out[8] = {};
+        mtp_attention_scalar(q, kv.data(), v_off, cap, 2, d, 3, out);
+        const float want[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        for (int i = 0; i < 8; ++i) {
+            check_true(std::fabs(scalar_bf16_to_f32(out[i]) - want[i]) < 0.02f, "gemma4e_dflash mtp attention GQA");
+        }
+        uint16_t empty_out[8];
+        for (int i = 0; i < 8; ++i) empty_out[i] = 0xBEEF;
+        mtp_attention_scalar(q, kv.data(), v_off, cap, 0, d, 0, empty_out);
+        for (int i = 0; i < 8; ++i) {
+            check_true(empty_out[i] == 0, "gemma4e_dflash mtp attention empty KV zeroed");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2193,6 +2298,7 @@ int main() {
     test_d3_q4k_and_vision_unpack_scalar();
     test_gemma4_12b_q40_q80_and_softcap_scalar();
     test_gemma4e_blocked_tile_pos_and_postop_scalar();
+    test_gemma4e_dflash_swa_and_mtp_ops_scalar();
     test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar();
     test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar();
     test_inkling2_qmat_vision_tile_and_situ_scalar();

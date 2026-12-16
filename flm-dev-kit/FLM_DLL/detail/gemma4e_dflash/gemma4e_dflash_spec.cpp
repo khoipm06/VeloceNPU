@@ -66,8 +66,24 @@ int gemma4e_dflash::Impl::spec_tap_index(int layer) const {
 
 void gemma4e_dflash::Impl::spec_capture_tap(int t) {
     // x slot 0 holds the hidden state after layer kTapLayers[t]
-    this->x.sync_from_device();
+    if (!this->is_aie2) this->x.sync_from_device();
     std::memcpy(this->spec->tap_cur.data() + (size_t)t * D, this->x.data(), (size_t)D * sizeof(bf16));
+}
+
+void gemma4e_dflash::Impl::spec_record_aie2_tap(int layer_idx, int q_pos_begin, const bf16* rows, int L, bool to_cur) {
+    if (this->spec == nullptr || !this->spec->draft_loaded || this->spec->mtp || rows == nullptr || L <= 0) return;
+    const int t = this->spec_tap_index(layer_idx);
+    if (t < 0) return;
+    if (to_cur) {
+        std::memcpy(this->spec->tap_cur.data() + (size_t)t * D, rows, (size_t)D * sizeof(bf16));
+        return;
+    }
+    const int m = std::min(L, kRing);
+    for (int i = L - m; i < L; i++) {
+        const long long p = static_cast<long long>(q_pos_begin) + i;
+        std::memcpy(this->spec->tap_ring.data() + ((size_t)(p % kRing) * kTaps + t) * D,
+                    rows + (size_t)i * D, (size_t)D * sizeof(bf16));
+    }
 }
 
 void gemma4e_dflash::Impl::spec_join_inject() {
@@ -92,7 +108,7 @@ void gemma4e_dflash::Impl::spec_forward_end() {
         S.ema_t_plain = S.ema_t_plain > 0 ? 0.8 * S.ema_t_plain + 0.2 * ms : ms;
     }
     if (S.mtp) {
-        this->x.sync_from_device();
+        if (!this->is_aie2) this->x.sync_from_device();
         S.mtp_hidden.assign(this->x.data(), this->x.data() + D);
         return;
     }
@@ -136,7 +152,7 @@ bool gemma4e_dflash::Impl::spec_taps_wanted() const { return this->spec->draft_l
 void gemma4e_dflash::Impl::spec_prefill_end(int L) {
     Spec& S = *this->spec;
     if (S.mtp) {
-        this->x.sync_from_device();
+        if (!this->is_aie2) this->x.sync_from_device();
         S.mtp_hidden.assign(this->x.data(), this->x.data() + D);
         return;
     }
@@ -203,7 +219,7 @@ bool gemma4e_dflash::Impl::load_draft(const std::string& draft_dir) {
     S.draft.reset();
     S.draft_loaded = true;
     // the segmented runlist (taps) replaces the single one from now on
-    if (!this->npu->is_preemption_enabled()) {
+    if (!this->is_aie2 && !this->npu->is_preemption_enabled()) {
         this->seg_runs.clear();
         for (int s = 0; s < kTaps + 1; s++) this->seg_runs.push_back(layer_app_manager->create_runlist());
     }
@@ -281,6 +297,12 @@ void gemma4e_dflash::Impl::spec_sync_draft_ctx(int ctx) {
 int gemma4e_dflash::Impl::spec_lm_head_argmax(const bf16* hidden, const bf16* norm_w) {
     std::memcpy(this->x.data(), hidden, (size_t)D * sizeof(bf16));
     std::memcpy(this->x.data() + D, norm_w, (size_t)D * sizeof(bf16));
+    if (this->is_aie2) {
+        this->aie2_bridge->lm_head_q41(
+            this->logits.data(), this->x.data(), this->lm_head_weights.data(),
+            D, vocab_size, vocab_size_padded, final_logit_softcapping);
+        return argmax_bf16(this->logits_valid.data(), this->vocab_size);
+    }
     this->x.sync_to_device();
     this->lm_head_run.start();
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
@@ -514,7 +536,9 @@ void gemma4e_dflash::Impl::dflash_commit(int n_keep) {
         // layers costs milliseconds per cycle); host writes of whole rows need no invalidate first
         auto zero_range = [&](buffer<bf16>& kv, size_t plane_off_elems, size_t row0, size_t row1, size_t dk) {
             std::memset(kv.data() + plane_off_elems + row0 * dk, 0, (row1 - row0) * dk * sizeof(bf16));
-            gemma4e_dflash_bo::flush_range(kv, (plane_off_elems + row0 * dk) * sizeof(bf16), (row1 - row0) * dk * sizeof(bf16));
+            if (!this->is_aie2) {
+                gemma4e_dflash_bo::flush_range(kv, (plane_off_elems + row0 * dk) * sizeof(bf16), (row1 - row0) * dk * sizeof(bf16));
+            }
         };
         const size_t r0 = (size_t)ctx0 + n_keep, r1 = (size_t)ctx0 + written;
         for (size_t li = 0; li < S.swa_layers.size(); li++) {

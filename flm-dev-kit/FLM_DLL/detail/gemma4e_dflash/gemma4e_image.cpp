@@ -4,6 +4,7 @@
 #include "gemma4e_prof.hpp"
 #include "flm_override.hpp"
 #include "gemma4e_image.hpp"
+#include "gemma4e_dflash_aie2.hpp"
 
 #include <thread>
 #include <vector>
@@ -28,8 +29,10 @@ Gemma4e_ImageEncoder::~Gemma4e_ImageEncoder()
 {
 }
 
-Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_dflash* parent_npu_ptr)
-    : config(config), npu(npu_instance), model_path(config.model_path), parent_npu_ptr(parent_npu_ptr)
+Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, gemma4e_dflash* parent_npu_ptr,
+                                           flm::gemma4e_dflash_aie2::Aie2Bridge* aie2_bridge)
+    : config(config), npu(npu_instance), model_path(config.model_path), parent_npu_ptr(parent_npu_ptr),
+      aie2_bridge_(aie2_bridge)
 {
 
     //TODO: FIXME:hi
@@ -70,32 +73,38 @@ Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager 
 
     // #endif
 
-    this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
-    this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
-    this->proj_high_precision = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm_high_precision.xclbin"));
+    if (!this->aie2_bridge_) {
+        this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
+        this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
+        this->proj_high_precision = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm_high_precision.xclbin"));
 
-    this->flash_attention_app = this->fla->create_app();
-    this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();//this->proj->create_app(); //TODO: this might not needeD?
-    this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();//this->proj->create_app();
-    this->patch_embedding_app                          = this->proj_high_precision->create_app();//this->proj->create_app();
-    this->q_proj_app = this->proj->create_app();
-    this->k_proj_app = this->proj->create_app();
-    this->v_proj_app = this->proj->create_app();
-    this->o_proj_app = this->proj->create_app();
-    this->gate_proj_app = this->proj->create_app();
-    this->up_proj_app = this->proj->create_app();
-    this->down_proj_app = this->proj->create_app();
+        this->flash_attention_app = this->fla->create_app();
+        this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();//this->proj->create_app(); //TODO: this might not needeD?
+        this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();//this->proj->create_app();
+        this->patch_embedding_app                          = this->proj_high_precision->create_app();//this->proj->create_app();
+        this->q_proj_app = this->proj->create_app();
+        this->k_proj_app = this->proj->create_app();
+        this->v_proj_app = this->proj->create_app();
+        this->o_proj_app = this->proj->create_app();
+        this->gate_proj_app = this->proj->create_app();
+        this->up_proj_app = this->proj->create_app();
+        this->down_proj_app = this->proj->create_app();
 
-    this->vision_to_language_input_projection_app = this->proj->create_app();
+        this->vision_to_language_input_projection_app = this->proj->create_app();
 
-    for (int layer = 0; layer < this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer++){
-        this->q_proj_apps.push_back(this->proj->create_app());
-        this->k_proj_apps.push_back(this->proj->create_app());
-        this->v_proj_apps.push_back(this->proj->create_app());
-        this->o_proj_apps.push_back(this->proj->create_app());
-        this->gate_proj_apps.push_back(this->proj->create_app());
-        this->up_proj_apps.push_back(this->proj->create_app());
-        this->down_proj_apps.push_back(this->proj->create_app());
+        for (int layer = 0; layer < this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer++){
+            this->q_proj_apps.push_back(this->proj->create_app());
+            this->k_proj_apps.push_back(this->proj->create_app());
+            this->v_proj_apps.push_back(this->proj->create_app());
+            this->o_proj_apps.push_back(this->proj->create_app());
+            this->gate_proj_apps.push_back(this->proj->create_app());
+            this->up_proj_apps.push_back(this->proj->create_app());
+            this->down_proj_apps.push_back(this->proj->create_app());
+        }
+    } else {
+        this->fla = nullptr;
+        this->proj = nullptr;
+        this->proj_high_precision = nullptr;
     }
     for (int op = 0; op < 7; op++){
         this->proj_seq_len_built[op].assign(this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS, -1);
@@ -127,7 +136,7 @@ void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
         buffer<bf16> temp_buffer;
 
         q4nx.load_weights(temp_buffer,"model.vision.patch_embedder.position_embedding_table" );
-        this->patch_embedder_position_embedding_table = this->patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>(
+        this->patch_embedder_position_embedding_table = this->alloc_buf(this->patch_embedder_posisiton_embedding_dim_0_app,
             temp_buffer.size()
         );
         memcpy(this->patch_embedder_position_embedding_table.data(), temp_buffer.data(), temp_buffer.size()*sizeof(bf16));
@@ -135,7 +144,7 @@ void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
     {
         buffer<bf16> temp_buffer;
         q4nx.load_weights(temp_buffer,"model.vision.patch_embd.weight" );
-        this->patch_embd_weight = this->patch_embedding_app.create_bo_buffer<bf16>(
+        this->patch_embd_weight = this->alloc_buf(this->patch_embedding_app,
             temp_buffer.size()
         );
         memcpy(this->patch_embd_weight.data(), temp_buffer.data(), temp_buffer.size()*sizeof(bf16));
@@ -143,7 +152,7 @@ void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
     {
         buffer<bf16> temp_buffer;
         q4nx.load_weights(temp_buffer,"model.vision.embedding_projection.weight" );
-        this->vision_to_language_input_projection_weight = this->vision_to_language_input_projection_app.create_bo_buffer<bf16>(
+        this->vision_to_language_input_projection_weight = this->alloc_buf(this->vision_to_language_input_projection_app,
             temp_buffer.size()
         );
         memcpy(this->vision_to_language_input_projection_weight.data(), temp_buffer.data(), temp_buffer.size()*sizeof(bf16));
@@ -151,44 +160,44 @@ void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
 
     for(int layer_id=0; layer_id < this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer_id++){
 
-        this->q_proj_weight[layer_id] = this->q_proj_app.create_bo_buffer<bf16>(
+        this->q_proj_weight[layer_id] = this->alloc_buf(this->q_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
         q4nx.load_weights(this->q_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".vision_attn.q_proj.weight"
         );
 
-        this->k_proj_weight[layer_id] = this->k_proj_app.create_bo_buffer<bf16>(
+        this->k_proj_weight[layer_id] = this->alloc_buf(this->k_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
         q4nx.load_weights(this->k_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".vision_attn.k_proj.weight"
         );
-        this->v_proj_weight[layer_id] = this->v_proj_app.create_bo_buffer<bf16>(
+        this->v_proj_weight[layer_id] = this->alloc_buf(this->v_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
         q4nx.load_weights(this->v_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".vision_attn.v_proj.weight"
         );
-        this->o_proj_weight[layer_id] = this->o_proj_app.create_bo_buffer<bf16>(
+        this->o_proj_weight[layer_id] = this->alloc_buf(this->o_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
         q4nx.load_weights(this->o_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".vision_attn.out_proj.weight"
         );
-        this->gate_proj_weight[layer_id] = this->gate_proj_app.create_bo_buffer<bf16>(
+        this->gate_proj_weight[layer_id] = this->alloc_buf(this->gate_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
         );
         q4nx.load_weights(this->gate_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".ffn.gate_proj.weight"
         );
-        this->up_proj_weight[layer_id] = this->up_proj_app.create_bo_buffer<bf16>(
+        this->up_proj_weight[layer_id] = this->alloc_buf(this->up_proj_app,
             (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
         );
         q4nx.load_weights(this->up_proj_weight[layer_id],
           "model.vision."+std::to_string(layer_id)+".ffn.up_proj.weight"
         );
-        this->down_proj_weight[layer_id] = this->down_proj_app.create_bo_buffer<bf16>(
+        this->down_proj_weight[layer_id] = this->alloc_buf(this->down_proj_app,
             (size_t)Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
         q4nx.load_weights(this->down_proj_weight[layer_id],
@@ -439,6 +448,15 @@ static const bool kNoVisionCache = []{ const char* e = std::getenv("FLM_GEMMA4E_
 void Gemma4e_ImageEncoder::build_position_table(int seq_len_padded){
     const size_t POS = this->parent_npu_ptr->GEMMA4E_POSITION_EMBEDDING_SIZE;
     const size_t H = Padded_GEMMA4E_VISION_HIDDEN_SIZE;
+    if (this->aie2_bridge_) {
+        this->pos_table_rm_.resize(2 * POS * H);
+        flm::gemma4e_dflash_aie2::unpack_position_table_2d(
+            reinterpret_cast<const uint16_t*>(patch_embedder_position_embedding_table.data()),
+            static_cast<int>(POS), static_cast<int>(H),
+            static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N),
+            reinterpret_cast<uint16_t*>(this->pos_table_rm_.data()));
+        return;
+    }
     buffer<bf16> one_shot_buffer = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>((size_t)seq_len_padded * 2 * POS);
     buffer<bf16> position_embedding_table_output = patch_embedder_posisiton_embedding_dim_0_app.create_bo_buffer<bf16>((size_t)seq_len_padded * 2 * H);
     bf16* one_shot_x = one_shot_buffer.data();
@@ -541,60 +559,60 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     DEBUG_BLOCK(1,
     std::cout <<"seq_len_pad_requirement_for_MM is " << seq_len_pad_requirement_for_MM << std::endl;
     )
-    buffer<bf16> patch_emb_input = patch_embedding_app.create_bo_buffer<bf16>(
+    buffer<bf16> patch_emb_input = alloc_buf(patch_embedding_app,
         (size_t)seq_len_padded *this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> patch_emb_output = patch_embedding_app.create_bo_buffer<bf16>(
+    buffer<bf16> patch_emb_output = alloc_buf(patch_embedding_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
-    buffer<bf16> q_projection_input= q_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> q_projection_input= alloc_buf(q_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> k_projection_input = k_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> k_projection_input = alloc_buf(k_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> v_projection_input = v_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-
-    buffer<bf16> q_projection_output= q_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> k_projection_output = k_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> v_projection_output = v_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> v_projection_input = alloc_buf(v_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
-    buffer<bf16> attention_output = this->flash_attention_app.create_bo_buffer<bf16>(
+    buffer<bf16> q_projection_output= alloc_buf(q_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> o_projection_output = o_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> k_projection_output = alloc_buf(k_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-
-    buffer<bf16> gate_input = gate_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> up_input = up_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> v_projection_output = alloc_buf(v_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
-    buffer<bf16> gate_output = gate_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> attention_output = alloc_buf(this->flash_attention_app,
+        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
+    );
+    buffer<bf16> o_projection_output = alloc_buf(o_proj_app,
+        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
+    );
+
+    buffer<bf16> gate_input = alloc_buf(gate_proj_app,
+        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
+    );
+    buffer<bf16> up_input = alloc_buf(up_proj_app,
+        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
+    );
+
+    buffer<bf16> gate_output = alloc_buf(gate_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
     );
-    buffer<bf16> up_output = up_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> up_output = alloc_buf(up_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
     );
-    buffer<bf16> down_output = down_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> down_output = alloc_buf(down_proj_app,
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
     //     // memset the buffer to zero
 
-    {
+    if (!this->aie2_bridge_) {
 
         uint32_t ADD_BIAS = false;// no bias at all for all the mm
         if (kNoVisionCache || this->pre_seq_built_ != seq_len_padded) {
@@ -733,10 +751,21 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     #if DEBUG_PRINT_ENCODE_TIME_DETAIL
         auto patch_emb_start_time = std::chrono::high_resolution_clock::now();
     #endif
-    patch_emb_input.sync_to_device();
-    patch_embd_weight.sync_to_device();
-    FLM_OVERRIDE(vision_patch_embed, patch_embedding_app(patch_emb_input,patch_embd_weight, patch_emb_output  ));
-    patch_emb_output.sync_from_device();
+    if (this->aie2_bridge_) {
+        this->aie2_bridge_->blocked_bf16_mm(
+            patch_emb_output.data(), static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE),
+            patch_emb_input.data(), static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE),
+            patch_embd_weight.data(), seq_len,
+            static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE),
+            static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE),
+            static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N),
+            false, flm::gemma4e_dflash_aie2::BlockedAct::None, false, 0.0f, 0.0f);
+    } else {
+        patch_emb_input.sync_to_device();
+        patch_embd_weight.sync_to_device();
+        FLM_OVERRIDE(vision_patch_embed, patch_embedding_app(patch_emb_input,patch_embd_weight, patch_emb_output  ));
+        patch_emb_output.sync_from_device();
+    }
     #if DEBUG_PRINT_ENCODE_TIME_DETAIL
         auto patch_emb_end_time = std::chrono::high_resolution_clock::now();
         std::chrono::duration<double, std::milli> patch_emb_duration = patch_emb_end_time - patch_emb_start_time;
@@ -1048,6 +1077,74 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         // }
         // #endif
 
+        if (this->aie2_bridge_) {
+            const int H_pad = static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+            simd_clamp(hidden_state.data(), q_projection_input.data(),
+                       this->input_q_min[layer_idx], this->input_q_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                q_projection_output.data(), H_pad, q_projection_input.data(), H_pad,
+                this->q_proj_weight[layer_idx].data(), seq_len, H_pad, H_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_q_min[layer_idx]),
+                static_cast<float>(this->output_q_max[layer_idx]));
+
+            simd_clamp(hidden_state.data(), k_projection_input.data(),
+                       this->input_k_min[layer_idx], this->input_k_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                k_projection_output.data(), H_pad, k_projection_input.data(), H_pad,
+                this->k_proj_weight[layer_idx].data(), seq_len, H_pad, H_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_k_min[layer_idx]),
+                static_cast<float>(this->output_k_max[layer_idx]));
+
+            simd_clamp(hidden_state.data(), v_projection_input.data(),
+                       this->input_v_min[layer_idx], this->input_v_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                v_projection_output.data(), H_pad, v_projection_input.data(), H_pad,
+                this->v_proj_weight[layer_idx].data(), seq_len, H_pad, H_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_v_min[layer_idx]),
+                static_cast<float>(this->output_v_max[layer_idx]));
+
+            const size_t total_heads = static_cast<size_t>(seq_len) *
+                (this->parent_npu_ptr->GEMMA4E_VISION_HIDDEN_SIZE / this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM);
+            const size_t hd = this->parent_npu_ptr->GEMMA4E_VISION_HEAD_DIM;
+            simd_rms_norm(q_projection_output.data(), this->q_norm_weight[layer_idx].data(),
+                          q_projection_output.data(), total_heads, hd, total_heads, hd);
+            apply_multidimensional_rope(q_projection_output.data(), cos_emb.data(), sin_emb.data(),
+                                        seq_len, this->parent_npu_ptr->GEMMA4E_VISION_NUM_ATTENTION_HEADS, hd);
+            simd_rms_norm(k_projection_output.data(), this->k_norm_weight[layer_idx].data(),
+                          k_projection_output.data(), total_heads, hd, total_heads, hd);
+            apply_multidimensional_rope(k_projection_output.data(), cos_emb.data(), sin_emb.data(),
+                                        seq_len, this->parent_npu_ptr->GEMMA4E_VISION_NUM_ATTENTION_HEADS, hd);
+            simd_rms_norm(v_projection_output.data(), v_projection_output.data(),
+                          total_heads, hd, total_heads, hd);
+
+            memset(attention_output.data(), 0, attention_output.size() * sizeof(bf16));
+            this->aie2_bridge_->vision_mha(
+                attention_output.data(), q_projection_output.data(),
+                k_projection_output.data(), v_projection_output.data(),
+                seq_len_per_image, start_seq_len_index_per_image, H_pad,
+                static_cast<int>(this->parent_npu_ptr->GEMMA4E_VISION_NUM_ATTENTION_HEADS),
+                static_cast<int>(hd));
+
+            simd_clamp(attention_output.data(), attention_output.data(),
+                       this->input_o_min[layer_idx], this->input_o_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                o_projection_output.data(), H_pad, attention_output.data(), H_pad,
+                this->o_proj_weight[layer_idx].data(), seq_len, H_pad, H_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_o_min[layer_idx]),
+                static_cast<float>(this->output_o_max[layer_idx]));
+        } else {
         if (kNoVisionCache || this->proj_seq_len_built[0][layer_idx] != (int)seq_len_padded) {
             generate_mm_sequence<bf16, bf16>(*this->q_proj_apps[layer_idx].seq(),
                 seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
@@ -1111,7 +1208,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
             memset(k_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
             k_projection_input.sync_to_device();
 
-        flm::npu::wait_for_completion(q_proj_run, "q_proj_run");
+        flm::npu::wait_for_completion(q_proj_run, "Gemma4 vision Q projection");
         PROF_TICK("vis.q_proj");
         q_projection_output.sync_from_device();
 
@@ -1150,7 +1247,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
             memset(v_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
             v_projection_input.sync_to_device();
 
-        flm::npu::wait_for_completion(k_proj_run, "k_proj_run");
+        flm::npu::wait_for_completion(k_proj_run, "Gemma4 vision K projection");
         PROF_TICK("vis.k_proj");
         k_projection_output.sync_from_device();
 
@@ -1191,7 +1288,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         PROF_TICK("cpu.apply_multidimensional_rope");
             k_projection_output.sync_to_device();
 
-        flm::npu::wait_for_completion(v_proj_run, "v_proj_run");
+        flm::npu::wait_for_completion(v_proj_run, "Gemma4 vision V projection");
         PROF_TICK("vis.v_proj");
         v_projection_output.sync_from_device();
 
@@ -1290,7 +1387,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         this->proj_seq_len_built[3][layer_idx] = (int)seq_len_padded; }
         PROF_TICK("cpu.generate_mm_sequence");
 
-        flm::npu::wait_for_completion(attention_run, "attention_run");
+        flm::npu::wait_for_completion(attention_run, "Gemma4 vision attention");
         PROF_TICK("vis.attention");
         attention_output.sync_from_device();
 
@@ -1342,6 +1439,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         FLM_OVERRIDE(vision_o_proj, this->o_proj_apps[layer_idx](attention_output, this->o_proj_weight[layer_idx], o_projection_output ), layer_idx);
         o_projection_output.sync_from_device();
         PROF_TICK("vis.o_proj");
+        }
 
         simd_rms_norm(
             o_projection_output.data(),
@@ -1460,6 +1558,44 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         }
         #endif
 
+        if (this->aie2_bridge_) {
+            const int H_pad = static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+            const int M_pad = static_cast<int>(Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE);
+            simd_clamp(hidden_state.data(), gate_input.data(),
+                       this->input_gate_min[layer_idx], this->input_gate_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                gate_output.data(), M_pad, gate_input.data(), H_pad,
+                this->gate_proj_weight[layer_idx].data(), seq_len, H_pad, M_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::GeluTanh, true,
+                static_cast<float>(this->output_gate_min[layer_idx]),
+                static_cast<float>(this->output_gate_max[layer_idx]));
+
+            simd_clamp(hidden_state.data(), up_input.data(),
+                       this->input_up_min[layer_idx], this->input_up_max[layer_idx],
+                       static_cast<size_t>(seq_len) * H_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                up_output.data(), M_pad, up_input.data(), H_pad,
+                this->up_proj_weight[layer_idx].data(), seq_len, H_pad, M_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_up_min[layer_idx]),
+                static_cast<float>(this->output_up_max[layer_idx]));
+
+            simd_mul(gate_output.data(), up_output.data(), gate_output.data(),
+                     static_cast<size_t>(seq_len) * M_pad);
+            simd_clamp(gate_output.data(), gate_output.data(),
+                       this->input_down_min[layer_idx], this->input_down_max[layer_idx],
+                       static_cast<size_t>(seq_len) * M_pad);
+            this->aie2_bridge_->blocked_bf16_mm(
+                down_output.data(), H_pad, gate_output.data(), M_pad,
+                this->down_proj_weight[layer_idx].data(), seq_len, M_pad, H_pad,
+                static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+                flm::gemma4e_dflash_aie2::BlockedAct::None, true,
+                static_cast<float>(this->output_down_min[layer_idx]),
+                static_cast<float>(this->output_down_max[layer_idx]));
+        } else {
             simd_clamp(
                 hidden_state.data(),
                 gate_input.data(),
@@ -1520,7 +1656,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         this->proj_seq_len_built[5][layer_idx] = (int)seq_len_padded; }
         PROF_TICK("cpu.generate_mm_sequence");
 
-        flm::npu::wait_for_completion(gate_proj_run, "gate_proj_run");
+        flm::npu::wait_for_completion(gate_proj_run, "Gemma4 vision gate projection");
         PROF_TICK("vis.gate_proj");
         gate_output.sync_from_device();
 
@@ -1572,7 +1708,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         this->proj_seq_len_built[6][layer_idx] = (int)seq_len_padded; }
         PROF_TICK("cpu.generate_mm_sequence");
 
-        flm::npu::wait_for_completion(up_proj_run, "up_proj_run");
+        flm::npu::wait_for_completion(up_proj_run, "Gemma4 vision up projection");
         PROF_TICK("vis.up_proj");
         up_output.sync_from_device();
 
@@ -1642,6 +1778,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
         FLM_OVERRIDE(vision_down_proj, this->down_proj_apps[layer_idx](gate_output, this->down_proj_weight[layer_idx], down_output), layer_idx);
         down_output.sync_from_device();
         PROF_TICK("vis.down_proj");
+        }
 
         #if DEBUG_PRINT_ENCODE_ERROR_METRICS
         {
@@ -1893,14 +2030,15 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     }
     #endif
 
-    buffer<bf16> language_embed_input = this->vision_to_language_input_projection_app.create_bo_buffer<bf16>(
+    buffer<bf16> language_embed_input = alloc_buf(this->vision_to_language_input_projection_app,
         padded_vision_output_token_size* Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
     memset(language_embed_input.data(), 0, padded_vision_output_token_size* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16)); // zero padding for padded tokens
 
-    buffer<bf16> language_embed_output = this->vision_to_language_input_projection_app.create_bo_buffer<bf16>(
+    buffer<bf16> language_embed_output = alloc_buf(this->vision_to_language_input_projection_app,
         padded_vision_output_token_size * this->parent_npu_ptr->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE
     );
+    memset(language_embed_output.data(), 0, language_embed_output.size() * sizeof(bf16));
 
     simd_rms_norm(
         pooling_output.data(),
@@ -1911,6 +2049,17 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     );
         PROF_TICK("cpu.simd_rms_norm");
 
+    if (this->aie2_bridge_) {
+        const int out_dim = static_cast<int>(this->parent_npu_ptr->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE);
+        this->aie2_bridge_->blocked_bf16_mm(
+            language_embed_output.data(), out_dim,
+            language_embed_input.data(), static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE),
+            this->vision_to_language_input_projection_weight.data(),
+            static_cast<int>(vision_output_token_size),
+            static_cast<int>(Padded_GEMMA4E_VISION_HIDDEN_SIZE), out_dim,
+            static_cast<int>(MM_tile_K), static_cast<int>(MM_tile_N), false,
+            flm::gemma4e_dflash_aie2::BlockedAct::None, false, 0.0f, 0.0f);
+    } else {
         if (kNoVisionCache || this->final_proj_seq_built_ != (int)padded_vision_output_token_size) {
     generate_mm_sequence<bf16, bf16>(*this->vision_to_language_input_projection_app.seq(),
         padded_vision_output_token_size, Padded_GEMMA4E_VISION_HIDDEN_SIZE,this->parent_npu_ptr->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE,  //TODO: FIXME:
@@ -1932,6 +2081,7 @@ std::vector<bf16> Gemma4e_ImageEncoder::encode( void* image_payload_ptr)
     this->vision_to_language_input_projection_weight.sync_to_device();
     FLM_OVERRIDE(vision_to_language_proj, this->vision_to_language_input_projection_app(language_embed_input, this->vision_to_language_input_projection_weight, language_embed_output));
     language_embed_output.sync_from_device();
+    }
 
     #if DEBUG_PRINT_ENCODE_ERROR_METRICS
     {

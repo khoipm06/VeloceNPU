@@ -406,6 +406,7 @@ jobs:
             dist-xrt/lib/libd1o_npu.so \
             dist-xrt/lib/libd3_npu.so \
             dist-xrt/lib/libgemma4_12b_npu.so \
+            dist-xrt/lib/libgemma4e_dflash.so \
             dist-xrt/lib/libgemma4e_npu.so \
             dist-xrt/lib/libparakeet_tdt_npu.so \
             dist-xrt/lib/libcohere_asr_npu.so \

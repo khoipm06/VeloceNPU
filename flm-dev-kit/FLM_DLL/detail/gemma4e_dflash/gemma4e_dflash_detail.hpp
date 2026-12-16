@@ -12,6 +12,7 @@
 #include "gemma4e_audio.hpp"
 #include "embedding_q8_0.hpp"
 #include "gemma4e_prefill.hpp"
+#include "gemma4e_dflash_aie2.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct gemma4e_dflash::Impl{
@@ -146,6 +147,30 @@ struct gemma4e_dflash::Impl{
     bool is_checkpoint_valid;
     bool is_vlm;
     bool is_audio;
+    bool is_aie2 = false;
+    bool aie2_verify_ready = false;
+    std::unique_ptr<flm::gemma4e_dflash_aie2::Aie2Bridge> aie2_bridge;
+    std::vector<bf16> aie2_residual;
+    std::vector<bf16> aie2_hidden;
+    std::vector<bf16> aie2_q;
+    std::vector<bf16> aie2_k;
+    std::vector<bf16> aie2_v;
+    std::vector<bf16> aie2_attn_out;
+    std::vector<bf16> aie2_gate;
+    std::vector<bf16> aie2_up;
+    std::vector<bf16> aie2_pli_embed;
+    std::vector<bf16> aie2_pli_down;
+    std::vector<bf16> aie2_pli_gate;
+    std::vector<bf16> aie2_pli_hid;
+    buffer<bf16> _run_tokens_aie2(const int* ids,
+                                  int L_in,
+                                  void* payload,
+                                  bool all_rows_through_skip = false,
+                                  bf16* all_logits_out = nullptr,
+                                  int logits_stride = 0,
+                                  std::vector<bf16>* mtp_hidden_out = nullptr,
+                                  bool compute_logits = true,
+                                  bool advance_context = true);
     void _allocate_checkpoint_buffers();
 
     kv_row_layout kv_layout() const;
@@ -217,6 +242,7 @@ struct gemma4e_dflash::Impl{
     int  spec_tap_segment(int layer) const;
     int  spec_tap_index(int layer) const;             // 0..4 for layers 5,11,17,23,35, else -1
     void spec_capture_tap(int t);
+    void spec_record_aie2_tap(int layer_idx, int q_pos_begin, const bf16* rows, int L, bool to_cur);
     void spec_forward_begin(int id);
     void spec_forward_end();
     void spec_prefill_begin(const std::vector<int>& ids, int L);

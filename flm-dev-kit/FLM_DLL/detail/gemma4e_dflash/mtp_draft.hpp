@@ -52,9 +52,12 @@ struct mtp_prefix {
     shared_kv_view full;
 };
 
+/// \brief True when the NPU manager requires host/device BO synchronization (false on AIE2 host-coherent path).
+bool mtp_needs_device_sync(npu_xclbin_manager* npu);
+
 /// \brief Synchronize and copy a target KV producer's active token-major planes into an immutable assistant snapshot.
 inline shared_kv_view snapshot_kv(buffer<bf16>& source, uint32_t length, uint32_t source_base, uint32_t source_v_offset,
-                                  bool sliding) {
+                                  bool sliding, bool sync_device = true) {
     const uint32_t capacity = sliding ? 512 : kMaxAssistantContext;
     const uint32_t dim = sliding ? 256 : 512;
     const uint32_t width = 2 * dim; // 2 KV heads for Gemma4-E4B
@@ -62,7 +65,7 @@ inline shared_kv_view snapshot_kv(buffer<bf16>& source, uint32_t length, uint32_
     auto storage = std::make_shared<buffer<bf16>>(uint64_t(capacity) * width * 2);
     const uint32_t first = length - valid;
     const uint32_t value_offset = capacity * width;
-    if (valid > 0) {
+    if (valid > 0 && sync_device) {
         const size_t row_bytes = size_t(width) * sizeof(bf16);
         const size_t src_first = size_t(first - source_base);
         const size_t range_bytes = size_t(valid) * row_bytes;
@@ -128,8 +131,9 @@ template <class Target> mtp_prefix capture_mtp_prefix(Target& target) {
     auto& swa = target.kv_caches[target.last_swa_kv_cache_layer_idx];
     auto& full = target.kv_caches[target.last_global_kv_cache_layer_idx];
 
-    prefix.sliding = snapshot_kv(swa, length, target.swa_base, target.swa_buffer_elems() / 2, true);
-    prefix.full = snapshot_kv(full, length, 0, target.kv_layout().v_offset, false);
+    const bool sync_device = mtp_needs_device_sync(target.npu);
+    prefix.sliding = snapshot_kv(swa, length, target.swa_base, target.swa_buffer_elems() / 2, true, sync_device);
+    prefix.full = snapshot_kv(full, length, 0, target.kv_layout().v_offset, false, sync_device);
     return prefix;
 }
 

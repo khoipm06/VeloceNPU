@@ -54,6 +54,7 @@ target_include_directories(test_aie2_asr_hooks PRIVATE
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/d3_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/gemma4_12b_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/gemma4e_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/gemma4e_dflash"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/qwen3_8mtp_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/hy_mem_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/inkling2_npu"
@@ -79,6 +80,7 @@ target_compile_definitions(test_aie2_asr_hooks PRIVATE
     FLM_D3_AIE2_HELPERS_ONLY=1
     FLM_GEMMA4_12B_AIE2_HELPERS_ONLY=1
     FLM_GEMMA4E_AIE2_HELPERS_ONLY=1
+    FLM_GEMMA4E_DFLASH_AIE2_HELPERS_ONLY=1
     FLM_QWEN3_8MTP_AIE2_HELPERS_ONLY=1
     FLM_HY_MEM_AIE2_HELPERS_ONLY=1
     FLM_INKLING2_AIE2_HELPERS_ONLY=1

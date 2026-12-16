@@ -480,6 +480,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<d3_npu>::windows_module) == "d3_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma4_12b_npu>::flush_symbol) == "gemma4_12b_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma4_12b_npu>::windows_module) == "gemma4_12b_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gemma4e_dflash>::flush_symbol) == "gemma4e_dflash_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gemma4e_dflash>::windows_module) == "gemma4e_dflash.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma4e_npu>::flush_symbol) == "gemma4e_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma4e_npu>::windows_module) == "gemma4e_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<llama_npu>::flush_symbol) == "llama_npu_flush_profile");

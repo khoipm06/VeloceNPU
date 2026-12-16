@@ -984,7 +984,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma4-it:e2b",
         "gemma4-it:e4b",
         "gemma4-it:12b",
+        "gemma4-mtp:e4b",
         "nemotron3.5-bolt:e4b",
+        "nemotron3.5-bolt-dflash:e4b",
         "medgemma:4b",
         "medgemma1.5:4b",
         "translategemma:4b",
@@ -1032,6 +1034,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3",
         "gemma4-12b",
         "gemma4e",
+        "gemma4e-dflash",
         "gpt-oss",
         "nanbeige",
         "hunyuan",
@@ -1067,7 +1070,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("gemma4-it:e2b"));
     TEST_REQUIRE(models.is_model_supported("gemma4-it:e4b"));
     TEST_REQUIRE(models.is_model_supported("gemma4-it:12b"));
+    TEST_REQUIRE(models.is_model_supported("gemma4-mtp:e4b"));
     TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt:e4b"));
+    TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt-dflash:e4b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.6-moe:35b-a3b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.5-dflash2:4b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.8-mtp:27b"));

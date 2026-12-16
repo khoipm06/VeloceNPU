@@ -5,6 +5,7 @@
 
 #include <array>
 #include "mtp_draft.hpp"
+#include "gemma4e_dflash_aie2.hpp"
 #include "nlohmann/json.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/safe_tensors.hpp"
@@ -21,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -427,9 +429,78 @@ std::array<uint16_t, 32> top32_centroids(const std::vector<bf16>& scores) {
     return top;
 }
 
+// Host 4-head GQA 2:1 attention for AIE2 (exact match to mtp_attention.xclbin).
+std::vector<bf16> host_mtp_attention(const std::vector<bf16>& query, const shared_kv_view& kv) {
+    const uint32_t d = kv.head_dim;
+    const uint32_t length = kv.valid_length;
+    std::vector<bf16> out(4 * d, bf16(0.f));
+    if (!kv.storage || kv.capacity == 0 || length == 0) {
+        return out;
+    }
+    const auto* src = kv.storage->data();
+    std::vector<float> scores(length);
+    std::vector<float> acc(d);
+    for (uint32_t head = 0; head < 4; ++head) {
+        const uint32_t kvhead = head / 2;
+        const bf16* qh = query.data() + uint64_t(head) * d;
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (uint32_t tok = 0; tok < length; ++tok) {
+            const uint32_t kv_slot = (kv.first_slot + tok) % kv.capacity;
+            const bf16* kh = src + (uint64_t(kv_slot) * 2 + kvhead) * d;
+            float s = 0.0f;
+            for (uint32_t i = 0; i < d; ++i) {
+                s = std::fma(float(qh[i]), float(kh[i]), s);
+            }
+            scores[tok] = s;
+            if (s > max_s) max_s = s;
+        }
+        float sum_e = 0.0f;
+        for (uint32_t tok = 0; tok < length; ++tok) {
+            const float e = std::exp(scores[tok] - max_s);
+            scores[tok] = e;
+            sum_e += e;
+        }
+        const float inv = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (uint32_t tok = 0; tok < length; ++tok) {
+            const uint32_t kv_slot = (kv.first_slot + tok) % kv.capacity;
+            const bf16* vh = src + kv.v_offset_elements + (uint64_t(kv_slot) * 2 + kvhead) * d;
+            const float w = scores[tok] * inv;
+            for (uint32_t i = 0; i < d; ++i) {
+                acc[i] = std::fma(w, float(vh[i]), acc[i]);
+            }
+        }
+        bf16* oh = out.data() + uint64_t(head) * d;
+        for (uint32_t i = 0; i < d; ++i) {
+            oh[i] = bf16(acc[i]);
+        }
+    }
+    return out;
+}
+
+// Host matvec over one 32-row n32_k256_kmajor BF16 block (matches mtp_projection.cc FP32 FMA + RNE).
+void host_eval_cluster_block32(const bf16* block_w, const float* x, uint32_t k, bf16* out32) {
+    float values[32] = {};
+    for (uint32_t ki = 0; ki < k; ++ki) {
+        const float xv = x[ki];
+        const bf16* wp = block_w + uint64_t(ki) * 32;
+        for (uint32_t i = 0; i < 32; ++i) {
+            values[i] = std::fma(float(wp[i]), xv, values[i]);
+        }
+    }
+    for (uint32_t i = 0; i < 32; ++i) {
+        out32[i] = bf16(values[i]);
+    }
+}
+
 } // namespace
 
+bool mtp_needs_device_sync(npu_xclbin_manager* npu) {
+    return npu == nullptr || npu->get_device_gen() != npu_device::device_npu1;
+}
+
 struct mtp_draft::Impl {
+    bool is_aie2 = false;
     std::vector<int> stop_ids;
     std::vector<int64_t> token_ordering;
     std::map<std::string, std::vector<bf16>> vectors;
@@ -441,13 +512,18 @@ struct mtp_draft::Impl {
     buffer<bf16> post_proj_weight;
     buffer<bf16> a, b, c;
     buffer<bf16> projection_x, projection_y, dynamic_weights;
-    npu_projection projection;
-    npu_ops ops;
-    npu_attention attention;
+    std::optional<npu_projection> projection;
+    std::optional<npu_ops> ops;
+    std::optional<npu_attention> attention;
     std::mutex mutex;
 
     Impl(npu_xclbin_manager* npu, const std::filesystem::path& package_dir, const std::filesystem::path& kernels)
-        : projection(npu, kernels), ops(npu, kernels), attention(npu, kernels) {
+        : is_aie2(npu != nullptr && npu->get_device_gen() == npu_device::device_npu1) {
+        if (!is_aie2) {
+            projection.emplace(npu, kernels);
+            ops.emplace(npu, kernels);
+            attention.emplace(npu, kernels);
+        }
         const auto cfg_path = package_dir / "config.json";
         const auto weight_path = package_dir / "mtp_weight.q4nx";
         if (!std::filesystem::is_regular_file(cfg_path) || !std::filesystem::is_regular_file(weight_path))
@@ -462,19 +538,22 @@ struct mtp_draft::Impl {
         SafeTensors sf(weight_path.string());
         stop_ids = parse_stop_ids(sf.get_metadata(), cfg);
 
-        a = npu->create_bo_buffer<bf16>(4096);
-        b = npu->create_bo_buffer<bf16>(4096);
-        c = npu->create_bo_buffer<bf16>(4096);
-        projection_x = npu->create_bo_buffer<bf16>(kAssistantHidden);
-        projection_y = npu->create_bo_buffer<bf16>(kBackboneHidden);
-        dynamic_weights = npu->create_bo_buffer<bf16>(2048 * kAssistantHidden);
+        if (!is_aie2) {
+            a = npu->create_bo_buffer<bf16>(4096);
+            b = npu->create_bo_buffer<bf16>(4096);
+            c = npu->create_bo_buffer<bf16>(4096);
+            projection_x = npu->create_bo_buffer<bf16>(kAssistantHidden);
+            projection_y = npu->create_bo_buffer<bf16>(kBackboneHidden);
+            dynamic_weights = npu->create_bo_buffer<bf16>(2048 * kAssistantHidden);
 
-        // Only post_projection.weight runs on NPU; the remaining 22 matrices stay on host.
-        {
+            // Only post_projection.weight runs on NPU; the remaining 22 matrices stay on host.
             bytes buf = load_raw_tensor(sf, "post_projection.weight", size_t(kBackboneHidden) * kAssistantHidden * 2);
             post_proj_weight = npu->create_bo_buffer<bf16>(size_t(kBackboneHidden) * kAssistantHidden);
             std::memcpy(post_proj_weight.data(), buf.data(), buf.size());
             post_proj_weight.sync_to_device();
+        } else {
+            dense.emplace("post_projection.weight",
+                          load_host_dense(sf, "post_projection.weight", kBackboneHidden, kAssistantHidden));
         }
 
         dense.emplace("pre_projection.weight",
@@ -531,13 +610,30 @@ struct mtp_draft::Impl {
         }
 
         // Pre-build the 65536-entry device GELU LUT at load so Cycle 1 latency is not skewed.
-        gelu.warmup(ops, a, b, c);
+        if (!is_aie2) {
+            gelu.warmup(*ops, a, b, c);
+        }
     }
 
     std::vector<bf16> run_op(mtp_op op, std::span<const bf16> input, std::span<const bf16> aux, uint32_t dim = 0) {
+        const uint32_t len = static_cast<uint32_t>(input.size());
+        if (is_aie2) {
+            std::vector<bf16> out(len);
+            const auto* in_u16 = reinterpret_cast<const uint16_t*>(input.data());
+            const auto* aux_u16 = reinterpret_cast<const uint16_t*>(aux.data());
+            auto* out_u16 = reinterpret_cast<uint16_t*>(out.data());
+            if (op == mtp_op::base_head_norm) {
+                flm::gemma4e_dflash_aie2::mtp_base_head_norm_scalar(in_u16, aux_u16, out_u16, len);
+            } else if (op == mtp_op::rope) {
+                flm::gemma4e_dflash_aie2::mtp_apply_rope_scalar(in_u16, aux_u16, out_u16, len, dim ? dim : len);
+            } else if (op == mtp_op::gelu_mul) {
+                flm::gemma4e_dflash_aie2::mtp_gelu_mul_scalar(in_u16, aux_u16, out_u16, len);
+            }
+            return out;
+        }
         if (op == mtp_op::gelu_mul) {
             std::vector<bf16> out;
-            if (gelu.run(input, aux, out, ops, a, b, c))
+            if (gelu.run(input, aux, out, *ops, a, b, c))
                 return out;
         }
         std::fill(a.data(), a.data() + 4096, bf16(0.f));
@@ -546,8 +642,7 @@ struct mtp_draft::Impl {
         std::copy(aux.begin(), aux.end(), b.data());
         a.sync_to_device();
         b.sync_to_device();
-        const uint32_t len = static_cast<uint32_t>(input.size());
-        ops.run(op, len, dim ? dim : len, a, b, c);
+        ops->run(op, len, dim ? dim : len, a, b, c);
         c.sync_from_device();
         return {c.data(), c.data() + len};
     }
@@ -596,7 +691,8 @@ struct mtp_draft::Impl {
             }
             q = run_op(mtp_op::rope, q, rope, d);
 
-            auto att = attention.run(q, layer == 3 ? state.full : state.sliding);
+            auto att = is_aie2 ? host_mtp_attention(q, layer == 3 ? state.full : state.sliding)
+                               : attention->run(q, layer == 3 ? state.full : state.sliding);
             h = dense.at(p + "self_attn.o_proj.weight").run(att);
             h = normalize(h, p + "post_attention_layernorm.weight");
             h = vec_add(h, residual);
@@ -614,31 +710,58 @@ struct mtp_draft::Impl {
 
         h = normalize(h, "model.norm.weight");
 
-        // Next-step feedback projection on NPU.
-        std::copy(h.begin(), h.end(), projection_x.data());
-        projection_x.sync_to_device();
-        projection.run(kBackboneHidden, kAssistantHidden, projection_x, post_proj_weight, projection_y);
-        projection_y.sync_from_device();
-        std::vector<bf16> feedback_out(projection_y.data(), projection_y.data() + kBackboneHidden);
-
-        // Two-stage sparse head: top-32 centroids -> two 2048-row NPU matvecs -> argmax token.
-        const auto clusters = top32_centroids(dense.at("masked_embedding.centroids.weight").run(h));
+        std::vector<bf16> feedback_out;
         int best_token = -1;
         float best_score = -std::numeric_limits<float>::infinity();
-        for (uint32_t group = 0; group < 2; ++group) {
-            for (uint32_t cluster = 0; cluster < 16; ++cluster)
-                std::copy_n(cluster_head.data() + uint64_t(clusters[group * 16 + cluster]) * 128 * kAssistantHidden,
-                            128 * kAssistantHidden, dynamic_weights.data() + cluster * 128 * kAssistantHidden);
-            dynamic_weights.sync_to_device();
-            projection.run(2048, kAssistantHidden, projection_x, dynamic_weights, projection_y);
+        const auto clusters = top32_centroids(dense.at("masked_embedding.centroids.weight").run(h));
+
+        if (is_aie2) {
+            feedback_out = dense.at("post_projection.weight").run(h);
+            float hf[kAssistantHidden];
+            for (uint32_t i = 0; i < kAssistantHidden; ++i) {
+                hf[i] = float(h[i]);
+            }
+            bf16 scores32[32];
+            for (uint32_t ci = 0; ci < 32; ++ci) {
+                const uint16_t c_idx = clusters[ci];
+                const bf16* c_base = cluster_head.data() + uint64_t(c_idx) * 128 * kAssistantHidden;
+                for (uint32_t blk = 0; blk < 4; ++blk) {
+                    host_eval_cluster_block32(c_base + uint64_t(blk) * 32 * kAssistantHidden, hf, kAssistantHidden,
+                                              scores32);
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        const int tok = static_cast<int>(token_ordering[size_t(c_idx) * 128 + blk * 32 + r]);
+                        const float score = float(scores32[r]);
+                        if (score > best_score || (score == best_score && tok < best_token)) {
+                            best_score = score;
+                            best_token = tok;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Next-step feedback projection on NPU.
+            std::copy(h.begin(), h.end(), projection_x.data());
+            projection_x.sync_to_device();
+            projection->run(kBackboneHidden, kAssistantHidden, projection_x, post_proj_weight, projection_y);
             projection_y.sync_from_device();
-            for (uint32_t row = 0; row < 2048; ++row) {
-                const uint16_t c_idx = clusters[group * 16 + row / 128];
-                const int tok = static_cast<int>(token_ordering[size_t(c_idx) * 128 + row % 128]);
-                const float score = float(projection_y[row]);
-                if (score > best_score || (score == best_score && tok < best_token)) {
-                    best_score = score;
-                    best_token = tok;
+            feedback_out.assign(projection_y.data(), projection_y.data() + kBackboneHidden);
+
+            // Two-stage sparse head: top-32 centroids -> two 2048-row NPU matvecs -> argmax token.
+            for (uint32_t group = 0; group < 2; ++group) {
+                for (uint32_t cluster = 0; cluster < 16; ++cluster)
+                    std::copy_n(cluster_head.data() + uint64_t(clusters[group * 16 + cluster]) * 128 * kAssistantHidden,
+                                128 * kAssistantHidden, dynamic_weights.data() + cluster * 128 * kAssistantHidden);
+                dynamic_weights.sync_to_device();
+                projection->run(2048, kAssistantHidden, projection_x, dynamic_weights, projection_y);
+                projection_y.sync_from_device();
+                for (uint32_t row = 0; row < 2048; ++row) {
+                    const uint16_t c_idx = clusters[group * 16 + row / 128];
+                    const int tok = static_cast<int>(token_ordering[size_t(c_idx) * 128 + row % 128]);
+                    const float score = float(projection_y[row]);
+                    if (score > best_score || (score == best_score && tok < best_token)) {
+                        best_score = score;
+                        best_token = tok;
+                    }
                 }
             }
         }

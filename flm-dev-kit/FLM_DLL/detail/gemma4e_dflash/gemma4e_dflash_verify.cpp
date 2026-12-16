@@ -86,6 +86,9 @@ struct gemma4e_dflash::Impl::Spec::Verify {
 };
 
 bool gemma4e_dflash::Impl::verify_fused_ready() const {
+    if (this->is_aie2) {
+        return this->aie2_verify_ready && this->spec != nullptr && this->spec->draft_loaded;
+    }
     return this->spec != nullptr && this->spec->verify != nullptr && this->spec->verify->ready;
 }
 
@@ -126,6 +129,20 @@ static void gen_lm8_seq(npu_sequence* seq, int VOCAB, int D, float final_scale, 
 }
 
 bool gemma4e_dflash::Impl::verify_load() {
+    if (this->is_aie2) {
+        Spec& S = *this->spec;
+        const char* mode = std::getenv("FLM_DFLASH_VERIFY");
+        const std::string m = mode ? mode : "";
+        if (!S.mtp && m == "seq") {
+            header_print("FLM", "gemma4e_dflash: FLM_DFLASH_VERIFY=seq, sequential verify");
+            this->aie2_verify_ready = false;
+            return false;
+        }
+        S.verify_check = !S.mtp && (m == "check");
+        this->aie2_verify_ready = true;
+        header_print("FLM", "gemma4e_dflash: AIE2 batched verify enabled");
+        return true;
+    }
     Spec& S = *this->spec;
     const char* mode = std::getenv("FLM_DFLASH_VERIFY");
     const std::string m = mode ? mode : "";
@@ -219,6 +236,7 @@ bool gemma4e_dflash::Impl::verify_load() {
 
 // called from spec_destroy (gemma4e_dflash_spec.cpp)
 void gemma4e_dflash::Impl::verify_destroy() {
+    this->aie2_verify_ready = false;
     if (this->spec != nullptr && this->spec->verify != nullptr && this->spec->verify->prep_future.valid()) {
         try { this->spec->verify->prep_future.get(); } catch (...) {}
     }
@@ -456,6 +474,36 @@ static void lm8_unpack(const bf16* raw, bf16* logits, size_t V, int rows) {
 
 // ids_out[t] = argmax of row t; with topk_out != nullptr also the K best ids of every row, best first ([7][K], K <= 16)
 bool gemma4e_dflash::Impl::verify_draft_head(const bf16* hidden, const bf16* norm_w, int* ids_out, int* topk_out, int K) {
+    if (this->is_aie2) {
+        if (!this->aie2_bridge || !hidden || !norm_w || !ids_out) return false;
+        constexpr int n_rows = kBlock - 1;
+        std::vector<bf16> row_logits(static_cast<size_t>(n_rows) * this->vocab_size);
+        this->aie2_bridge->lm_head_q41_batch(
+            row_logits.data(), this->vocab_size, hidden, norm_w, this->lm_head_weights.data(),
+            n_rows, D, this->vocab_size, this->vocab_size_padded, /*softcap=*/0.0f);
+#pragma omp parallel for schedule(static, 1) num_threads(n_rows)
+        for (int t = 0; t < n_rows; t++) {
+            const bf16* row = row_logits.data() + static_cast<size_t>(t) * this->vocab_size;
+            if (topk_out != nullptr && K > 0) {
+                float tv[16];
+                int ti[16];
+                const int kk = std::min(K, 16);
+                for (int j = 0; j < kk; j++) { tv[j] = -1e30f; ti[j] = 0; }
+                for (int id = 0; id < this->vocab_size; id++) {
+                    const float v = bf2f(row[id]);
+                    if (v <= tv[kk - 1]) continue;
+                    int j = kk - 1;
+                    while (j > 0 && tv[j - 1] < v) { tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; j--; }
+                    tv[j] = v; ti[j] = id;
+                }
+                for (int j = 0; j < kk; j++) topk_out[t * K + j] = ti[j];
+                ids_out[t] = ti[0];
+            } else {
+                ids_out[t] = argmax_bf16(row, this->vocab_size);
+            }
+        }
+        return true;
+    }
     Spec& S = *this->spec;
     if (!verify_fused_ready() || !S.verify->lm8_mgr) return false;
     Spec::Verify& V = *S.verify;
@@ -508,6 +556,12 @@ bool gemma4e_dflash::Impl::verify_draft_head(const bf16* hidden, const bf16* nor
 
 // compaction, instruction streams and the 42-run chain of the next fused verify at context length ctx0
 void gemma4e_dflash::Impl::verify_prepare(int ctx0) {
+    if (this->is_aie2) {
+        if (swa_needs_compaction(ctx0 + kL, this->swa_base)) {
+            this->swa_compact(ctx0);
+        }
+        return;
+    }
     Spec& S = *this->spec;
     Spec::Verify& V = *S.verify;
     if (V.prepared && V.prepared_ctx == ctx0) return;
@@ -549,6 +603,7 @@ void gemma4e_dflash::Impl::verify_prepare(int ctx0) {
 }
 
 void gemma4e_dflash::Impl::verify_prepare_async(int ctx0) {
+    if (this->is_aie2) return;
     Spec::Verify& V = *this->spec->verify;
     if (V.prep_future.valid()) V.prep_future.get();
     V.prepared = false;
@@ -561,6 +616,39 @@ void gemma4e_dflash::Impl::verify_prepare_async(int ctx0) {
 const bf16* gemma4e_dflash::Impl::verify_fused(int last_token, const int* drafts, int n_drafts) {
     Spec& S = *this->spec;
     if (!verify_fused_ready()) return nullptr;
+    if (this->is_aie2) {
+        const int ctx0 = this->current_context_length;
+        const int n_rows = n_drafts + 1;
+        if (n_drafts < 0 || n_drafts > kBlock - 1 || ctx0 + n_rows > this->MAX_L) return nullptr;
+        auto t0 = clk::now();
+        if (swa_needs_compaction(ctx0 + n_rows, this->swa_base)) {
+            this->swa_compact(ctx0);
+        }
+        this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(ctx0 + n_rows));
+        int tok[kBlock];
+        tok[0] = last_token;
+        for (int i = 1; i <= n_drafts; i++) tok[i] = drafts[i - 1];
+        if (!S.mtp && S.tap_hi != ctx0) {
+            S.tap_lo = S.tap_hi = ctx0;
+        }
+        this->_run_tokens_aie2(
+            tok, n_rows, nullptr, /*all_rows_through_skip=*/true,
+            S.logit_rows.data(), this->vocab_size,
+            S.mtp ? &S.mtp_verify_hidden : nullptr,
+            /*compute_logits=*/true, /*advance_context=*/false);
+        for (int i = 0; i < n_rows; i++) {
+            S.ids.push_back(tok[i]);
+        }
+        if (!S.mtp) {
+            S.tap_hi = static_cast<long long>(ctx0) + n_rows;
+            if (S.tap_hi - S.tap_lo > kRing) S.tap_lo = S.tap_hi - kRing;
+            this->spec_async_inject(ctx0, n_rows);
+        }
+        S.t_v_run += us_since(t0);
+        S.verify_rows = n_rows;
+        S.fused_cycles++;
+        return S.logit_rows.data();
+    }
     Spec::Verify& V = *S.verify;
     const int ctx0 = this->current_context_length;
     if (n_drafts < 0 || n_drafts > kBlock - 1 || ctx0 + kBlock > this->MAX_L) return nullptr;
