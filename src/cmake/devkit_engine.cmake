@@ -22,6 +22,19 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_engine_spec_sources} PROPERTIES COMPILE_OPTIONS -fno-fast-math)
         endif()
     endif()
+    file(GLOB _engine_sub_sources CONFIGURE_DEPENDS
+        "${_engine_dir}/audio/*.cpp"
+        "${_engine_dir}/decoder/*.cpp"
+        "${_engine_dir}/npu/*.cpp"
+    )
+    if(_engine_sub_sources)
+        list(APPEND _engine_sources ${_engine_sub_sources})
+        if(MSVC)
+            set_source_files_properties(${_engine_sub_sources} PROPERTIES COMPILE_OPTIONS "/fp:precise;/FIclimits")
+        else()
+            set_source_files_properties(${_engine_sub_sources} PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-include;climits")
+        endif()
+    endif()
     add_library("${target_name}" SHARED ${_engine_sources})
 
     if(MSVC)
@@ -33,6 +46,7 @@ function(flm_add_devkit_engine target_name)
 
     target_include_directories("${target_name}" BEFORE PRIVATE
         "${_devkit_root}/include"
+        "${_engine_dir}"
     )
     if(NOT FLM_USE_HRX)
         if(NOT WIN32 AND XRT_FOUND)

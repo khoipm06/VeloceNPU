@@ -120,7 +120,28 @@ void pack_f32_t(const float* V, size_t ldv, int N, int K, float* out) {
         }
 }
 
+namespace {
+
+thread_local gemm_override_fn tl_gemm_override = nullptr;
+thread_local void* tl_gemm_ctx = nullptr;
+
+}  // namespace
+
+scoped_gemm_override::scoped_gemm_override(gemm_override_fn fn, void* ctx) noexcept
+    : prev_fn_(tl_gemm_override), prev_ctx_(tl_gemm_ctx) {
+    tl_gemm_override = fn;
+    tl_gemm_ctx = ctx;
+}
+
+scoped_gemm_override::~scoped_gemm_override() noexcept {
+    tl_gemm_override = prev_fn_;
+    tl_gemm_ctx = prev_ctx_;
+}
+
 void gemm(const float* A, size_t lda, int M, const packed_bf16& B, const float* bias, float* C, size_t ldc) {
+    if (tl_gemm_override && tl_gemm_override(tl_gemm_ctx, A, lda, M, B, bias, C, ldc)) {
+        return;
+    }
     const int K = B.K, N = B.N, panels = B.Np / PANEL;
     const int mblocks = (M + MB - 1) / MB;
     const int tasks = panels * mblocks;

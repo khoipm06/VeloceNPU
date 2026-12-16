@@ -77,7 +77,7 @@ endif
 # change rebuilds what includes it.
 OBJ_DIR := $(BUILD_DIR)/obj
 
-SOURCES := parakeet_tdt_npu.cpp \
+SOURCES := parakeet_tdt_npu.cpp parakeet_tdt_npu_aie2.cpp \
 	audio/parakeet_tdt_encoder.cpp audio/parakeet_tdt_gemm.cpp audio/parakeet_tdt_mel.cpp \
 	decoder/parakeet_tdt_decoder.cpp decoder/parakeet_tdt_tokenizer.cpp \
 	npu/parakeet_tdt_enc_npu.cpp npu/parakeet_tdt_dec_npu.cpp

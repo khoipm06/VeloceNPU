@@ -58,6 +58,7 @@ endif()
 # ———————————————————————————————————————————————
 set(SOURCES
     parakeet_tdt_npu.cpp
+    parakeet_tdt_npu_aie2.cpp
     audio/parakeet_tdt_encoder.cpp
     audio/parakeet_tdt_gemm.cpp
     audio/parakeet_tdt_mel.cpp

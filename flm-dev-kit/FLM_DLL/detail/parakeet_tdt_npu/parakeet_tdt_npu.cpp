@@ -24,6 +24,7 @@
 #include "npu/parakeet_tdt_dec_npu.hpp"
 #include "npu/parakeet_tdt_enc_npu.hpp"
 #include "npu/parakeet_tdt_npu_stuck.hpp"
+#include "parakeet_tdt_npu_aie2.hpp"
 
 namespace {
 using clk = std::chrono::steady_clock;
@@ -81,6 +82,7 @@ struct parakeet_tdt_npu::Impl {
     std::unique_ptr<parakeet_tdt_mel> mel;
     std::unique_ptr<parakeet_tdt_encoder> enc;
     std::unique_ptr<parakeet_tdt_enc_npu> enc_npu;   // the blocks on the array; null: host encoder
+    std::unique_ptr<parakeet_tdt_aie2_enc> aie2_enc; // AIE2 (NPU1) 16-core BF16 GEMM encoder accelerator
     std::string why_not_npu_encoder;
     bool told_long = false;
     std::unique_ptr<parakeet_tdt_decoder> dec;
@@ -128,9 +130,12 @@ parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& m
 #else
         const char* untested = "the NPU encoder is tested on Linux with XRT only (PARAKEET_ENCODER=npu to try it)";
 #endif
+        const bool is_aie2 = parakeet_tdt_aie2_enc::is_aie2_device(npu);
         if (mode == "host") I->why_not_npu_encoder = std::getenv("PARAKEET_ENCODER") ? "PARAKEET_ENCODER=host" : untested;
         else if (!npu) I->why_not_npu_encoder = "no NPU";
-        else if (xclbin_dir.empty() || !fs::exists(xclbin)) I->why_not_npu_encoder = "no " + xclbin.string();
+        else if (is_aie2) {
+            I->aie2_enc = parakeet_tdt_aie2_enc::try_create(npu, xclbin_dir, I->why_not_npu_encoder);
+        } else if (xclbin_dir.empty() || !fs::exists(xclbin)) I->why_not_npu_encoder = "no " + xclbin.string();
         else {
             try {
                 I->enc_npu = std::make_unique<parakeet_tdt_enc_npu>(npu, xclbin.string(), f, *I->enc);
@@ -139,7 +144,7 @@ parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& m
                 I->why_not_npu_encoder = ex.what();
             }
         }
-        if (!I->enc_npu && mode == "npu")
+        if (!I->enc_npu && !I->aie2_enc && mode == "npu")
             std::fprintf(stderr, "parakeet_tdt: encoder on the host (%s)\n", I->why_not_npu_encoder.c_str());
         const std::string dmode = decoder_mode();
         if (dmode != "npu" && dmode != "host") throw std::runtime_error("parakeet_tdt_npu: PARAKEET_DECODER is npu or host");
@@ -152,6 +157,7 @@ parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& m
 #endif
         if (dmode == "host") I->why_not_npu_decoder = "PARAKEET_DECODER=host";
         else if (!npu) I->why_not_npu_decoder = "no NPU";
+        else if (is_aie2) I->why_not_npu_decoder = "AIE2 uses host AVX-512 TDT decoder";
         else {
             try {
                 I->dec_npu = std::make_unique<parakeet_tdt_dec_npu>(npu, xclbin_dir, f, I->dec->config(), dp);
@@ -173,6 +179,7 @@ parakeet_tdt_npu::~parakeet_tdt_npu() { delete impl_; }
 
 std::string parakeet_tdt_npu::encoder(std::string* why_not_npu) const {
     if (why_not_npu) *why_not_npu = impl_->why_not_npu_encoder;
+    if (impl_->aie2_enc) return "npu (aie2)";
     return impl_->enc_npu ? "npu" : "host";
 }
 
@@ -190,6 +197,12 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
     if (timing_out) *timing_out = t;
     std::vector<chunk> out;
     if (n == 0) return out;
+    struct aie2_profile_guard {
+        parakeet_tdt_aie2_enc* enc;
+        ~aie2_profile_guard() { if (enc) enc->flush_profile(); }
+    };
+    if (I.aie2_enc) I.aie2_enc->begin_transcribe();
+    aie2_profile_guard profile_guard{I.aie2_enc.get()};
     const int blank = I.dec->config().blank;
     auto host_decode = [&I, &cancelled](const std::vector<float>& joint_enc, int frames) {
         decoded d;
@@ -269,7 +282,14 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
                 I.enc_npu.reset();
             }
         }
-        if (!done) I.enc->encode(f.data(), frames, o);
+        if (!done) {
+            if (I.aie2_enc) {
+                parakeet_tdt_cpu::scoped_gemm_override aie2_hook(&parakeet_tdt_aie2_enc::gemm_hook, I.aie2_enc.get());
+                I.enc->encode(f.data(), frames, o);
+            } else {
+                I.enc->encode(f.data(), frames, o);
+            }
+        }
         t.encoder += since(t0);
         t.frames += o.frames;
         if (I.pipeline) {

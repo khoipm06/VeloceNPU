@@ -30,6 +30,21 @@ packed_bf16 pack_bf16(const uint16_t* B, size_t ldb, int N, int K);
 /// C[M][N] (row stride ldc) = A[M][K] (row stride lda) . B^T (+ bias[N]); OpenMP over panels x row blocks
 void gemm(const float* A, size_t lda, int M, const packed_bf16& B, const float* bias, float* C, size_t ldc);
 
+/// Optional thread-local accelerator hook invoked at the start of gemm(); return true if handled, false for host fallback.
+using gemm_override_fn = bool (*)(void* ctx, const float* A, size_t lda, int M,
+                                  const packed_bf16& B, const float* bias, float* C, size_t ldc);
+
+struct scoped_gemm_override {
+    scoped_gemm_override(gemm_override_fn fn, void* ctx) noexcept;
+    ~scoped_gemm_override() noexcept;
+    scoped_gemm_override(const scoped_gemm_override&) = delete;
+    scoped_gemm_override& operator=(const scoped_gemm_override&) = delete;
+
+private:
+    gemm_override_fn prev_fn_;
+    void* prev_ctx_;
+};
+
 /// y[N] = B x (+ bias); OpenMP over panels when B is large
 void gemv(const float* x, const packed_bf16& B, const float* bias, float* y);
 
