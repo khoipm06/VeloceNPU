@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -219,7 +220,8 @@ public:
                         uint16_t* residual,
                         int L,
                         int L_begin,
-                        const int* input_idx) const;
+                        const int* input_idx,
+                        const std::function<void(int, const uint16_t*)>& layer_tap = {}) const;
 
     void run_lm_head(uint16_t* logits_out,
                      const uint8_t* lm_head_w,
@@ -227,6 +229,14 @@ public:
                      const uint16_t* final_rms_w,
                      int D,
                      int vocab_size) const;
+
+    void run_lm_head_batch(uint16_t* logits_out,
+                           const uint8_t* lm_head_w,
+                           const uint16_t* hidden,
+                           const uint16_t* final_rms_w,
+                           int L,
+                           int D,
+                           int vocab_size) const;
 
     void vision_mm(uint16_t* y,
                    const uint16_t* x,

@@ -209,7 +209,7 @@ void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
         }
         this->lm_head_weights.sync_to_device();
         // qwen3.5-dflash2: the drafter's head rows come from the Q8_0 lm_head
-        if (!this->aie2) spec_load(lm_head_w);
+        spec_load(lm_head_w);
     }
 
     this->clear_context();
@@ -573,8 +573,15 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     if (this->aie2) {
         const auto cfg = this->_aie2_layer_config();
         const auto bufs = this->_aie2_layer_buffers();
+        const int pos0 = this->current_context_length;
+        std::function<void(int, const uint16_t*)> tap_cb;
+        if (this->spec) {
+            tap_cb = [this, L_in, pos0](int layer_idx, const uint16_t* h) {
+                this->spec_taps(layer_idx, reinterpret_cast<const bf16*>(h), L_in, pos0);
+            };
+        }
         this->aie2->forward_layers(cfg, bufs, reinterpret_cast<uint16_t*>(hidden_states.data()),
-                                   L_in, this->current_context_length, input_idx.data());
+                                   L_in, pos0, input_idx.data(), tap_cb);
         buffer<bf16> predict = hidden_states_2d[L_in - 1];
         this->aie2->run_lm_head(reinterpret_cast<uint16_t*>(this->logits.data()),
                                 this->lm_head_weights.data(),

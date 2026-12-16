@@ -182,7 +182,11 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
                 throw std::runtime_error("aux_hidden_state_layer_ids are not 2, 10, 17, 24, 29");
         }
         if (mask_id < 0 || mask_id >= dq::VOCAB) throw std::runtime_error("mask_token_id out of range");
-        this->spec_make_verify();
+        if (!this->aie2) {
+            this->spec_make_verify();
+        } else {
+            s.ready = true;
+        }
 
         auto dr = std::make_unique<dq::drafter>();
         dr->load(wfile);
@@ -210,14 +214,18 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         };
         dr->set_vocab(ids, row, true);
         head_rows = ids.size();
-        auto mm = std::make_unique<dq::npu_matmul>(s.vmgr);
-        dr->set_backend(mm.get());
+        if (!this->aie2) {
+            auto mm = std::make_unique<dq::npu_matmul>(s.vmgr);
+            dr->set_backend(mm.get());
+            s.df_mm = std::move(mm);
+        } else {
+            dr->set_backend(nullptr);
+        }
         buffer<bf16> e(dq::D);
         this->embed_forward(mask_id, e);
         s.mask_emb.resize(dq::D);
         s.anchor_emb.resize(dq::D);
         for (int i = 0; i < dq::D; i++) s.mask_emb[i] = (float)e[i];
-        s.df_mm = std::move(mm);
         s.df = std::move(dr);
     } catch (const std::exception& ex) {
         this->spec.reset();
@@ -228,7 +236,7 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
     if (const char* e = std::getenv("QWEN35_PRIME_MIN_ROWS")) s.prime_min_rows = std::max(1, std::atoi(e));
     if (const char* e = std::getenv("QWEN35_PRIME_CHECK")) s.prime_check = std::strcmp(e, "0") != 0;
     const char* p8 = std::getenv("QWEN35_PRIME_8ROW");
-    if (this->pctx && this->pctx->common_bufs.acc16 && !(p8 && p8[0] == '1')) {
+    if (!this->aie2 && this->pctx && this->pctx->common_bufs.acc16 && !(p8 && p8[0] == '1')) {
         try {
             auto pr = std::make_unique<qwen3_5vl_prime>();
             pr->share = this->pctx->seq_gen->mm_share;
@@ -237,7 +245,8 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
             header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime stays on 8-row runs (") + ex.what() + ")");
         }
     }
-    header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, verify of 8 on the NPU)");
+    header_print("FLM", "DFlash2 drafter" << (this->aie2 ? " (AIE2)" : "") << " loaded from " << dir
+                        << " (" << head_rows << "-token draft head, verify of 8)");
 }
 #else
 void qwen3_5vl_npu::Impl::spec_load(buffer<u8>&) {
@@ -354,6 +363,187 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     constexpr int R = qwen35_spec::R, D = qwen35_spec::D, NTAP = qwen35_spec::NTAP;
     const int k = std::min(max_draft, R - 1);
     const int pos = this->current_context_length, gidx = this->general_token_idx;
+    if (this->aie2) {
+        if (s.reply_off) {
+            s.sc.fallback_steps++;
+            return;
+        }
+        const int rv = k + 1;
+        if (!s.ready || !s.df || s.df_broken || k <= 0 || pos <= 0 || pos + rv > (int)this->MAX_L ||
+            last_token < 0 || last_token >= this->vocab_size) {
+            s.sc.declines++;
+            return;
+        }
+        const auto t0 = clk::now();
+        int blk[R];
+        int ext_rows = 0;
+        clk::time_point t1, t2, t3, t4, t5;
+        try {
+            if (s.df_reset_pending) {
+                s.df->reset();
+                s.df_reset_pending = false;
+            }
+            const int have = std::min(s.df->context_length(), pos);
+            if (have < pos) {
+                if (s.tap_hi == pos && s.tap_lo < pos) {
+                    const int from = std::max(have, s.tap_lo);
+                    if (from > have) s.df->restart(from);
+                    ext_rows = pos - from;
+                    s.ext.resize((size_t)ext_rows * NTAP * D);
+                    for (int p = from; p < pos; p++) {
+                        const uint16_t* src = s.tap_row(p);
+                        float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
+                        for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
+                    }
+                    s.df->extend(from, ext_rows, s.ext.data());
+                } else {
+                    s.df->restart(pos);
+                    s.sc.restarts++;
+                }
+            } else if (s.df->context_length() != pos) {
+                s.df->extend(pos, 0, nullptr);
+            }
+            t1 = clk::now();
+            {
+                buffer<bf16> e(D);
+                this->embed_forward(last_token, e);
+                for (int i = 0; i < D; i++) s.anchor_emb[i] = (float)e[i];
+            }
+            blk[0] = last_token;
+            const qwen35_dflash2::lm_head_fn no_lm = [](const float*, int, float*) { throw std::runtime_error("no full lm_head"); };
+            s.df->draft(pos, last_token, s.anchor_emb.data(), s.mask_emb.data(), no_lm, blk + 1);
+            t2 = clk::now();
+        } catch (const std::exception& e) {
+            header_print_r("WARNING", std::string("qwen3.5: the DFlash2 drafter failed (") + e.what() + "); decoding one token at a time");
+            s.df_broken = true;
+            s.sc.declines++;
+            return;
+        }
+
+        // Snapshot GDN state across linear layers so we can roll back any rejected suffix cleanly.
+        const int nlayers = (int)desc.num_hidden_layers;
+        std::vector<std::vector<uint16_t>> gdn_snap(nlayers);
+        for (int li = 0; li < nlayers; li++) {
+            if (!is_attn_layer(li)) {
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(this->kv_caches[li].data());
+                gdn_snap[li].assign(src, src + this->kv_caches[li].size());
+            }
+        }
+
+        std::vector<uint16_t> verify_emb((size_t)rv * D);
+        std::vector<int> verify_idx((size_t)rv * 3);
+        for (int r = 0; r < rv; r++) {
+            buffer<bf16> row(reinterpret_cast<bf16*>(verify_emb.data() + (size_t)r * D), D);
+            this->embed_forward(blk[r], row);
+            verify_idx[(size_t)r * 3 + 0] = gidx + r;
+            verify_idx[(size_t)r * 3 + 1] = gidx + r;
+            verify_idx[(size_t)r * 3 + 2] = gidx + r;
+        }
+        std::vector<uint16_t> verify_x = verify_emb;
+        std::vector<uint16_t> verify_taps((size_t)NTAP * rv * D, 0);
+        const auto cfg = this->_aie2_layer_config();
+        const auto bufs = this->_aie2_layer_buffers();
+        auto tap_cap = [&](int layer_idx, const uint16_t* h) {
+            const int ti = (int)(std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + NTAP, layer_idx) - qwen35_spec::TAP_LAYER);
+            if (ti < NTAP) {
+                std::memcpy(verify_taps.data() + (size_t)ti * rv * D, h, (size_t)rv * D * sizeof(uint16_t));
+            }
+        };
+        this->aie2->forward_layers(cfg, bufs, verify_x.data(), rv, pos, verify_idx.data(), tap_cap);
+        t3 = clk::now();
+
+        const int V = this->vocab_size;
+        std::vector<uint16_t> logits_bf16((size_t)rv * V);
+        this->aie2->run_lm_head_batch(logits_bf16.data(),
+                                      this->lm_head_weights.data(),
+                                      verify_x.data(),
+                                      reinterpret_cast<const uint16_t*>(this->x.data() + desc.D),
+                                      rv, D, V);
+        s.logits.resize((size_t)rv * V);
+        std::vector<int> arg(rv, 0);
+        for (int j = 0; j < rv; j++) {
+            const uint16_t* src = logits_bf16.data() + (size_t)j * V;
+            float* dst = s.logits.data() + (size_t)j * V;
+            int best = 0;
+            float bv = -INFINITY;
+            for (int v = 0; v < V; v++) {
+                const float fv = bf_bits(src[v]);
+                dst[v] = fv;
+                if (fv > bv) { bv = fv; best = v; }
+            }
+            arg[j] = best;
+        }
+        s.logit_done = rv;
+        t4 = clk::now();
+
+        auto is_stop = [&s](int t) { return std::find(s.stop_tokens.begin(), s.stop_tokens.end(), t) != s.stop_tokens.end(); };
+        int accepted = 0;
+        bool stopped = false;
+        for (int j = 0; j <= k; j++) {
+            const int c = s.chooser ? s.chooser(j, s.logits.data() + (size_t)j * V, V) : arg[j];
+            out.push_back(c);
+            if (is_stop(c)) {
+                stopped = j < k && c == blk[j + 1];
+                break;
+            }
+            if (j == k || c != blk[j + 1]) break;
+            accepted++;
+        }
+        const int commit = (int)out.size();
+        int acc_stat = accepted;
+        if (stopped && !s.chooser) {
+            acc_stat++;
+            while (acc_stat < k && arg[acc_stat] == blk[acc_stat + 1]) acc_stat++;
+        }
+
+        if (commit < rv) {
+            // Restore GDN recurrent state and replay only the committed prefix so GDN state is exact.
+            for (int li = 0; li < nlayers; li++) {
+                if (!is_attn_layer(li)) {
+                    std::memcpy(this->kv_caches[li].data(), gdn_snap[li].data(), gdn_snap[li].size() * sizeof(uint16_t));
+                }
+            }
+            std::vector<uint16_t> commit_x(verify_emb.begin(), verify_emb.begin() + (size_t)commit * D);
+            this->aie2->forward_layers(cfg, bufs, commit_x.data(), commit, pos, verify_idx.data());
+        }
+
+        if (s.tap_hi != pos) s.tap_lo = pos;
+        for (int r = 0; r < commit; r++) {
+            for (int t = 0; t < NTAP; t++) {
+                std::memcpy(s.tap_row(pos + r) + (size_t)t * D,
+                            verify_taps.data() + ((size_t)t * rv + r) * D, D * sizeof(uint16_t));
+            }
+        }
+        s.tap_hi = pos + commit;
+        s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
+        this->set_context_length(pos + commit, gidx + commit);
+        t5 = clk::now();
+
+        s.logit_rows = commit;
+        s.sc.cycles++;
+        s.sc.drafted += k;
+        s.sc.accepted += acc_stat;
+        s.sc.tokens += commit;
+        s.sc.hist[std::min(acc_stat, R - 1)]++;
+        s.sc.draft_us += us(t1, t2);
+        s.sc.verify_us += us(t2, t4);
+        s.sc.layers_us += us(t2, t3);
+        s.sc.lm_us += us(t3, t4);
+        s.sc.commit_us += us(t4, t5);
+        if (s.prime_pending && ext_rows > 0) {
+            s.last_prime_us = us(t0, t1);
+            s.sc.prime_us += s.last_prime_us;
+            s.sc.prime_cycles++;
+            s.sc.prime_rows += ext_rows;
+            s.sc.cycle_us += us(t1, t5);
+        } else {
+            s.sc.extend_us += us(t0, t1);
+            s.sc.extend_rows += ext_rows;
+            s.sc.cycle_us += us(t0, t5);
+        }
+        s.prime_pending = false;
+        return;
+    }
     if (s.al.MAX_L != (int)this->MAX_L) {
         // update_max_length settled the commit job, then gave the attention layers new caches
         s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, q35v::verify_attn_g());
@@ -778,6 +968,9 @@ bool qwen3_5vl_npu::speculation_fits(int context_length) const {
 #else
     const Impl* d = this->_impl;
     if (!this->supports_speculation()) return false;
+    if (d->aie2) {
+        return context_length >= 0 && context_length + qwen35_spec::R <= (int)d->MAX_L;
+    }
     // the layout as the next cycle rebuilds it after update_max_length()
     q35v::attn_layout al = d->spec->al;
     al.MAX_L = (int)d->MAX_L;

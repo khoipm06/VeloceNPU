@@ -36,6 +36,7 @@
 #include "common/cpu_simd.hpp"
 #include "common/embedding.hpp"
 #include "common/host_par.hpp"
+#include "common/lm_head.hpp"
 #include "common/npu/lm_head8_op.hpp"
 #include "common/tap_buffer.hpp"
 #include "speculate/npu/proj_op.hpp"
@@ -53,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -117,6 +119,7 @@ struct dflash2_config {
 class dflash2_draft {
 public:
     static constexpr int ROWS = 8;   ///< the block; also lm_head_8's row count and the verify batch
+    using aie2_mm_fn = std::function<void(const uint8_t* w_q4k, int N, int K, const float* x_f32, int rows, float* y_f32)>;
 
     /// \param w       the draft's dflash_weight.q4nx, mmap'd; must outlive this object
     /// \param embed   the TARGET's token embedding (the draft has none)
@@ -138,18 +141,28 @@ public:
             throw std::runtime_error("dflash2: unsupported geometry");
         _load_host_weights();
         _build_ops(npu, proj_xclbin);
+        _init_runtime();
+    }
 
-        cache_cap_ = c_.window + 1024 + 64;
-        kc_.assign(c_.layers, std::vector<float>((size_t)cache_cap_ * DKV()));
-        vc_.assign(c_.layers, std::vector<float>((size_t)cache_cap_ * DKV()));
-        logits_.resize((size_t)ROWS * c_.vocab);
-        const char* d = std::getenv("FLM_DFLASH_DUMP");
-        if (d && d[0]) dump_dir_ = d;
-        const char* p = std::getenv("FLM_DFLASH_PROF");
-        prof_on_ = p && p[0] && p[0] != '0';
-        inv_freq_.resize(c_.head_dim / 2);
-        for (int i = 0; i < c_.head_dim / 2; i++)
-            inv_freq_[i] = std::pow((double)c_.rope_theta, -2.0 * i / (double)c_.head_dim);
+    /// \brief AIE2 constructor: runs Q4_K matmuls through `aie2_mm` (16-core AIE2 GEMM / AVX-512)
+    ///        and projects draft logits through the target's `cpu_ref::lm_head` without AIE2P xclbins.
+    dflash2_draft(const dflash2_config& cfg, const cpu_ref::safetensors& w,
+                  const cpu_ref::embedding_table* embed, const cpu_ref::lm_head* head_cpu,
+                  aie2_mm_fn aie2_mm, int target_D)
+        : c_(cfg), w_(w), embed_(embed), head8_(nullptr), head_cpu_(head_cpu), aie2_mm_(std::move(aie2_mm)) {
+        if (!head_cpu_ || !aie2_mm_)
+            throw std::runtime_error("dflash2: AIE2 backend requires head_cpu and aie2_mm");
+        if (c_.block != ROWS)
+            throw std::runtime_error("dflash2: block_size " + std::to_string(c_.block) + " != " + std::to_string(ROWS));
+        if (c_.D != target_D || c_.D != head_cpu_->dim())
+            throw std::runtime_error("dflash2: draft width " + std::to_string(c_.D) + " != target " + std::to_string(target_D));
+        if (c_.vocab != head_cpu_->vocab())
+            throw std::runtime_error("dflash2: draft vocab " + std::to_string(c_.vocab) + " != target " + std::to_string(head_cpu_->vocab()));
+        if (c_.heads * c_.head_dim != DQ() || c_.conv_kernel != 2 || (int)c_.taps.size() < 1)
+            throw std::runtime_error("dflash2: unsupported geometry");
+        _load_host_weights();
+        _bind_aie2_weights();
+        _init_runtime();
     }
 
     const dflash2_config& config() const { return c_; }
@@ -275,13 +288,21 @@ public:
             _conv(xin_.data(), dyn_.data(), 0, L.base_attn.data(), xc_.data());
             auto b = now(); host_us += us(a, b);
 
-            const bf16* qkv = _mm_npu(*qkv_op_[l], xc_.data(), D);
+            if (aie2_mm_) {
+                aie2_mm_(w_q_[l], DQ(), D, xc_.data(), ROWS, q_.data());
+                aie2_mm_(w_k_[l], DKV(), D, xc_.data(), ROWS, kn_.data());
+                aie2_mm_(w_v_[l], DKV(), D, xc_.data(), ROWS, vn_.data());
+            } else {
+                const bf16* qkv = _mm_npu(*qkv_op_[l], xc_.data(), D);
+                const int QW = DQ() + 2 * DKV();
+                for (int t = 0; t < ROWS; t++) {
+                    q38simd::bf16_to_f32(q_.data() + (size_t)t * DQ(), qkv + (size_t)t * QW, DQ());
+                    q38simd::bf16_to_f32(kn_.data() + (size_t)t * DKV(), qkv + (size_t)t * QW + DQ(), DKV());
+                    q38simd::bf16_to_f32(vn_.data() + (size_t)t * DKV(), qkv + (size_t)t * QW + DQ() + DKV(), DKV());
+                }
+            }
             auto c = now(); npu_us += us(b, c);
-            const int QW = DQ() + 2 * DKV();
             for (int t = 0; t < ROWS; t++) {
-                q38simd::bf16_to_f32(q_.data() + (size_t)t * DQ(), qkv + (size_t)t * QW, DQ());
-                q38simd::bf16_to_f32(kn_.data() + (size_t)t * DKV(), qkv + (size_t)t * QW + DQ(), DKV());
-                q38simd::bf16_to_f32(vn_.data() + (size_t)t * DKV(), qkv + (size_t)t * QW + DQ() + DKV(), DKV());
                 const int pos = anchor_pos + t;
                 for (int hh = 0; hh < H; hh++) {
                     float* qh = q_.data() + (size_t)t * DQ() + (size_t)hh * hd;
@@ -297,9 +318,13 @@ public:
             _attention(l);
             auto d = now(); host_us += us(c, d);
 
-            const bf16* ob = _mm_npu(*o_op_[l], ao_.data(), DQ());
+            if (aie2_mm_) {
+                aie2_mm_(w_o_[l], D, DQ(), ao_.data(), ROWS, o_.data());
+            } else {
+                const bf16* ob = _mm_npu(*o_op_[l], ao_.data(), DQ());
+                for (int t = 0; t < ROWS; t++) q38simd::bf16_to_f32(o_.data() + (size_t)t * D, ob + (size_t)t * D, D);
+            }
             auto e = now(); npu_us += us(d, e);
-            for (int t = 0; t < ROWS; t++) q38simd::bf16_to_f32(o_.data() + (size_t)t * D, ob + (size_t)t * D, D);
             _conv(o_.data(), dyn_.data(), 1, L.base_attn.data(), xc_.data());   // finish: second half of dyn
             for (size_t i = 0; i < (size_t)ROWS * D; i++) h_[i] += xc_[i];
 
@@ -311,19 +336,33 @@ public:
             _conv(xin_.data(), dyn_.data(), 0, L.base_mlp.data(), xc_.data());
             auto g = now(); host_us += us(f, g);
 
-            const bf16* ug = _mm_npu(*ug_op_[l], xc_.data(), D);
-            {
-                // up|gate come woven in 512-wide bands (even band = up, odd = silu'd gate, the kernel does the silu)
-                bf16* gx = dn_op_[l]->stage(ROWS);
-                const size_t DI = (size_t)c_.inter, W2 = 2 * DI;
-                for (int t = 0; t < ROWS; t++)
-                    for (size_t p = 0; p < DI / 512; p++)
-                        q38simd::bf16_mul_to_bf16(gx + (size_t)t * DI + p * 512, ug + (size_t)t * W2 + (2 * p + 1) * 512,
-                                                  ug + (size_t)t * W2 + (2 * p) * 512, 512);
+            if (aie2_mm_) {
+                const int DI = c_.inter;
+                mlp_up_.resize((size_t)ROWS * DI);
+                mlp_gate_.resize((size_t)ROWS * DI);
+                mlp_hid_.resize((size_t)ROWS * DI);
+                aie2_mm_(w_up_[l], DI, D, xc_.data(), ROWS, mlp_up_.data());
+                aie2_mm_(w_gate_[l], DI, D, xc_.data(), ROWS, mlp_gate_.data());
+                for (size_t i = 0; i < (size_t)ROWS * DI; i++) {
+                    const float gv = mlp_gate_[i];
+                    mlp_hid_[i] = (gv / (1.0f + std::exp(-gv))) * mlp_up_[i];
+                }
+                aie2_mm_(w_dn_[l], D, DI, mlp_hid_.data(), ROWS, o_.data());
+            } else {
+                const bf16* ug = _mm_npu(*ug_op_[l], xc_.data(), D);
+                {
+                    // up|gate come woven in 512-wide bands (even band = up, odd = silu'd gate, the kernel does the silu)
+                    bf16* gx = dn_op_[l]->stage(ROWS);
+                    const size_t DI = (size_t)c_.inter, W2 = 2 * DI;
+                    for (int t = 0; t < ROWS; t++)
+                        for (size_t p = 0; p < DI / 512; p++)
+                            q38simd::bf16_mul_to_bf16(gx + (size_t)t * DI + p * 512, ug + (size_t)t * W2 + (2 * p + 1) * 512,
+                                                      ug + (size_t)t * W2 + (2 * p) * 512, 512);
+                }
+                const bf16* mb = dn_op_[l]->run_staged(ROWS, wbo_);
+                for (int t = 0; t < ROWS; t++) q38simd::bf16_to_f32(o_.data() + (size_t)t * D, mb + (size_t)t * D, D);
             }
-            const bf16* mb = dn_op_[l]->run_staged(ROWS, wbo_);
             auto hh_ = now(); npu_us += us(g, hh_);
-            for (int t = 0; t < ROWS; t++) q38simd::bf16_to_f32(o_.data() + (size_t)t * D, mb + (size_t)t * D, D);
             _conv(o_.data(), dyn_.data(), 1, L.base_mlp.data(), xc_.data());
             for (size_t i = 0; i < (size_t)ROWS * D; i++) h_[i] += xc_[i];
             host_us += us(hh_, now());
@@ -332,7 +371,11 @@ public:
         const auto t2 = now();
 
         // ---- logits from the target's lm_head, with the draft's own final norm -------------------------------
-        head8_->run(h_.data(), ROWS, norm_w_.data(), ROWS, logits_.data(), c_.eps);
+        if (head8_) {
+            head8_->run(h_.data(), ROWS, norm_w_.data(), ROWS, logits_.data(), c_.eps);
+        } else {
+            head_cpu_->norm_and_forward(h_.data(), ROWS, norm_w_.data(), ROWS, logits_.data(), c_.eps);
+        }
         const auto t3 = now();
 
         // ---- selector -----------------------------------------------------------------------------------------
@@ -388,6 +431,45 @@ private:
         sel_proj_ = reinterpret_cast<const uint16_t*>(w_.raw("model.candidate_selector.hidden_projection.weight"));
         pred_cb_  = reinterpret_cast<const uint16_t*>(w_.raw("model.candidate_selector.predecessor_codebook"));
         succ_cb_  = reinterpret_cast<const uint16_t*>(w_.raw("model.candidate_selector.successor_codebook"));
+    }
+
+    void _init_runtime() {
+        cache_cap_ = c_.window + 1024 + 64;
+        kc_.assign(c_.layers, std::vector<float>((size_t)cache_cap_ * DKV()));
+        vc_.assign(c_.layers, std::vector<float>((size_t)cache_cap_ * DKV()));
+        logits_.resize((size_t)ROWS * c_.vocab);
+        const char* d = std::getenv("FLM_DFLASH_DUMP");
+        if (d && d[0]) dump_dir_ = d;
+        const char* p = std::getenv("FLM_DFLASH_PROF");
+        prof_on_ = p && p[0] && p[0] != '0';
+        inv_freq_.resize(c_.head_dim / 2);
+        for (int i = 0; i < c_.head_dim / 2; i++)
+            inv_freq_[i] = std::pow((double)c_.rope_theta, -2.0 * i / (double)c_.head_dim);
+    }
+
+    void _bind_aie2_weights() {
+        using namespace q38npu;
+        const int D = c_.D, DI = c_.inter, T = (int)c_.taps.size();
+        auto bind = [&](const std::string& name, int N, int K) -> const uint8_t* {
+            const size_t bytes = q4k_bytes((size_t)N * K);
+            if (w_.nbytes("model." + name) != bytes)
+                throw std::runtime_error("dflash2: " + name + " is " + std::to_string(w_.nbytes("model." + name)) +
+                                         " B, expected a [" + std::to_string(N) + "][" + std::to_string(K) + "] q4_k");
+            return w_.raw("model." + name);
+        };
+        w_fc_ = bind("fc.weight", D, T * D);
+        w_q_.resize(c_.layers); w_k_.resize(c_.layers); w_v_.resize(c_.layers);
+        w_o_.resize(c_.layers); w_up_.resize(c_.layers); w_gate_.resize(c_.layers); w_dn_.resize(c_.layers);
+        for (int l = 0; l < c_.layers; l++) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            w_q_[l]    = bind(p + "self_attn.q_proj.weight", DQ(), D);
+            w_k_[l]    = bind(p + "self_attn.k_proj.weight", DKV(), D);
+            w_v_[l]    = bind(p + "self_attn.v_proj.weight", DKV(), D);
+            w_o_[l]    = bind(p + "self_attn.o_proj.weight", D, DQ());
+            w_up_[l]   = bind(p + "mlp.up_proj.weight", DI, D);
+            w_gate_[l] = bind(p + "mlp.gate_proj.weight", DI, D);
+            w_dn_[l]   = bind(p + "mlp.down_proj.weight", D, DI);
+        }
     }
 
     void _build_ops(npu_xclbin_manager* npu, const std::string& proj_xclbin) {
@@ -544,33 +626,64 @@ private:
             const int hd = c_.head_dim, KV = c_.kv_heads, W2 = 2 * DKV();
             _cache_make_room(n);
             std::vector<float> feat((size_t)512 * D);
+            std::vector<float> x_fc, k_tmp, v_tmp;
+            if (aie2_mm_) {
+                x_fc.resize((size_t)512 * re);
+                k_tmp.resize((size_t)512 * DKV());
+                v_tmp.resize((size_t)512 * DKV());
+            }
             for (int t0 = 0; t0 < n; t0 += 512) {
                 const int rows = std::min(512, n - t0);
-                // fc: [rows][T*D] bf16 straight into the op's x BO
-                bf16* xd = fc_->stage(rows);
-                std::memcpy(xd, pend_.data() + (size_t)(first + t0) * re, (size_t)rows * re * sizeof(bf16));
-                const bf16* y = fc_->run_staged(rows, wbo_);
-                for (int r = 0; r < rows; r++) {
-                    q38simd::bf16_to_f32(feat.data() + (size_t)r * D, y + (size_t)r * D, D);
-                    cpu_ref::rms_norm(feat.data() + (size_t)r * D, hnorm_w_.data(), D, feat.data() + (size_t)r * D, c_.eps);
-                }
-                if (!dump_dir_.empty() && t0 == 0) _dump("ctx_feat", feat.data(), (size_t)std::min(rows, 64) * D);
-                // k|v of all layers
-                bf16* xk = kv_->stage(rows);
-                for (int r = 0; r < rows; r++) q38simd::f32_to_bf16(xk + (size_t)r * D, feat.data() + (size_t)r * D, D);
-                const bf16* kvy = kv_->run_staged(rows, wbo_);
-                for (int r = 0; r < rows; r++) {
-                    const int pos = pend_pos_[first + t0 + r];
-                    const size_t row = (size_t)(c_off_ + c_n_ + r);
+                if (aie2_mm_) {
+                    q38simd::bf16_to_f32(x_fc.data(), pend_.data() + (size_t)(first + t0) * re, (size_t)rows * re);
+                    aie2_mm_(w_fc_, D, T * D, x_fc.data(), rows, feat.data());
+                    for (int r = 0; r < rows; r++)
+                        cpu_ref::rms_norm(feat.data() + (size_t)r * D, hnorm_w_.data(), D, feat.data() + (size_t)r * D, c_.eps);
+                    if (!dump_dir_.empty() && t0 == 0) _dump("ctx_feat", feat.data(), (size_t)std::min(rows, 64) * D);
                     for (int l = 0; l < c_.layers; l++) {
-                        float* kd = kc_[l].data() + row * DKV();
-                        float* vd = vc_[l].data() + row * DKV();
-                        q38simd::bf16_to_f32(kd, kvy + (size_t)r * c_.layers * W2 + (size_t)l * W2, DKV());
-                        q38simd::bf16_to_f32(vd, kvy + (size_t)r * c_.layers * W2 + (size_t)l * W2 + DKV(), DKV());
-                        for (int h = 0; h < KV; h++) {
-                            float* kh = kd + (size_t)h * hd;
-                            cpu_ref::rms_norm(kh, lw_[l].k_norm.data(), hd, kh, c_.eps);
-                            _rope(kh, pos);
+                        aie2_mm_(w_k_[l], DKV(), D, feat.data(), rows, k_tmp.data());
+                        aie2_mm_(w_v_[l], DKV(), D, feat.data(), rows, v_tmp.data());
+                        for (int r = 0; r < rows; r++) {
+                            const int pos = pend_pos_[first + t0 + r];
+                            const size_t row = (size_t)(c_off_ + c_n_ + r);
+                            float* kd = kc_[l].data() + row * DKV();
+                            float* vd = vc_[l].data() + row * DKV();
+                            std::memcpy(kd, k_tmp.data() + (size_t)r * DKV(), (size_t)DKV() * sizeof(float));
+                            std::memcpy(vd, v_tmp.data() + (size_t)r * DKV(), (size_t)DKV() * sizeof(float));
+                            for (int h = 0; h < KV; h++) {
+                                float* kh = kd + (size_t)h * hd;
+                                cpu_ref::rms_norm(kh, lw_[l].k_norm.data(), hd, kh, c_.eps);
+                                _rope(kh, pos);
+                            }
+                        }
+                    }
+                } else {
+                    // fc: [rows][T*D] bf16 straight into the op's x BO
+                    bf16* xd = fc_->stage(rows);
+                    std::memcpy(xd, pend_.data() + (size_t)(first + t0) * re, (size_t)rows * re * sizeof(bf16));
+                    const bf16* y = fc_->run_staged(rows, wbo_);
+                    for (int r = 0; r < rows; r++) {
+                        q38simd::bf16_to_f32(feat.data() + (size_t)r * D, y + (size_t)r * D, D);
+                        cpu_ref::rms_norm(feat.data() + (size_t)r * D, hnorm_w_.data(), D, feat.data() + (size_t)r * D, c_.eps);
+                    }
+                    if (!dump_dir_.empty() && t0 == 0) _dump("ctx_feat", feat.data(), (size_t)std::min(rows, 64) * D);
+                    // k|v of all layers
+                    bf16* xk = kv_->stage(rows);
+                    for (int r = 0; r < rows; r++) q38simd::f32_to_bf16(xk + (size_t)r * D, feat.data() + (size_t)r * D, D);
+                    const bf16* kvy = kv_->run_staged(rows, wbo_);
+                    for (int r = 0; r < rows; r++) {
+                        const int pos = pend_pos_[first + t0 + r];
+                        const size_t row = (size_t)(c_off_ + c_n_ + r);
+                        for (int l = 0; l < c_.layers; l++) {
+                            float* kd = kc_[l].data() + row * DKV();
+                            float* vd = vc_[l].data() + row * DKV();
+                            q38simd::bf16_to_f32(kd, kvy + (size_t)r * c_.layers * W2 + (size_t)l * W2, DKV());
+                            q38simd::bf16_to_f32(vd, kvy + (size_t)r * c_.layers * W2 + (size_t)l * W2 + DKV(), DKV());
+                            for (int h = 0; h < KV; h++) {
+                                float* kh = kd + (size_t)h * hd;
+                                cpu_ref::rms_norm(kh, lw_[l].k_norm.data(), hd, kh, c_.eps);
+                                _rope(kh, pos);
+                            }
                         }
                     }
                 }
@@ -719,10 +832,15 @@ private:
     const cpu_ref::safetensors& w_;
     const cpu_ref::embedding_table* embed_;
     q38npu::npu_lm_head_8* head8_;
+    const cpu_ref::lm_head* head_cpu_ = nullptr;
+    aie2_mm_fn aie2_mm_;
 
     std::vector<float> hnorm_w_, norm_w_;
     std::vector<layer_w> lw_;
     const uint16_t *sel_proj_ = nullptr, *pred_cb_ = nullptr, *succ_cb_ = nullptr;
+    const uint8_t* w_fc_ = nullptr;
+    std::vector<const uint8_t*> w_q_, w_k_, w_v_, w_o_, w_up_, w_gate_, w_dn_;
+    std::vector<float> mlp_up_, mlp_gate_, mlp_hid_;
 
     buffer<u8> wbo_;
     std::unique_ptr<q38npu::dequant_mm_op> fc_, kv_;

@@ -159,7 +159,7 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
 
     is_aie2 = (npu->get_device_gen() == npu_device::device_npu1);
     if (is_aie2) {
-        aie2_bridge = std::make_unique<flm::qwen3_8mtp_aie2::Aie2Bridge>(npu, config.exec_path, 17408, 17408);
+        aie2_bridge = std::make_unique<flm::qwen3_8mtp_aie2::Aie2Bridge>(npu, config.exec_path, 25600, 17408);
         stack.build_aie2(*weights, desc, (int)MAX_L);
         embedding = std::make_unique<cpu_ref::embedding_table>(*weights);
         head      = std::make_unique<cpu_ref::lm_head>(*weights);
@@ -190,7 +190,43 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
             }
         }
 
-        if (desc.mtp_num_hidden_layers > 0 &&
+        {
+            std::string draft_dir = config._json_config.value("draft_model_path", std::string());
+            if (const char* e = std::getenv("FLM_DFLASH_PATH")) if (e[0]) draft_dir = e;
+            const char* off = std::getenv("FLM_DFLASH");
+            if (!draft_dir.empty() && off && off[0] == '0') {
+                header_print("FLM", "FLM_DFLASH=0 -- not loading the DFlash2 drafter");
+                draft_dir.clear();
+            }
+            if (!draft_dir.empty()) {
+                const std::string wfile = utils::path_join(draft_dir, "dflash_weight.q4nx");
+                if (!std::filesystem::exists(wfile)) {
+                    header_print("WARNING", "no " + wfile + " -- the DFlash2 drafter is not loaded");
+                } else {
+                    const qwen38::dflash2_config dcfg =
+                        qwen38::dflash2_config::from_file(utils::path_join(draft_dir, "config.json"));
+                    df_weights = std::make_unique<cpu_ref::safetensors>(wfile);
+                    flm::qwen3_8mtp_aie2::Aie2Bridge* br = aie2_bridge.get();
+                    df = std::make_unique<qwen38::dflash2_draft>(
+                        dcfg, *df_weights, embedding.get(), head.get(),
+                        [br](const uint8_t* w_q4k, int N, int K, const float* x_f32, int rows, float* y_f32) {
+                            br->q4nx_mm_f32(w_q4k, flm::qwen3_8mtp_aie2::Q4nxFmt::Q4K,
+                                            N / 32, K / 256, 4736, x_f32, rows, y_f32);
+                        },
+                        (int)desc.D);
+                    taps.layers    = dcfg.taps;
+                    taps.D         = (int)desc.D;
+                    taps.keep_rows = dcfg.window + 64;
+                    prefill_mod->set_taps(&taps);
+                    verify_mod->set_taps(&taps);
+                    header_print("FLM", "DFlash2 drafter (AIE2) loaded from " + draft_dir + " (" +
+                                        std::to_string(dcfg.layers) + " layers, block " + std::to_string(dcfg.block) +
+                                        ", taps " + std::to_string(dcfg.taps.size()) + ")");
+                }
+            }
+        }
+
+        if (!df && desc.mtp_num_hidden_layers > 0 &&
             weights->has("model.mtp.layers.0.self_attn.q_proj.weight")) {
             spec_mod = std::make_unique<qwen38::speculate_cpu>(
                 *weights, &desc, embedding.get(), head.get(), (int)MAX_L);

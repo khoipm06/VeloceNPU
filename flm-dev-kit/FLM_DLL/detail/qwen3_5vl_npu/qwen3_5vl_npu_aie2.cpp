@@ -845,7 +845,8 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
                                 uint16_t* residual,
                                 int L,
                                 int L_begin,
-                                const int* input_idx) const {
+                                const int* input_idx,
+                                const std::function<void(int, const uint16_t*)>& layer_tap) const {
     if (!st_ || L <= 0) return;
     const auto& s = *st_;
 
@@ -985,6 +986,9 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
 
         // 5. MLP residual add
         add_rows_inplace(residual, block_out.data(), static_cast<size_t>(L) * cfg.D);
+        if (layer_tap) {
+            layer_tap(li, residual);
+        }
     }
 }
 
@@ -994,11 +998,21 @@ void Aie2Bridge::run_lm_head(uint16_t* logits_out,
                              const uint16_t* final_rms_w,
                              int D,
                              int vocab_size) const {
-    if (!st_ || D <= 0 || vocab_size <= 0) return;
-    std::vector<uint16_t> normed(static_cast<size_t>(D));
-    rms_norm_rows(normed.data(), hidden, final_rms_w, 1, D);
+    run_lm_head_batch(logits_out, lm_head_w, hidden, final_rms_w, 1, D, vocab_size);
+}
+
+void Aie2Bridge::run_lm_head_batch(uint16_t* logits_out,
+                                   const uint8_t* lm_head_w,
+                                   const uint16_t* hidden,
+                                   const uint16_t* final_rms_w,
+                                   int L,
+                                   int D,
+                                   int vocab_size) const {
+    if (!st_ || L <= 0 || D <= 0 || vocab_size <= 0) return;
+    std::vector<uint16_t> normed(static_cast<size_t>(L) * D);
+    rms_norm_rows(normed.data(), hidden, final_rms_w, L, D);
     st_->dequant_mm(logits_out, vocab_size, lm_head_w, normed.data(), D,
-                    /*L=*/1, D, vocab_size, /*is_q80=*/true, /*vblocks=*/4, /*streams=*/2);
+                    L, D, vocab_size, /*is_q80=*/true, /*vblocks=*/4, /*streams=*/2);
 }
 
 void Aie2Bridge::vision_mm(uint16_t* y,
