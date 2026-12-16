@@ -1,12 +1,12 @@
 # VeloceNPU
 
-VeloceNPU is a C++20 local LLM, multimodal, ASR, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **25 models** across nine engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, `Qwen 2.5`, `Phi-4-mini`, `Gemma 3 Text`, `Whisper V3 Turbo` ASR, and `EmbeddingGemma`).
+VeloceNPU is a C++20 local LLM, multimodal, ASR, and embeddings inference engine for AMD Ryzen AI NPUs, forked from [ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM). It preserves upstream XDNA 2 (`aie2p`, 8-column) support while adding native XDNA 1 (`aie2`, 4 compute columns × 4 rows) hardware detection, catalog filtering, and a shared 16-core BF16->FP32 GEMM prefill + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode runtime covering **26 models** across nine engine families (`LFM3` including `VL`/`Audio`/`Omni`, `LFM2/LFM2.5`, `Llama 3 / DeepSeek-R1-Llama`, `Qwen 3 / DeepSeek-R1-Qwen3`, `Qwen 2.5`, `Phi-4-mini`, `Gemma 3 Text`, `Whisper V3 Turbo / Medium` ASR, and `EmbeddingGemma`).
 
 ## Platform Support
 
 | Platform | Silicon | Status |
 | --- | --- | --- |
-| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 25 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`, `whisper-v3` (ASR), and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill/encode + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` weight/embedding loaders + multi-slot & content-hashed media prefix caching + 3-way co-loaded chat, embeddings, and ASR within 6 hardware contexts) |
+| `aie2` | AMD XDNA 1 (Phoenix / Hawk Point, PCI ID `0x1502`, 4 compute columns) | Supported for 26 models across `lfm3` (text, `lfm3-vl:2b`, `lfm3-audio:2b`, `lfm3-omni:2b`), `lfm2`, `llama3`, `qwen3`, `qwen2`, `phi4`, `gemma3-text`, `whisper` (`whisper-v3:turbo`, `whisper:medium` ASR), and `embed-gemma` engines (16-core AIE2 NPU BF16 GEMM prefill/encode + 4-column 14-core Q4NX hybrid CPU/NPU `L = 1` decode via XRT + zero-copy `mmap` weight/embedding loaders + multi-slot & content-hashed media prefix caching + 3-way co-loaded chat, embeddings, and ASR within 6 hardware contexts) |
 | `aie2p` | AMD XDNA 2 (Strix / Strix Halo / Krackan Point, 8 columns) | Upstream FastFlowLM catalog and bitstreams preserved |
 | `dev04` | Next-generation AMD XDNA | Upstream FastFlowLM support preserved |
 

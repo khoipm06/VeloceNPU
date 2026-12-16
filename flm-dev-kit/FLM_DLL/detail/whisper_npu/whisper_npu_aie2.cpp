@@ -4,6 +4,7 @@
 #include "whisper_npu_aie2.hpp"
 #include "whisper_prof.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -440,7 +441,7 @@ bool WhisperDecoder::_aie2_try_init(npu_xclbin_manager* npu_instance, flm::q4nx:
     this->cross_attn_k_cache.resize(num_hidden_layers);
     this->cross_attn_v_cache.resize(num_hidden_layers);
 
-    for (size_t i = 0; i < num_hidden_layers; i++) {
+    for (int i = 0; i < num_hidden_layers; i++) {
         this->self_attn_k_cache[i] = buffer<bf16>(SELF_ATTN_L * DK);
         this->self_attn_v_cache[i] = buffer<bf16>(SELF_ATTN_L * DV);
         this->cross_attn_k_cache[i] = buffer<bf16>(WHISPER_AUDIO_FRAMES * DK);
@@ -497,7 +498,7 @@ void WhisperDecoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
     };
 
     const int vocab_size = config.get("vocab_size");
-    const int d_model = config.get("hidden_size");
+    const int d_model = this->D;
     st.mapped_embedding.close();
     bool emb_mapped = false;
     if (mapped) {
@@ -634,12 +635,12 @@ void WhisperDecoder::_aie2_load_weights(Q4NX& q4nx, const flm::q4nx::MappedQ4nxR
 
 void WhisperDecoder::_aie2_load_cross_attn_kv_cache(buffer<bf16>& kv_cache)
 {
-    constexpr size_t kSliceElems = 1536ull * 1280ull;
-    const size_t need_elems = static_cast<size_t>(2 * num_hidden_layers) * kSliceElems;
+    const size_t slice_elems = static_cast<size_t>(CROSS_ATTN_L) * static_cast<size_t>(DK);
+    const size_t need_elems = static_cast<size_t>(2 * num_hidden_layers) * slice_elems;
     if (kv_cache.size() < need_elems) {
         throw std::runtime_error("whisper_npu: cross-attention KV cache buffer too small");
     }
-    tensor_2d<bf16> kv_cache_tensor(kv_cache, 1536 * 1280);
+    tensor_2d<bf16> kv_cache_tensor(kv_cache, CROSS_ATTN_L * DK);
     const size_t copy_bytes = static_cast<size_t>(WHISPER_AUDIO_FRAMES) * DK * sizeof(bf16);
     for (int i = 0; i < num_hidden_layers; i++) {
         std::memcpy(this->cross_attn_k_cache[i].data(), kv_cache_tensor[2 * i].data(), copy_bytes);
@@ -809,12 +810,14 @@ std::unique_ptr<flm::q4nx::Aie2LinearRunner> try_create_runner(
     if (npu_instance != nullptr && npu_instance->get_device_gen() != npu_device::device_npu1) {
         return nullptr;
     }
+    const WhisperDims dims(config);
+    const int max_dim = std::max({dims.encoder_ffn, dims.decoder_ffn, 3 * dims.d_model});
     const char* wd = std::getenv("FLM_AIE2_WHISPER_DECODE");
     const bool enable_decode_npu = (wd && std::atoi(wd) != 0);
     auto runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
     runner->init(
         npu_instance, config.exec_path, "whisper",
-        /*default_prefill_min=*/128, /*max_k=*/5120, /*max_n=*/5120,
+        /*default_prefill_min=*/128, /*max_k=*/max_dim, /*max_n=*/max_dim,
         "decoder: AIE2 (NPU1) using fused AVX-512 Q4NX host decode (set FLM_AIE2_WHISPER_DECODE=1 for NPU decode)",
         enable_decode_npu, /*force_host_prefill=*/false, /*force_profile=*/false, /*force_verify=*/false,
         /*max_gemm_overlays_override=*/1, /*prefer_large_gemm=*/true);
