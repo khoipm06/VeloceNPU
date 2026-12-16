@@ -84,6 +84,19 @@ public:
     int  cache_len() const { return cache_len_; }
     const std::vector<float>& cache_k() const { return cache_k_; }
     const std::vector<float>& cache_v() const { return cache_v_; }
+    std::vector<float>& cache_k_mut() { return cache_k_; }
+    std::vector<float>& cache_v_mut() { return cache_v_; }
+    void set_cache_len(int n) {
+        if (n < 0 || n > max_len_)
+            throw std::runtime_error("attention_layer::set_cache_len out of range");
+        cache_len_ = n;
+    }
+    void set_max_length(int new_max_len) {
+        if (new_max_len <= max_len_) return;
+        max_len_ = new_max_len;
+        cache_k_.resize((size_t)max_len_ * DKV, 0.0f);
+        cache_v_.resize((size_t)max_len_ * DKV, 0.0f);
+    }
 
     /// Drop every cached row past `n`. A KV cache rolls back in O(1) -- rows
     /// above the cursor are never read again, so there is nothing to clear.

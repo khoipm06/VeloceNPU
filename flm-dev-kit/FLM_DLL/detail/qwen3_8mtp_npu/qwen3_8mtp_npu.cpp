@@ -12,6 +12,7 @@
 #include "image/npu/vision_op_factory.hpp"
 #include "image/vision_ops.hpp"
 #include "prefill/prefill_cpu.hpp"
+#include "speculate/speculate_cpu.hpp"
 #include "speculate/speculate_npu.hpp"
 #include "verify/verify_cpu.hpp"
 
@@ -155,6 +156,49 @@ void qwen3_8mtp_npu::Impl::load_weights(Q4NX& q4nx) {
             "qwen3_8mtp_npu: no NPU. This engine has no host path -- the 64 "
             "decoder layers, both lm_heads, the draft head and the vision "
             "tower all run on the device.");
+
+    is_aie2 = (npu->get_device_gen() == npu_device::device_npu1);
+    if (is_aie2) {
+        aie2_bridge = std::make_unique<flm::qwen3_8mtp_aie2::Aie2Bridge>(npu, config.exec_path, 17408, 17408);
+        stack.build_aie2(*weights, desc, (int)MAX_L);
+        embedding = std::make_unique<cpu_ref::embedding_table>(*weights);
+        head      = std::make_unique<cpu_ref::lm_head>(*weights);
+        final_norm_w = weights->f32("model.norm.weight");
+        if (final_norm_w.size() != desc.D)
+            throw std::runtime_error("model.norm.weight is " +
+                                     std::to_string(final_norm_w.size()) +
+                                     " wide, expected " + std::to_string(desc.D));
+        _assert_norm_weights_folded();
+
+        prefill_mod = flm::qwen3_8mtp_aie2::make_aie2_prefill_module(&desc, &stack);
+        verify_mod  = std::make_unique<qwen38::verify_cpu>(&desc, &stack,
+                                                           embedding.get(), head.get(),
+                                                           &final_norm_w, nullptr);
+
+        if (vision_desc.present) {
+            const char* vs = std::getenv("FLM_Q38_VISION");
+            const bool want = !vs || vs[0] != '0';
+            if (want && std::filesystem::exists(vision_desc.weight_path)) {
+                if (vision_desc.out_hidden_size != desc.D)
+                    throw std::runtime_error(
+                        "vision_config.out_hidden_size is " +
+                        std::to_string(vision_desc.out_hidden_size) +
+                        " but the language model's hidden_size is " +
+                        std::to_string(desc.D));
+                image_mod = std::make_unique<qwen38::image_cpu>(
+                    vision_desc, flm::qwen3_8mtp_aie2::make_aie2_vision_factory(aie2_bridge.get()));
+            }
+        }
+
+        if (desc.mtp_num_hidden_layers > 0 &&
+            weights->has("model.mtp.layers.0.self_attn.q_proj.weight")) {
+            spec_mod = std::make_unique<qwen38::speculate_cpu>(
+                *weights, &desc, embedding.get(), head.get(), (int)MAX_L);
+        }
+
+        this->clear_context();
+        return;
+    }
 
     // Every design in this model builds to layer.xclbin and they all land in
     // one flat per-model directory, so each is deployed under a distinct name;
@@ -674,6 +718,14 @@ void qwen3_8mtp_npu::Impl::_splice_image_rows(
 // lm_head
 // ===============================================
 buffer<bf16> qwen3_8mtp_npu::Impl::get_logits(const float* hidden_row) {
+    if (is_aie2) {
+        std::vector<float> lg_f32((size_t)desc.vocab_size);
+        head->norm_and_forward(hidden_row, 1, final_norm_w.data(), 1, lg_f32.data(), desc.rms_eps);
+        for (size_t i = 0; i < (size_t)desc.vocab_size; ++i) {
+            logits.data()[i] = (bf16)lg_f32[i];
+        }
+        return logits;
+    }
     // The one L = 1 projection on the live path, so the one that can take the
     // bitstream. The bitstream norms the row itself, from `model.norm.weight`
     // in the second half of its input buffer -- which is why `hidden_row` goes

@@ -211,6 +211,22 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_gemma4_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
         endif()
         target_sources("${target_name}" PRIVATE ${_gemma4_extra} ${_gemma4_dequant})
+    elseif(target_name STREQUAL "qwen3_8mtp_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
+        file(GLOB _qwen3_8mtp_extra CONFIGURE_DEPENDS
+            "${_engine_dir}/common/*.cpp"
+            "${_engine_dir}/common/npu/*.cpp"
+            "${_engine_dir}/prefill/npu/*.cpp"
+            "${_engine_dir}/speculate/npu/*.cpp"
+            "${_engine_dir}/verify/npu/*.cpp"
+            "${_engine_dir}/image/*.cpp"
+            "${_engine_dir}/image/npu/*.cpp"
+        )
+        list(FILTER _qwen3_8mtp_extra EXCLUDE REGEX "/test_[^/]+\\.cpp$")
+        target_sources("${target_name}" PRIVATE ${_qwen3_8mtp_extra})
     endif()
 
     find_package(OpenMP REQUIRED)

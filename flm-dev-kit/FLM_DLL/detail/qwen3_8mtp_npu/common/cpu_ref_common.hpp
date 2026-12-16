@@ -463,7 +463,20 @@ inline q4nx_tensor get_q4nx(const safetensors& f, const std::string& name) {
 /// consumed for all L tokens, so the 17 GB checkpoint never gets expanded in
 /// memory. Parallel over row blocks, which is also how the AIE array partitions
 /// the work (parallel_size = 32 rows).
+using q4nx_mm_hook_fn = bool (*)(const q4nx_tensor&, const float*, int, float*);
+
+#if !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+inline q4nx_mm_hook_fn& active_q4nx_mm_hook() {
+    static q4nx_mm_hook_fn fn = nullptr;
+    return fn;
+}
+
 inline void q4nx_matmul(const q4nx_tensor& W, const float* x, int L, float* out) {
+    if (q4nx_mm_hook_fn hook = active_q4nx_mm_hook()) {
+        if (hook(W, x, L, out)) return;
+    }
     const int M = W.rows;
 #pragma omp parallel for schedule(static)
     for (int rb = 0; rb < W.nrb; rb++) {

@@ -10,6 +10,7 @@
 #include "prefill/npu/prefill_attn_op.hpp"
 #include "prefill/npu/prefill_proj.hpp"
 #include "qwen3_8mtp_model_def.hpp"
+#include "qwen3_8mtp_npu_aie2.hpp"
 #include "verify/npu/attn_layer.hpp"
 #include "verify/npu/delta_verify_layer.hpp"
 
@@ -121,6 +122,30 @@ public:
         _build_prefill_attn(w, npu, prefill_xclbin_path);
         _build_prefill_proj(npu, proj_xclbin_path);
         _build_delta_net(desc, npu, deltanet_xclbin_path, conv_xclbin_path);
+    }
+
+    void build_aie2(const cpu_ref::safetensors& w, const qwen3_8mtp_desc& desc, int max_len) {
+        layers_.clear();
+        npu_attn_.clear();
+        attn_halves_.clear();
+        delta_halves_.clear();
+        npu_delta_.clear();
+        delta_w_.clear();
+        delta_ssm_.clear();
+
+        layers_.reserve(desc.layer_types.size());
+        npu_attn_.assign(desc.layer_types.size(), nullptr);
+        attn_halves_.resize(desc.layer_types.size());
+        delta_halves_.assign(desc.layer_types.size(), nullptr);
+        npu_delta_.assign(desc.layer_types.size(), nullptr);
+
+        for (size_t i = 0; i < desc.layer_types.size(); ++i) {
+            if (check_layer_type(desc.layer_types[i], i)) {
+                layers_.emplace_back(flm::qwen3_8mtp_aie2::make_aie2_attn_layer(w, static_cast<int>(i), max_len));
+            } else {
+                layers_.emplace_back(flm::qwen3_8mtp_aie2::make_aie2_delta_layer(w, desc.delta, static_cast<int>(i)));
+            }
+        }
     }
 
     /// The shared prefill attention core. Never null on a built stack -- a

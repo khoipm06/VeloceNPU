@@ -16,6 +16,7 @@
 #include "d3_npu_aie2.hpp"
 #include "gemma4_12b_npu_aie2.hpp"
 #include "gemma4e_npu_aie2.hpp"
+#include "qwen3_8mtp_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1378,6 +1379,98 @@ void test_gemma4e_blocked_tile_pos_and_postop_scalar() {
     check_true(std::fabs(apply_logit_softcap(30.0f, 30.0f) - 30.0f * std::tanh(1.0f)) < 1e-5f, "gemma4e_aie2 softcap");
 }
 
+void test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar() {
+    using namespace flm::qwen3_8mtp_aie2;
+
+    // 1. Q4_K (4736 B): 2x2 chunks -> 64x512, verify strided submatrix spanning chunk boundaries.
+    constexpr int nrb = 2, ncb = 2;
+    {
+        constexpr int block_bytes = 4736;
+        std::vector<uint8_t> blocks(static_cast<size_t>(nrb) * ncb * block_bytes, 0);
+        auto ref_val = [&](int r, int c) -> float {
+            const int rb = r / 32, lr = r % 32;
+            const int cb = c / 256, lc = c % 256;
+            const int g = lc >> 5;
+            const uint8_t* b = blocks.data() + (static_cast<size_t>(rb) * ncb + cb) * block_bytes;
+            const uint8_t s8 = b[g * 32 + lr];
+            const uint8_t m8 = b[256 + g * 32 + lr];
+            uint16_t S, M;
+            std::memcpy(&S, b + 512 + 4096 + lr * 2, 2);
+            std::memcpy(&M, b + 512 + 4096 + 64 + lr * 2, 2);
+            const uint8_t byte = b[512 + lc * 16 + (lr >> 1)];
+            const uint8_t q = (lr & 1) ? static_cast<uint8_t>(byte >> 4) : static_cast<uint8_t>(byte & 0x0F);
+            return bf16_to_f32_scalar(S) * static_cast<float>(s8) * static_cast<float>(q) +
+                   bf16_to_f32_scalar(M) * static_cast<float>(m8);
+        };
+        for (int rb = 0; rb < nrb; ++rb) {
+            for (int cb = 0; cb < ncb; ++cb) {
+                uint8_t* b = blocks.data() + (static_cast<size_t>(rb) * ncb + cb) * block_bytes;
+                for (int i = 0; i < 256; ++i) {
+                    b[i] = static_cast<uint8_t>((i + rb * 3 + cb * 5) & 7);
+                    b[256 + i] = static_cast<uint8_t>((i + rb + cb * 2) & 3);
+                }
+                for (int r = 0; r < 32; ++r) {
+                    const uint16_t S = f32_to_bf16_rne(0.125f * static_cast<float>((r % 5) + 1));
+                    const uint16_t M = f32_to_bf16_rne(-0.25f * static_cast<float>((r % 3) + 1));
+                    std::memcpy(b + 512 + 4096 + r * 2, &S, 2);
+                    std::memcpy(b + 512 + 4096 + 64 + r * 2, &M, 2);
+                }
+                for (int i = 0; i < 4096; ++i) {
+                    b[512 + i] = static_cast<uint8_t>((i * 7 + rb * 11 + cb * 13) & 0xFF);
+                }
+            }
+        }
+        const int n0 = 29, k0 = 250, nv = 10, kv = 14, stride = 20;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xFFFF);
+        dequant_q4nx_submatrix_bf16(blocks.data(), Q4nxFmt::Q4K, nrb, ncb, block_bytes, dst.data(), stride, n0, k0, nv, kv);
+        for (int rn = 0; rn < nv; ++rn) {
+            for (int rk = 0; rk < kv; ++rk) {
+                const uint16_t want = f32_to_bf16_rne(ref_val(n0 + rn, k0 + rk));
+                check_true(dst[static_cast<size_t>(rn) * stride + rk] == want, "qwen3_8mtp Q4_K strided dequant");
+            }
+        }
+    }
+
+    // 2. Q4_1 (5120 B) and Q8_0 (8704 B) exactness + OOB zero-pad safety.
+    {
+        constexpr int block_bytes = 5120;
+        std::vector<uint8_t> b(block_bytes, 0);
+        for (int i = 0; i < 256; ++i) {
+            const uint16_t d = f32_to_bf16_rne(0.5f);
+            const uint16_t m = f32_to_bf16_rne(-1.0f);
+            std::memcpy(b.data() + i * 2, &d, 2);
+            std::memcpy(b.data() + 512 + i * 2, &m, 2);
+        }
+        b[1024 + 3 * 16 + 2] = 0x73;
+        std::vector<uint16_t> dst(4 * 8, 0xFFFF);
+        dequant_q4nx_submatrix_bf16(b.data(), Q4nxFmt::Q41, 1, 1, block_bytes, dst.data(), 8, 4, 3, 2, 1);
+        check_true(dst[0] == f32_to_bf16_rne(0.5f), "qwen3_8mtp Q4_1 even nibble");
+        check_true(dst[8] == f32_to_bf16_rne(2.5f), "qwen3_8mtp Q4_1 odd nibble");
+    }
+    {
+        constexpr int block_bytes = 8704;
+        std::vector<uint8_t> b(block_bytes, 0);
+        for (int i = 0; i < 256; ++i) {
+            const uint16_t d = f32_to_bf16_rne(0.25f);
+            std::memcpy(b.data() + i * 2, &d, 2);
+        }
+        reinterpret_cast<int8_t*>(b.data() + 512)[255 * 32 + 31] = -8;
+        std::vector<uint16_t> dst(2 * 4, 0xFFFF);
+        dequant_q4nx_submatrix_bf16(b.data(), Q4nxFmt::Q80, 1, 1, block_bytes, dst.data(), 4, 31, 255, 2, 2);
+        check_true(dst[0] == f32_to_bf16_rne(-2.0f), "qwen3_8mtp Q8_0 valid cell");
+        check_true(dst[1] == 0 && dst[4] == 0 && dst[5] == 0, "qwen3_8mtp Q8_0 OOB zeroed");
+    }
+
+    // 3. Exact vision activations: None, Silu, GeluTanh vs GeluErf distinction.
+    check_true(std::fabs(apply_vision_postop(1.5f, VisionAct::None) - 1.5f) < 1e-6f, "qwen3_8mtp vision none");
+    check_true(std::fabs(apply_vision_postop(0.0f, VisionAct::Silu)) < 1e-6f, "qwen3_8mtp vision silu(0)");
+    const float g_tanh = apply_vision_postop(0.5f, VisionAct::GeluTanh);
+    const float g_erf  = apply_vision_postop(0.5f, VisionAct::GeluErf);
+    check_true(std::fabs(g_erf - 0.34573123f) < 1e-5f, "qwen3_8mtp vision gelu_erf(0.5)");
+    check_true(std::fabs(g_tanh - g_erf) > 1e-5f && std::fabs(g_tanh - g_erf) < 1e-3f,
+               "qwen3_8mtp vision gelu_tanh distinct from gelu_erf");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1445,6 +1538,7 @@ int main() {
     test_d3_q4k_and_vision_unpack_scalar();
     test_gemma4_12b_q40_q80_and_softcap_scalar();
     test_gemma4e_blocked_tile_pos_and_postop_scalar();
+    test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

@@ -62,18 +62,19 @@ public:
         : desc_(desc), stack_(stack), embed_(embed), head_(head),
           norm_w_(final_norm_w), head8_(head8),
           attn_block_(&bufs_), linear_block_(&bufs_) {
-        if (!head8_)
-            throw std::runtime_error(
-                "verify: no NPU lm_head_8 -- module 3 projects on the device");
-        if (head8_->vocab() != (int)desc_->vocab_size)
-            throw std::runtime_error(
-                "verify: lm_head_8 projects " + std::to_string(head8_->vocab()) +
-                " tokens but the config says " +
-                std::to_string(desc_->vocab_size));
-        if (head8_->dim() != (int)desc_->D)
-            throw std::runtime_error(
-                "verify: lm_head_8 is " + std::to_string(head8_->dim()) +
-                " wide but the model is " + std::to_string(desc_->D));
+        if (head8_) {
+            if (head8_->vocab() != (int)desc_->vocab_size)
+                throw std::runtime_error(
+                    "verify: lm_head_8 projects " + std::to_string(head8_->vocab()) +
+                    " tokens but the config says " +
+                    std::to_string(desc_->vocab_size));
+            if (head8_->dim() != (int)desc_->D)
+                throw std::runtime_error(
+                    "verify: lm_head_8 is " + std::to_string(head8_->dim()) +
+                    " wide but the model is " + std::to_string(desc_->D));
+        } else if (!head_) {
+            throw std::runtime_error("verify: neither NPU lm_head_8 nor host lm_head is available");
+        }
         // logits_ is read in rows of vocab_size, whichever head wrote it
         if (head_ && head_->vocab() != (int)desc_->vocab_size)
             throw std::runtime_error(
@@ -149,7 +150,7 @@ public:
         // than split it across two dispatches for a saving that would be
         // negative anyway.
         DPROF_B(head);
-        if (L <= q38npu::npu_lm_head_8::ROWS)
+        if (head8_ && L <= q38npu::npu_lm_head_8::ROWS)
             head8_->run(x, L, norm_w_->data(), L, logits_.data(),
                         desc_->rms_eps);
         else

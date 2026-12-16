@@ -21,6 +21,7 @@
 #include "prefill/prefill_module.hpp"
 #include "speculate/dflash2_draft.hpp"
 #include "qwen3_8mtp_model_def.hpp"
+#include "qwen3_8mtp_npu_aie2.hpp"
 #include "speculate/speculate_module.hpp"
 #include "verify/verify_module.hpp"
 
@@ -197,6 +198,9 @@ struct qwen3_8mtp_npu::Impl {
     /// The mmap'd model.q4nx. Every tensor view points into it, so it must
     /// outlive the stack, the embedding table, the lm_head and the head.
     std::unique_ptr<cpu_ref::safetensors>     weights;
+    /// AIE2 (NPU1) 16-core BF16 GEMM + AVX-512 Q4NX bridge; declared before stack/modules so it outlives them.
+    bool                                      is_aie2 = false;
+    std::unique_ptr<flm::qwen3_8mtp_aie2::Aie2Bridge> aie2_bridge;
     /// Shared by modules 1 and 3: they are two executors over one set of caches.
     qwen38::layer_stack                       stack;
     std::unique_ptr<cpu_ref::embedding_table> embedding;
