@@ -188,8 +188,11 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_minicpm_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
         endif()
         target_sources("${target_name}" PRIVATE ${_minicpm_img} ${_minicpm_dequant})
-    elseif(target_name STREQUAL "qwen3_5vl_npu")
+    elseif(target_name STREQUAL "qwen3_5vl_npu" OR target_name STREQUAL "qwen3_6_moe_npu")
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(target_name STREQUAL "qwen3_6_moe_npu" AND NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
         file(GLOB _qwen3_5vl_extra CONFIGURE_DEPENDS
             "${_devkit_root}/detail/vision_common/*.cpp"
             "${_devkit_root}/detail/gemm/*.cpp"

@@ -10,19 +10,25 @@
 #include "rot_pos_emb.hpp"
 #include "vision/norm.hpp"
 
+namespace flm::qwen3_6_moe_aie2 {
+class Aie2Bridge;
+}
+
 class Qwen3_6_MOEVLImageEncoder{
 
     public:
 
         ~Qwen3_6_MOEVLImageEncoder();
         void init_weights(SafeTensors &q4nx);
-        Qwen3_6_MOEVLImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, qwen3_6_moe_npu* parent_npu_ptr);
+        Qwen3_6_MOEVLImageEncoder(LM_Config config, npu_xclbin_manager *npu_instance, qwen3_6_moe_npu* parent_npu_ptr, flm::qwen3_6_moe_aie2::Aie2Bridge* aie2_bridge = nullptr);
 
         std::vector<std::vector<bf16>> encode(  void* image_payload_ptr);
 
         LM_Config config;
         npu_xclbin_manager *npu;
         qwen3_6_moe_npu* parent_npu_ptr;
+        flm::qwen3_6_moe_aie2::Aie2Bridge* aie2_bridge = nullptr;
+        bool is_aie2 = false;
 
         unsigned int QWEN3_6_MOE_VISION_EMBED_DIM;
         unsigned int QWEN3_6_MOE_VISION_NUM_HEADS;

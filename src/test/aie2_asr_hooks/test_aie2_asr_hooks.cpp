@@ -21,6 +21,7 @@
 #include "inkling2_npu_aie2.hpp"
 #include "minicpm5_moe_npu_aie2.hpp"
 #include "minicpm_v_4_7_moe_npu_aie2.hpp"
+#include "qwen3_6_moe_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1723,6 +1724,53 @@ void test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar() {
     check_true(vout[8] == 0, "minicpm_v_4_7_moe vision tile OOB row zero");
 }
 
+void test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar() {
+    using namespace flm::qwen3_6_moe_aie2;
+
+    // 1. Interleaved shared-expert up/gate Q4_K + vblocks=4 + Q8_0 lm_head offsets.
+    constexpr int K = 512;
+    constexpr int N = 512;
+    const int bpr   = K / kQ4kCols;
+    const size_t slice_bytes = static_cast<size_t>(512 / kQ4kRows) * bpr * kQ4kBlockBytes;
+    std::vector<uint8_t> buf(2 * slice_bytes, 0);
+    std::vector<uint8_t> blk(kQ4kBlockBytes, 0);
+    const uint16_t bf_one = f32_to_bf16_rne(1.0f);
+    for (int r = 0; r < 32; ++r) {
+        std::memcpy(blk.data() + 4608 + r * 2, &bf_one, 2);
+        blk[1 * 32 + r] = 2; // group 1 -> sc = 2.0, mn = 0
+    }
+    // c = 40 (group 1), r = 4 (low nibble) -> nib = 3 -> 2.0 * 3 = 6.0
+    blk[512 + 40 * 16 + (4 >> 1)] = 3U;
+    const size_t off = q4k_shexp_interleaved_block_offset(2, 1, bpr, 512, /*is_gate=*/false, 2);
+    std::memcpy(buf.data() + off, blk.data(), kQ4kBlockBytes);
+    std::vector<uint16_t> dst(4 * 4, 0xFFFF);
+    dequant_q4k_submatrix_bf16(buf.data(), K, N, 2, 512, /*is_gate=*/false,
+                               dst.data(), 4, 2 * 32 + 4, 256 + 40, 1, 1);
+    check_true(dst[0] == f32_to_bf16_rne(6.0f), "qwen3_6_moe shexp Q4_K submatrix dequant");
+    check_true(q80_lm_head_block_offset(4, 1, 8) == (32 + 2) * kQ80BlockBytes,
+               "qwen3_6_moe lm_head Q8_0 offset(4,1)");
+
+    // 2. Vision blocked (tile_n=8, tile_k=16) unpack crossing both tile boundaries + OOB zeroing.
+    constexpr int VN = 16, VK = 32, TN = 8, TK = 16;
+    std::vector<uint16_t> wb(VN * VK, 0);
+    for (int r = 0; r < VN; ++r) {
+        for (int c = 0; c < VK; ++c) {
+            const uint16_t val = static_cast<uint16_t>((r * 37 + c * 5 + 1) & 0x7FFF);
+            wb[(static_cast<size_t>(r / TN) * (VK / TK) + (c / TK)) * TN * TK +
+               static_cast<size_t>(r % TN) * TK + (c % TK)] = val;
+        }
+    }
+    std::vector<uint16_t> vout(6 * 8, 0xFFFF);
+    unpack_vision_blocked_bf16_tile(wb.data(), VN, VK, TN, TK, vout.data(), 8, 6, 14, 6, 8);
+    for (int dr = 0; dr < 6; ++dr) {
+        for (int dc = 0; dc < 8; ++dc) {
+            const int r = 6 + dr, c = 14 + dc;
+            const uint16_t want = static_cast<uint16_t>((r * 37 + c * 5 + 1) & 0x7FFF);
+            check_true(vout[static_cast<size_t>(dr) * 8 + dc] == want, "qwen3_6_moe vision blocked tile unpack");
+        }
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1795,6 +1843,7 @@ int main() {
     test_inkling2_qmat_vision_tile_and_situ_scalar();
     test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar();
     test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar();
+    test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

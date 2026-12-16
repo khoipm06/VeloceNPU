@@ -43,6 +43,7 @@
             "qwen3.5:2b",
             "qwen3.5:4b",
             "qwen3.5:9b",
+            "qwen3.6-moe:35b-a3b",
             "qwen3.8-mtp:27b",
             "qwen2.5-it:3b",
             "qwen2.5vl-it:3b",

@@ -500,6 +500,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3vl_npu>::windows_module) == "qwen3vl_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_5vl_npu>::flush_symbol) == "qwen3_5vl_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_5vl_npu>::windows_module) == "qwen3_5vl_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_6_moe_npu>::flush_symbol) == "qwen3_6_moe_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_6_moe_npu>::windows_module) == "qwen3_6_moe_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_8mtp_npu>::flush_symbol) == "qwen3_8mtp_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<qwen3_8mtp_npu>::windows_module) == "qwen3_8mtp_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_npu>::flush_symbol) == "gemma_npu_flush_profile");
