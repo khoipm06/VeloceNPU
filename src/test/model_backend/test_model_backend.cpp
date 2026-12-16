@@ -490,6 +490,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_npu>::windows_module) == "gemma_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::flush_symbol) == "gemma_text_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::windows_module) == "gemma_text_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<hunyuan_npu>::flush_symbol) == "hunyuan_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<hunyuan_npu>::windows_module) == "hunyuan_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<lfm2_npu>::flush_symbol) == "lfm2_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<lfm2_npu>::windows_module) == "lfm2_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<lfm3_npu>::flush_symbol) == "lfm3_npu_flush_profile");

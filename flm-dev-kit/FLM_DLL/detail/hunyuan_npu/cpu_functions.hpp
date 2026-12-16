@@ -34,7 +34,7 @@ namespace cpu_func {
     // elementwise / norm
     // -----------------------------------------------------------------------
 
-    void _residual_add(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& residual, size_t length){
+    inline void _residual_add(buffer<bf16>& dest, buffer<bf16>& src, buffer<bf16>& residual, size_t length){
         bf16*       dest_base = dest.data();
         const bf16* src_base  = src.data();
         const bf16* res_base  = residual.data();
@@ -95,7 +95,7 @@ namespace cpu_func {
     /// @note  out = w * (bf16)(x * rsqrt(mean(x^2) + eps)). The cast back to
     ///        bf16 happens *before* the weight multiply -- see
     ///        HunYuanRMSNorm.forward in the HF modeling code.
-    void _rms_norm(bf16* y, const bf16* x, const bf16* w_ptr, int D, int L, int L_offset_dest, int L_offset_input, f32 eps){
+    inline void _rms_norm(bf16* y, const bf16* x, const bf16* w_ptr, int D, int L, int L_offset_dest, int L_offset_input, f32 eps){
         const bf16* x_base = x + (size_t)L_offset_input * D;
         bf16*       y_base = y + (size_t)L_offset_dest  * D;
 
@@ -106,13 +106,13 @@ namespace cpu_func {
         }
     }
 
-    void _rms_norm(buffer<bf16>& y, buffer<bf16>& x, const bf16* w_ptr, int D, int L, int L_offset_dest, int L_offset_input, f32 eps){
+    inline void _rms_norm(buffer<bf16>& y, buffer<bf16>& x, const bf16* w_ptr, int D, int L, int L_offset_dest, int L_offset_input, f32 eps){
         assert((size_t)(L_offset_input + L) * D <= x.size() && "x buffer overflow in _rms_norm");
         assert((size_t)(L_offset_dest  + L) * D <= y.size() && "y buffer overflow in _rms_norm");
         _rms_norm(y.data(), x.data(), w_ptr, D, L, L_offset_dest, L_offset_input, eps);
     }
 
-    void _elementwise_mul(bf16* dst, bf16* src_0, bf16* src_1, int length){
+    inline void _elementwise_mul(bf16* dst, bf16* src_0, bf16* src_1, int length){
         const int simd_width = 16;
         int i = 0;
         for (; i + simd_width <= length; i += simd_width){
@@ -126,7 +126,7 @@ namespace cpu_func {
         }
     }
 
-    void _f32_to_bf16(bf16* dst, const float* src, int length){
+    inline void _f32_to_bf16(bf16* dst, const float* src, int length){
         const int simd_width = 16;
         int i = 0;
         for (; i + simd_width <= length; i += simd_width){
@@ -143,7 +143,7 @@ namespace cpu_func {
     ///        the "2" axis is 0 = up, 1 = gate; dst is (L, intermediate_size).
     ///        slice_size must match hunyuan_desc::UP_GATE_OUTDIM_REORDEER, which
     ///        is how load_layer_weights interleaved the two projections.
-    void _exp_glu(bf16* dst, const bf16* up_gate, int L, int intermediate_size, int slice_size) {
+    inline void _exp_glu(bf16* dst, const bf16* up_gate, int L, int intermediate_size, int slice_size) {
         const int simd_width = 16;
         const int num_slices = intermediate_size / slice_size;
         const int slice_stride = 2 * slice_size;
@@ -212,7 +212,7 @@ namespace cpu_func {
     ///        Note the array computes silu in bf16 and rounds the result before
     ///        this multiply, where _exp_glu keeps the whole expression in fp32, so
     ///        the two are close but not bit-identical.
-    void _glu_mul(bf16* dst, const bf16* up_gate, int L, int intermediate_size, int slice_size) {
+    inline void _glu_mul(bf16* dst, const bf16* up_gate, int L, int intermediate_size, int slice_size) {
         #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
         for (int l = 0; l < L; l++) {
             const bf16* ug_row  = up_gate + (size_t)l * intermediate_size * 2;
@@ -234,7 +234,7 @@ namespace cpu_func {
     /// @note  Order matters: HunYuanAttention applies rotary embeddings and only
     ///        then query_layernorm / key_layernorm. Rotation is the full head
     ///        (rotate_half over DH/2 + DH/2), not a partial-rope prefix.
-    void _rope_then_qk_rms_batch(buffer<bf16>& tensor, int D, const std::vector<int>& pos, int L,
+    inline void _rope_then_qk_rms_batch(buffer<bf16>& tensor, int D, const std::vector<int>& pos, int L,
                                  int num_heads, const bf16* norm_w, int DH,
                                  const f32* inv_freq, f32 eps){
         const int half = DH / 2;
@@ -393,7 +393,7 @@ namespace cpu_func {
     ///                   interleaved up/gate slab, where slab j alternates up
     ///                   and gate and lands at output columns j*512..(j+1)*512.
     /// @param V          the reorder_cpy vertical_blocks the slab was written with
-    void _dequant_mm(bf16* y, const u8* w_base, const bf16* x, int L, int Din, int Dout,
+    inline void _dequant_mm(bf16* y, const u8* w_base, const bf16* x, int L, int Din, int Dout,
                      int slice_out, int V, wq_kind kind = wq_kind::q4k) {
         assert(Din % QXNX_COL_BLOCK_SIZE == 0);
         assert(Dout % QXNX_ROW_BLOCK_SIZE == 0);
@@ -495,7 +495,7 @@ namespace cpu_func {
     /// @note  Query l sees kv positions 0 .. L_begin + l inclusive. There is no
     ///        sliding window and no per-layer mask variation in this
     ///        architecture. Scores and softmax run in fp32.
-    void _attention(bf16* out, const bf16* q, const bf16* k_cache, const bf16* v_cache,
+    inline void _attention(bf16* out, const bf16* q, const bf16* k_cache, const bf16* v_cache,
                     int L, int L_begin, int num_heads, int num_kv_heads, int DH,
                     int k_stride, int v_stride, float scale, int qo_stride = 0) {
         const int num_kv_groups = num_heads / num_kv_heads;

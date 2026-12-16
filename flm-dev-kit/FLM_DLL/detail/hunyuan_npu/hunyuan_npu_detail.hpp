@@ -156,6 +156,25 @@ struct hunyuan_npu::Impl{
     /// @brief HY_BFP16_CHECK=1: re-pack the whole cache and compare with the incremental copy
     void _check_bfp16();
     void _allocate_checkpoint_buffers();
+
+    /// @brief AIE2 (NPU1) 16-core BF16 GEMM + AVX-512 Q4_K/Q8_0 runtime state
+    struct aie2_state;
+    std::unique_ptr<aie2_state> aie2;
+    bool _aie2_try_init(npu_xclbin_manager* npu_instance);
+    void _aie2_load_weights(Q4NX& q4nx);
+    void _aie2_linear_q4k(bf16* y, const bf16* x_in, const uint8_t* blocks, int K, int N, int L);
+    buffer<bf16> _aie2_run_tokens(const int* ids, int L, bool need_logits);
+    buffer<bf16> _aie2_forward(int ids, bool need_logits);
+    buffer<bf16> _aie2_prefill(std::vector<int>& ids);
+    buffer<bf16> _aie2_get_logits(buffer<bf16>& predict);
+    buffer<bf16> _aie2_get_k_cache(int layer_idx, int idx);
+    buffer<bf16> _aie2_get_v_cache(int layer_idx, int idx);
+    void _aie2_zero_stale_kv(int first);
+    void _aie2_clear_context();
+    void _aie2_update_max_length(uint32_t new_max);
+    void _aie2_flush_profile();
+    void _aie2_register(const void* engine);
+    void _aie2_unregister(const void* engine);
 };
 
 #endif // __HUNYUAN_NPU_DETAIL_HPP__

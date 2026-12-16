@@ -22,7 +22,7 @@ constexpr int CHUNK_KEYS = 16;
 // The packers below are copied verbatim from FLM_DLL/detail/qwen3_5vl_flash/cpu_functions.hpp
 // (their rounding is the AIE2P bf16 -> bfp16 truncation; checked bit-identical against the
 // emulated mmul for Hy-MT2's decode attention, decoding/README.md).
-void _bfp16_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_stride = 0){
+inline void _bfp16_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_stride = 0){
     const size_t stride = row_stride > 0 ? row_stride : Din;
     const __m512i xor1 = _mm512_set_epi32(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
     const __m512i xor2 = _mm512_set_epi32(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
@@ -61,7 +61,7 @@ void _bfp16_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_
 
 // 16 rows (keys, row_stride apart) x Din of V -> V^T bfp16 tiles [Din / 8][2 key blocks][72 B] for the 2B attention
 // kernel: a tile is 8 dh x 8 keys, each dh one block of its 8 keys (same rounding as _bfp16_tile_group).
-void _bfp16_vt_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_stride){
+inline void _bfp16_vt_tile_group(uint8_t* group_tiles, const bf16* rows, int Din, int row_stride){
     const __m256i exp_mask = _mm256_set1_epi32(0xFF);
     const __m256i mantissa_mask = _mm256_set1_epi32(0x7FFFFF);
     const __m256i implicit_one = _mm256_set1_epi32(0x800000);

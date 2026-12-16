@@ -114,6 +114,8 @@ function(flm_add_devkit_engine target_name)
         if(NOT MSVC)
             target_compile_options("${target_name}" PRIVATE -mavx512bf16 -mavx512vnni -mavx512vbmi)
         endif()
+    elseif(target_name STREQUAL "hunyuan_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
     endif()
 
     find_package(OpenMP REQUIRED)

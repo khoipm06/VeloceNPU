@@ -977,6 +977,8 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "medgemma1.5:4b",
         "translategemma:4b",
         "nanbeige4.1:3b",
+        "hy-mt2-flash:1.8b",
+        "hy-mt3-flash:1.8b",
     };
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
@@ -994,6 +996,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3-text",
         "gemma3",
         "nanbeige",
+        "hunyuan",
     };
     std::set<std::string> actual_qualified_tags;
     for (const auto& tag : models.all_tags) {

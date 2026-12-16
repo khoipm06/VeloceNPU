@@ -4,6 +4,7 @@
 #include "parakeet_tdt_npu_aie2.hpp"
 #include "gemma_npu_aie2.hpp"
 #include "qwen3_asr_npu_aie2.hpp"
+#include "hunyuan_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -209,6 +210,113 @@ void test_qwen3_asr_q8_0_dequant_scalar() {
     }
 }
 
+void test_hunyuan_q4k_and_rope_qk_rms_scalar() {
+    using namespace flm::hunyuan_aie2;
+    constexpr int N = 64;   // 2 row blocks of 32
+    constexpr int K = 512;  // 2 col blocks of 256
+    constexpr int row_blocks = N / kQ4kRows;
+    constexpr int col_blocks = K / kQ4kCols;
+
+    std::vector<uint8_t> blocks(static_cast<size_t>(row_blocks) * col_blocks * kQ4kChunkBytes, 0);
+    std::vector<uint16_t> expected(static_cast<size_t>(N) * K, 0);
+
+    for (int rb = 0; rb < row_blocks; ++rb) {
+        for (int cb = 0; cb < col_blocks; ++cb) {
+            uint8_t* chunk = blocks.data() + (static_cast<size_t>(rb) * col_blocks + cb) * kQ4kChunkBytes;
+            uint8_t* s8 = chunk;
+            uint8_t* m8 = chunk + kQ4kScaleBytes;
+            uint8_t* quants = m8 + kQ4kMinBytes;
+            auto* S = reinterpret_cast<uint16_t*>(quants + kQ4kNibbleBytes);
+            auto* M = S + kQ4kRows;
+            for (int r = 0; r < kQ4kRows; ++r) {
+                S[r] = f32_to_bf16_rne(0.015625f * static_cast<float>(1 + ((rb * 19 + cb * 7 + r) % 13)));
+                M[r] = f32_to_bf16_rne(-0.0078125f * static_cast<float>(1 + ((rb * 11 + cb * 5 + r) % 9)));
+            }
+            for (int g = 0; g < kQ4kGroups; ++g) {
+                for (int r = 0; r < kQ4kRows; ++r) {
+                    s8[g * kQ4kRows + r] = static_cast<uint8_t>(1 + ((rb * 7 + cb * 3 + g * 5 + r) % 63));
+                    m8[g * kQ4kRows + r] = static_cast<uint8_t>((rb * 5 + cb * 11 + g * 3 + r) % 31);
+                }
+            }
+            for (int c = 0; c < kQ4kCols; ++c) {
+                const int g = c / kQ4kGroup;
+                uint8_t* col = quants + static_cast<size_t>(c) * (kQ4kRows / 2);
+                for (int r = 0; r < kQ4kRows; r += 2) {
+                    const uint8_t q0 = static_cast<uint8_t>((rb * 3 + cb * 7 + c * 5 + r) & 0x0Fu);
+                    const uint8_t q1 = static_cast<uint8_t>((rb * 5 + cb * 11 + c * 3 + r + 1) & 0x0Fu);
+                    col[r >> 1] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    const float sc0 = bf16_to_f32(S[r]) * static_cast<float>(s8[g * kQ4kRows + r]);
+                    const float mv0 = bf16_to_f32(M[r]) * static_cast<float>(m8[g * kQ4kRows + r]);
+                    const float sc1 = bf16_to_f32(S[r + 1]) * static_cast<float>(s8[g * kQ4kRows + r + 1]);
+                    const float mv1 = bf16_to_f32(M[r + 1]) * static_cast<float>(m8[g * kQ4kRows + r + 1]);
+                    const int k_idx = cb * kQ4kCols + c;
+                    expected[static_cast<size_t>(rb * kQ4kRows + r) * K + k_idx] =
+                        f32_to_bf16_rne(sc0 * static_cast<float>(q0) + mv0);
+                    expected[static_cast<size_t>(rb * kQ4kRows + r + 1) * K + k_idx] =
+                        f32_to_bf16_rne(sc1 * static_cast<float>(q1) + mv1);
+                }
+            }
+        }
+    }
+
+    struct Slice {
+        int n0, k0, nv, kv, stride;
+    };
+    const Slice slices[] = {
+        {0, 0, N, K, K},
+        {29, 250, 9, 17, 24},
+        {31, 31, 33, 257, 264},
+        {1, 0, 1, 1, 8},
+    };
+    for (const auto& s : slices) {
+        constexpr uint16_t kSentinel = 0xA5A5u;
+        std::vector<uint16_t> out(static_cast<size_t>(s.nv) * s.stride, kSentinel);
+        dequant_q4k_submatrix_bf16(out.data(), s.stride, blocks.data(), K, s.n0, s.k0, s.nv, s.kv);
+        bool ok = true;
+        for (int r = 0; r < s.nv && ok; ++r) {
+            for (int c = 0; c < s.kv; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != expected[static_cast<size_t>(s.n0 + r) * K + (s.k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = s.kv; c < s.stride; ++c) {
+                if (out[static_cast<size_t>(r) * s.stride + c] != kSentinel) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::hunyuan_aie2::dequant_q4k_submatrix_bf16 exact roundtrip & stride preservation");
+    }
+
+    // Verify RoPE-before-RMSNorm vs RMSNorm-before-RoPE produces exact expected HunYuanAttention output
+    // when norm_w is non-uniform (non-commuting with rotation).
+    constexpr int DH = 8;
+    std::vector<uint16_t> head(DH), norm_w(DH);
+    std::vector<float> inv_freq(DH / 2);
+    for (int i = 0; i < DH; ++i) {
+        head[i] = f32_to_bf16_rne(0.25f * static_cast<float>(i + 1) * ((i & 1) ? -1.0f : 1.0f));
+        norm_w[i] = f32_to_bf16_rne(0.5f + 0.35f * static_cast<float>(i));
+    }
+    for (int i = 0; i < DH / 2; ++i) {
+        inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(DH));
+    }
+    std::vector<uint16_t> got = head;
+    rope_then_qk_rms_head_scalar(got.data(), norm_w.data(), DH, /*pos=*/7, inv_freq.data(), 1e-5f);
+
+    // Reference: explicit RoPE first, then HunYuanRMSNorm.
+    std::vector<uint16_t> ref = head;
+    for (int i = 0; i < DH / 2; ++i) {
+        const float ang = inv_freq[i] * 7.0f;
+        const float lv = bf16_to_f32(ref[i]), rv = bf16_to_f32(ref[i + DH / 2]);
+        ref[i] = f32_to_bf16_rne(lv * std::cos(ang) - rv * std::sin(ang));
+        ref[i + DH / 2] = f32_to_bf16_rne(lv * std::sin(ang) + rv * std::cos(ang));
+    }
+    hunyuan_rms_norm_scalar(ref.data(), ref.data(), norm_w.data(), DH, 1e-5f);
+    check_true(got == ref, "flm::hunyuan_aie2::rope_then_qk_rms_head_scalar exact order");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -264,6 +372,7 @@ int main() {
     test_parakeet_tile_unpack_scalar();
     test_gemma_vision_tile_unpack_scalar();
     test_qwen3_asr_q8_0_dequant_scalar();
+    test_hunyuan_q4k_and_rope_qk_rms_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

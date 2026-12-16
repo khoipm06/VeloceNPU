@@ -12,6 +12,7 @@
 ///       hunyuan_npu_sequence.cpp for the (throwing) instruction generators.
 #include <omp.h>
 #include "hunyuan_npu_detail.hpp"
+#include "hunyuan_npu_aie2.hpp"
 #include "metrices.hpp"
 #include "utils/error_measure.hpp"
 
@@ -34,6 +35,10 @@ hunyuan_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, huny
 
     // see "Long context" in README.md
     this->MAX_L = (uint32_t)MAX_L;
+
+    if (this->_aie2_try_init(npu_instance)){
+        return;
+    }
 
     this->sequence = std::make_unique<hunyuan_npu_sequence>(this->desc, config, kv_cache_rows(this->MAX_L));
     this->K03_offset = this->sequence->get_k03_offset();
@@ -120,6 +125,10 @@ hunyuan_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, huny
 }
 
 void hunyuan_npu::Impl::load_weights(Q4NX& q4nx){
+    if (this->aie2){
+        this->_aie2_load_weights(q4nx);
+        return;
+    }
     if (!q4nx.has_tensor("model.embed_tokens.weight")){
         // the hunyuan converter always emits the bf16 embedding table alongside
         // the quantized lm_head, so there is no tied-weight fallback here.
@@ -250,6 +259,9 @@ void hunyuan_npu::Impl::set_context_length(int L){
 ///        engine testable before the overlay existed; it is kept as the golden
 ///        reference for the array path.
 buffer<bf16> hunyuan_npu::Impl::forward(int ids, bool need_logits){
+    if (this->aie2){
+        return this->_aie2_forward(ids, need_logits);
+    }
 #if HUNYUAN_DECODE_ON_NPU
     this->pctx->overlay_lost();   // layer.xclbin runs now
     this->_update_bfp16(this->current_context_length);   // normally already done
@@ -397,6 +409,9 @@ static constexpr int HUNYUAN_SHORT_PREFILL_MAX_TOKENS = 512;
 ///        checkpoint() / restore() -- so every call prefills all of @p ids from
 ///        wherever the context currently stands.
 buffer<bf16> hunyuan_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    if (this->aie2){
+        return this->_aie2_prefill(ids);
+    }
     (void)payload;
     if (ids.empty()){
         return this->logits_valid;
@@ -510,6 +525,9 @@ buffer<bf16> hunyuan_npu::Impl::_prefill_batched(std::vector<int>& ids, bool nee
 }
 
 buffer<bf16> hunyuan_npu::Impl::get_logits(buffer<bf16>& predict){
+    if (this->aie2){
+        return this->_aie2_get_logits(predict);
+    }
 #if HUNYUAN_LM_HEAD_ON_NPU
     this->pctx->overlay_lost();   // the lm_head runs on layer.xclbin
     // the rms core does the final norm on the array, so hand it the raw hidden
@@ -538,6 +556,9 @@ buffer<bf16> hunyuan_npu::Impl::get_logits(buffer<bf16>& predict){
 /// @note the cache is stored in the array's four-way split layout, so a logical
 ///       row is reassembled from two quadrants (kv heads 0..1, then 2..3).
 buffer<bf16> hunyuan_npu::Impl::get_k_cache(int layer_idx, int idx){
+    if (this->aie2){
+        return this->_aie2_get_k_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     const bf16* base = this->kv_caches[layer_idx].data();
@@ -549,6 +570,9 @@ buffer<bf16> hunyuan_npu::Impl::get_k_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> hunyuan_npu::Impl::get_v_cache(int layer_idx, int idx){
+    if (this->aie2){
+        return this->_aie2_get_v_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     const bf16* base = this->kv_caches[layer_idx].data();
@@ -583,6 +607,10 @@ int hunyuan_npu::Impl::restore() {
 ///       P.V, decode: the 16-key bf16 tail chunk), so rows a longer earlier turn left behind
 ///       change this turn's output. See "Stale KV rows after restore" in README.md.
 void hunyuan_npu::Impl::_zero_stale_kv(int first){
+    if (this->aie2){
+        this->_aie2_zero_stale_kv(first);
+        return;
+    }
     if (first >= this->kv_rows_used) return;
     const size_t row = desc.DK / 2;
     const size_t begin = (size_t)first * row;
@@ -602,6 +630,10 @@ void hunyuan_npu::Impl::_zero_stale_kv(int first){
 ///       Reuse of a shared prompt prefix is the UI's job, through
 ///       checkpoint() / restore().
 void hunyuan_npu::Impl::clear_context(){
+    if (this->aie2){
+        this->_aie2_clear_context();
+        return;
+    }
     for (auto& kv_cache : this->kv_caches){
         kv_cache.sync_from_device();
         memset(static_cast<void*>(kv_cache.data()), 0, kv_cache.size() * sizeof(bf16));
@@ -618,6 +650,10 @@ int hunyuan_npu::Impl::get_current_context_length(){
 
 /// @note Grows only; a smaller request keeps the current cache.
 void hunyuan_npu::Impl::update_max_length(uint32_t MAX_L){
+    if (this->aie2){
+        this->_aie2_update_max_length(MAX_L);
+        return;
+    }
     if (MAX_L <= this->MAX_L) {
         return;
     }
@@ -748,6 +784,7 @@ hunyuan_npu::Impl::~Impl() = default;
 // ===============================================
 hunyuan_npu::hunyuan_npu(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L){
     this->_impl = new Impl(config, npu_instance, this, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> hunyuan_npu::forward(int ids){
@@ -802,5 +839,8 @@ int hunyuan_npu::restore(){
 }
 
 hunyuan_npu::~hunyuan_npu(){
-    delete this->_impl;
+    if (this->_impl){
+        this->_impl->_aie2_unregister(this);
+        delete this->_impl;
+    }
 }
