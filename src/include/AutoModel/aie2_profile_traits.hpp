@@ -24,6 +24,7 @@ class minicpm_ocr_npu;
 class minicpm_v_4_7_npu;
 class minicpm_v_4_7_bf16_npu;
 class minicpm_v_4_7_q80_npu;
+class minicpm_v_4_7_moe_npu;
 class nanbeige_npu;
 class phi4_npu;
 class qwen2_npu;
@@ -84,6 +85,12 @@ template <>
 struct EngineProfileTraits<minicpm_v_4_7_q80_npu> {
     static constexpr const char* flush_symbol = "minicpm_v_4_7_q80_npu_flush_profile";
     static constexpr const char* windows_module = "minicpm_v_4_7_q80_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<minicpm_v_4_7_moe_npu> {
+    static constexpr const char* flush_symbol = "minicpm_v_4_7_moe_npu_flush_profile";
+    static constexpr const char* windows_module = "minicpm_v_4_7_moe_npu.dll";
 };
 
 template <>

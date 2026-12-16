@@ -20,6 +20,7 @@
 #include "hy_mem_npu_aie2.hpp"
 #include "inkling2_npu_aie2.hpp"
 #include "minicpm5_moe_npu_aie2.hpp"
+#include "minicpm_v_4_7_moe_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1677,6 +1678,51 @@ void test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar() {
                "minicpm5_moe lm_head offset(5,1)");
 }
 
+void test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar() {
+    using namespace flm::minicpm_v_moe_aie2;
+
+    // 1. Interleaved 512-row shared-expert up/gate Q4_K submatrix dequant.
+    constexpr int K = 512;
+    constexpr int N = 1024;
+    const int bpr   = K / kQ4kCols;
+    const size_t slice_bytes = static_cast<size_t>(512 / kQ4kRows) * bpr * kQ4kBlockBytes;
+    std::vector<uint8_t> buf(4 * slice_bytes, 0);
+    std::vector<uint8_t> blk(kQ4kBlockBytes, 0);
+    const uint16_t bf_one = f32_to_bf16_rne(1.0f);
+    const uint16_t bf_neg2 = f32_to_bf16_rne(-2.0f);
+    for (int r = 0; r < 32; ++r) {
+        std::memcpy(blk.data() + 4608 + r * 2, &bf_one, 2);
+        std::memcpy(blk.data() + 4672 + r * 2, &bf_neg2, 2);
+        blk[2 * 32 + r] = 1;       // group 2 -> sc = 1.0
+        blk[256 + 2 * 32 + r] = 1; // mn = -2.0
+    }
+    // c = 70 (group 2), r = 5 (high nibble) -> nib = 6 -> 1.0 * 6 - 2.0 = 4.0
+    blk[512 + 70 * 16 + (5 >> 1)] = static_cast<uint8_t>(6U << 4);
+    // Row 512 + 32*1 + 5 = 549 -> slice 1, sub_rb = 1, is_gate = true
+    const size_t off = q4k_shexp_interleaved_block_offset(17, 1, bpr, 512, /*is_gate=*/true, 2);
+    std::memcpy(buf.data() + off, blk.data(), kQ4kBlockBytes);
+
+    std::vector<uint16_t> dst(4 * 4, 0xFFFF);
+    dequant_q4k_submatrix_bf16(buf.data(), K, N, 2, 512, /*is_gate=*/true,
+                               dst.data(), 4, 17 * 32 + 5, 256 + 70, 1, 1);
+    check_true(dst[0] == f32_to_bf16_rne(4.0f), "minicpm_v_4_7_moe interleaved shexp gate Q4_K dequant");
+
+    // 2. Routed-expert vblocks=4 offset + LM-head 2-stream Q8_0 offset.
+    check_true(q4k_block_offset(5, 1, 2, 4) == (1 * 2 * 4 + 1 * 4 + 1) * kQ4kBlockBytes,
+               "minicpm_v_4_7_moe vblocks=4 offset");
+    check_true(q80_lm_head_block_offset(3, 2, 8) == (16 + 4 + 1) * kQ80BlockBytes,
+               "minicpm_v_4_7_moe lm_head offset(3,2)");
+
+    // 3. Vision row-major BF16 tile copy with OOB zeroing.
+    std::vector<uint16_t> vw(4 * 6);
+    for (int i = 0; i < 24; ++i) vw[i] = static_cast<uint16_t>(100 + i);
+    std::vector<uint16_t> vout(4 * 4, 0xFFFF);
+    copy_vision_row_major_bf16_tile(vw.data(), 4, 6, vout.data(), 4, 2, 4, 3, 4);
+    check_true(vout[0] == 100 + 2 * 6 + 4, "minicpm_v_4_7_moe vision tile in-bounds");
+    check_true(vout[2] == 0, "minicpm_v_4_7_moe vision tile OOB col zero");
+    check_true(vout[8] == 0, "minicpm_v_4_7_moe vision tile OOB row zero");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1748,6 +1794,7 @@ int main() {
     test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar();
     test_inkling2_qmat_vision_tile_and_situ_scalar();
     test_minicpm5_moe_q4k_relayout_expert_channels_and_lm_head_scalar();
+    test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

@@ -33,6 +33,49 @@ minicpm_v_4_7_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
 
+    is_aie2 = (npu != nullptr && npu->get_device_gen() == npu_device::device_npu1);
+    rms_weights.resize(desc.num_hidden_layers);
+    proj_weights.resize(desc.num_hidden_layers);
+    kv_caches.resize(desc.num_hidden_layers);
+    rope_rms_weights.resize(desc.num_hidden_layers);
+
+    static constexpr size_t half_gib = 512ull * 1024 * 1024;
+    size_t attn_rms_weights_byte_size = desc.attn_rms_weights_byte_size;
+    size_t linear_rms_weights_byte_size = desc.linear_rms_weights_byte_size;
+    size_t linear_ssm_weights_byte_size = desc.linear_ssm_weights_byte_size;
+    size_t kv_cache_size = desc.get_kv_cache_size(this->MAX_L);
+    size_t linear_kv_cache_byte_size = desc.get_linear_cache_size();
+
+    if (is_aie2) {
+        aie2_bridge = std::make_unique<flm::minicpm_v_moe_aie2::Aie2Bridge>(npu, config.exec_path, 4096, 8192);
+        V_offset = static_cast<uint32_t>(kv_cache_size / 2);
+        for (size_t i = 0; i < desc.num_hidden_layers; i++) {
+            if (is_attn_layer(i)) {
+                this->proj_weights[i] = buffer<u8>(desc.attn_total_proj_weights_byte_size);
+                this->rms_weights[i] = buffer<bf16>(attn_rms_weights_byte_size / sizeof(bf16));
+                this->rope_rms_weights[i] = buffer<bf16>(desc.RoPE_DIM + desc.DH * 2);
+                this->kv_caches[i] = npu->create_bo_buffer<bf16>(kv_cache_size);
+            } else {
+                this->proj_weights[i] = buffer<u8>(desc.linear_total_proj_weights_byte_size);
+                this->rms_weights[i] = buffer<bf16>(linear_rms_weights_byte_size / sizeof(bf16));
+                this->rope_rms_weights[i] = buffer<bf16>(linear_ssm_weights_byte_size / sizeof(bf16));
+                this->kv_caches[i] = npu->create_bo_buffer<bf16>(linear_kv_cache_byte_size / sizeof(bf16));
+            }
+            this->kv_caches[i].memset((bf16)0);
+            this->kv_caches[i].sync_to_device();
+        }
+        x = buffer<bf16>(desc.D * 2);
+        lm_head_weights = buffer<u8>(desc.get_lm_head_w_size());
+        logits = buffer<bf16>(desc.vocab_size_padded);
+        logits_valid = buffer<bf16>(logits.data(), desc.vocab_size);
+        this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
+        this->clear_context();
+        if (is_vlm) {
+            this->_load_vision();
+        }
+        return;
+    }
+
     this->sequence = std::make_unique<minicpm_v_4_7_moe_npu_sequence>(this->desc, config, MAX_L);
     this->V_offset = this->sequence->get_V_offset();
 
@@ -49,20 +92,6 @@ minicpm_v_4_7_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_inst
     lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
     this->lm_head = lm_head_app_manager->create_app();
 
-    // allocate all buffers
-    rms_weights.resize(desc.num_hidden_layers);
-    proj_weights.resize(desc.num_hidden_layers);
-    kv_caches.resize(desc.num_hidden_layers);
-    rope_rms_weights.resize(desc.num_hidden_layers);
-
-    static constexpr size_t half_gib = 512ull * 1024 * 1024;
-    size_t attn_rms_weights_byte_size = desc.attn_rms_weights_byte_size;
-
-    size_t linear_rms_weights_byte_size = desc.linear_rms_weights_byte_size;
-    size_t linear_ssm_weights_byte_size = desc.linear_ssm_weights_byte_size;
-    size_t kv_cache_size = desc.get_kv_cache_size(this->MAX_L);
-
-    size_t linear_kv_cache_byte_size = desc.get_linear_cache_size();
     size_t conv_w_byte_size = desc.get_conv_w_size();
 
     for (size_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++){
@@ -123,10 +152,12 @@ void minicpm_v_4_7_moe_npu::Impl::load_weights(Q4NX& q4nx){
 
     for (int i = 0; i < desc.num_hidden_layers; i++){
         if (desc.is_attn_layer(i)){
-            desc.load_attn_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+            if (is_aie2) aie2_bridge->load_attn_weights_host(desc, i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+            else desc.load_attn_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
         }
         else{
-            desc.load_linear_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+            if (is_aie2) aie2_bridge->load_linear_weights_host(desc, i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
+            else desc.load_linear_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i]);
         }
     }
 
@@ -134,14 +165,14 @@ void minicpm_v_4_7_moe_npu::Impl::load_weights(Q4NX& q4nx){
         buffer<bf16> final_rms_norm_weight;
         q4nx.load_weights(final_rms_norm_weight, "model.norm.weight");
         memcpy(this->x.data() + desc.D, final_rms_norm_weight.data(), desc.D * sizeof(bf16));
-        this->x.sync_to_device();
+        if (!is_aie2) this->x.sync_to_device();
     }
     {
         buffer<u8> lm_head_w;
         q4nx.load_weights(lm_head_w, "lm_head.weight");
 
         desc.mcvmoe_reorder_cpy_lm_head(this->lm_head_weights.data(), lm_head_w, desc.D, flm_q80, 4);
-        this->lm_head_weights.sync_to_device();
+        if (!is_aie2) this->lm_head_weights.sync_to_device();
     }
 
     this->clear_context();
@@ -170,6 +201,7 @@ void minicpm_v_4_7_moe_npu::Impl::_set_rope_rms_weights(int idx){
 void minicpm_v_4_7_moe_npu::Impl::set_context_length(int L, int new_general_token_idx){
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
+    if (is_aie2) return;
 
     this->sequence->gen_set_context(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, true);
@@ -197,6 +229,10 @@ void minicpm_v_4_7_moe_npu::Impl::set_context_length(int L, int new_general_toke
 }
 
 buffer<bf16> minicpm_v_4_7_moe_npu::Impl::forward(int ids){
+    if (is_aie2) {
+        std::vector<int> one(1, ids);
+        return this->_prefill_with_mm(one, nullptr);
+    }
     // exit(0);
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
@@ -233,11 +269,12 @@ buffer<bf16> minicpm_v_4_7_moe_npu::Impl::forward(int ids){
 
 buffer<bf16> minicpm_v_4_7_moe_npu::Impl::prefill(std::vector<int>& ids, void* payload){
 #ifdef MVPREFILL
-    header_print("warning", "Prefilling with Decoder, Slow!");
-    return this->_prefill_with_mv(ids);
-#else
-    return this->_prefill_with_mm(ids, payload);
+    if (!is_aie2) {
+        header_print("warning", "Prefilling with Decoder, Slow!");
+        return this->_prefill_with_mv(ids);
+    }
 #endif
+    return this->_prefill_with_mm(ids, payload);
 }
 
 buffer<bf16> minicpm_v_4_7_moe_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payload){
@@ -356,11 +393,15 @@ buffer<bf16> minicpm_v_4_7_moe_npu::Impl::_prefill_with_mm(std::vector<int>& ids
 
     time_utils::time_point start = time_utils::now();
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
-        pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, this->current_context_length);
+        if (is_aie2) {
+            aie2_bridge->forward_layer(desc, layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, this->current_context_length);
+        } else {
+            pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, this->current_context_length);
+        }
     }
 
     buffer<bf16> predict = hidden_states_2d[L_in - 1];
-    this->lm_head_weights.sync_to_device();
+    if (!is_aie2) this->lm_head_weights.sync_to_device();
     get_logits(predict);
     this->set_context_length(this->current_context_length + L_in, next_position);
 
@@ -396,6 +437,18 @@ void minicpm_v_4_7_moe_npu::Impl::_load_vision(){
                                  " != language hidden_size " + std::to_string(desc.D));
     }
     canvas_ids.image_pad = config.get<int>("image_token_id", image_soft_token_id);
+
+    if (is_aie2) {
+        const char* be = std::getenv("FLM_MINICPM_V_VISION_BACKEND");
+        if (be && std::string(be) == "cpu") {
+            this->image_mod = std::make_unique<mcvm::vision_tower>(vision_desc,
+                                                                  std::make_unique<mcvm::vision::cpu_op_factory>());
+        } else {
+            this->image_mod = std::make_unique<mcvm::vision_tower>(vision_desc,
+                                                                  aie2_bridge->make_vision_op_factory());
+        }
+        return;
+    }
 
     const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
     const std::string attn = utils::path_join(dir, "vision_attn.xclbin");
@@ -491,6 +544,12 @@ buffer<bf16> minicpm_v_4_7_moe_npu::Impl::get_v_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> minicpm_v_4_7_moe_npu::Impl::get_logits(buffer<bf16>& predict){
+    if (is_aie2) {
+        aie2_bridge->lm_head_q80(this->logits.data(), this->lm_head_weights.data(),
+                                 predict.data(), this->x.data() + desc.D,
+                                 desc.D, desc.vocab_size, desc.vocab_size_padded, 1e-6f);
+        return this->logits_valid;
+    }
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -656,8 +715,12 @@ void minicpm_v_4_7_moe_npu::Impl::update_max_length(uint32_t MAX_L){
 	}
     this->MAX_L = MAX_L;
     const size_t kv_cache_size = desc.get_kv_cache_size(MAX_L);
-    this->sequence->set_max_length(MAX_L);
-    this->V_offset = this->sequence->get_V_offset();
+    if (!is_aie2) {
+        this->sequence->set_max_length(MAX_L);
+        this->V_offset = this->sequence->get_V_offset();
+    } else {
+        this->V_offset = static_cast<uint32_t>(kv_cache_size / 2);
+    }
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++){
         if (!is_attn_layer(i)){
             continue; // nothing to do with linear layer
@@ -668,7 +731,7 @@ void minicpm_v_4_7_moe_npu::Impl::update_max_length(uint32_t MAX_L){
         const size_t old_half = this->kv_caches[i].size() / 2;
         buffer<bf16> kv_cache_temp(this->kv_caches[i].size());
         memcpy(static_cast<void*>(kv_cache_temp.data()), static_cast<void*>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
-        this->kv_caches[i] = layer.create_bo_buffer<bf16>(kv_cache_size);
+        this->kv_caches[i] = is_aie2 ? npu->create_bo_buffer<bf16>(kv_cache_size) : layer.create_bo_buffer<bf16>(kv_cache_size);
         this->kv_caches[i].memset((bf16)0);
         const size_t new_half = this->kv_caches[i].size() / 2;
         memcpy(static_cast<void*>(this->kv_caches[i].data()), static_cast<void*>(kv_cache_temp.data()), old_half * sizeof(bf16));

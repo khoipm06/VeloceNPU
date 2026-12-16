@@ -12,6 +12,7 @@
 #include "modules/gemm.hpp"
 #include "minicpm_v_4_7_moe_model_def.hpp"
 #include "minicpm_v_4_7_moe_prefill.hpp"
+#include "minicpm_v_4_7_moe_npu_aie2.hpp"
 #include "utils/avx512_util.hpp"
 
 struct minicpm_v_4_7_moe_npu::Impl{
@@ -30,6 +31,8 @@ struct minicpm_v_4_7_moe_npu::Impl{
     LM_Config config;
     npu_xclbin_manager *npu;
     bool is_vlm;
+    bool is_aie2 = false;
+    std::unique_ptr<flm::minicpm_v_moe_aie2::Aie2Bridge> aie2_bridge;
     minicpm_v_4_7_moe_desc desc;
     std::unique_ptr<minicpm_v_4_7_moe_prefill_context> pctx;
     uint32_t MAX_L;

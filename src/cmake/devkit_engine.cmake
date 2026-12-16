@@ -163,8 +163,12 @@ function(flm_add_devkit_engine target_name)
     elseif(target_name STREQUAL "minicpm_ocr_npu"
            OR target_name STREQUAL "minicpm_v_4_7_npu"
            OR target_name STREQUAL "minicpm_v_4_7_bf16_npu"
-           OR target_name STREQUAL "minicpm_v_4_7_q80_npu")
+           OR target_name STREQUAL "minicpm_v_4_7_q80_npu"
+           OR target_name STREQUAL "minicpm_v_4_7_moe_npu")
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(target_name STREQUAL "minicpm_v_4_7_moe_npu" AND NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
         if(target_name STREQUAL "minicpm_v_4_7_npu"
            OR target_name STREQUAL "minicpm_v_4_7_bf16_npu"
            OR target_name STREQUAL "minicpm_v_4_7_q80_npu")
