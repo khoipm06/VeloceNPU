@@ -987,6 +987,8 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "medgemma:4b",
         "medgemma1.5:4b",
         "translategemma:4b",
+        "gpt-oss:20b",
+        "gpt-oss-sg:20b",
         "nanbeige4.1:3b",
         "hy-mt2-flash:1.8b",
         "hy-mt3-flash:1.8b",
@@ -1026,6 +1028,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3",
         "gemma4-12b",
         "gemma4e",
+        "gpt-oss",
         "nanbeige",
         "hunyuan",
         "hy-memory",
@@ -1063,6 +1066,8 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("qwen4:35b-a3b"));
     TEST_REQUIRE(models.is_model_supported("qwen4-lowmem:35b-a3b"));
     TEST_REQUIRE(models.is_model_supported("qwen4-dflash2:35b-a3b"));
+    TEST_REQUIRE(models.is_model_supported("gpt-oss:20b"));
+    TEST_REQUIRE(models.is_model_supported("gpt-oss-sg:20b"));
     TEST_REQUIRE(models.is_model_supported("hy-memory:30b-a3b"));
     TEST_REQUIRE(models.is_model_supported("inkling-2:mini"));
     TEST_REQUIRE(models.is_model_supported("inkling-2-dflash2:mini"));

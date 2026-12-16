@@ -28,6 +28,85 @@ gpt_oss_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
     }
     MAX_L = this->MAX_L; // synchronize MAX_L
 
+    this->is_aie2 = (this->npu && this->npu->get_device_gen() == npu_device::device_npu1);
+
+    int real_num_hidden_layers = 24;
+    rms_o_bias_weights.resize(real_num_hidden_layers);
+    proj_weights.resize(real_num_hidden_layers);
+    kv_caches.resize(real_num_hidden_layers);
+    attn_mask.resize(real_num_hidden_layers);
+    for (int i = 0; i < real_num_hidden_layers; i++) attn_mask[i] = !is_sliding_window(i);
+    host_sink.resize(real_num_hidden_layers);
+    host_router_weight.resize(real_num_hidden_layers);
+    host_router_bias.resize(real_num_hidden_layers);
+    up_bias.resize(real_num_hidden_layers);
+    gate_bias.resize(real_num_hidden_layers);
+    down_bias.resize(real_num_hidden_layers);
+    host_up_bias.resize(real_num_hidden_layers);
+    host_gate_bias.resize(real_num_hidden_layers);
+    host_down_bias.resize(real_num_hidden_layers);
+
+    size_t total_proj_weights_size_in_byte = (GATE_UP_DOWN_WEIGHT_BYTE);
+        // 2 rms weight + o bias + q, k, v o quantization weight
+    size_t total_rms_o_bias_weights_size_in_byte = 3 * GPTOSS_HIDDEN_SIZE * 2 + Q_WEIGHT_BYTE + K_WEIGHT_BYTE + V_WEIGHT_BYTE + O_WEIGHT_BYTE;
+    // moe router weights and bias
+    total_rms_o_bias_weights_size_in_byte = total_rms_o_bias_weights_size_in_byte + EXPERT_WEIGHT_SIZE_IN_BYTE + EXPERT_BIAS_SIZE_IN_BYTE;
+    // q, k, v, o bias weights and sink weights
+    total_rms_o_bias_weights_size_in_byte = total_rms_o_bias_weights_size_in_byte + (GPTOSS_DQ + GPTOSS_DK + GPTOSS_DV +NUM_ATTN_HEADS) * 2;
+
+    size_t weight_buffer_padding = 512 * 1024 * 1024; // 512 MB
+    size_t total_proj_weights_size_padded = (total_proj_weights_size_in_byte + weight_buffer_padding - 1) / weight_buffer_padding * weight_buffer_padding;
+    size_t kv_cache_size = MAX_L * GPTOSS_DV * 2;
+    size_t kv_cache_size_sliding = 128 * GPTOSS_DV * 2;
+
+    if (this->is_aie2) {
+        this->aie2_bridge = std::make_unique<flm::gpt_oss_aie2::Aie2Bridge>(this->npu, config.exec_path);
+        this->layer_app_manager = nullptr;
+        this->gemm_app_manager = nullptr;
+        this->short_seq_gemm_app_manager = nullptr;
+        this->dequant_attn_app_manager = nullptr;
+        this->dequant_mlp_app_manager = nullptr;
+        this->mha_app_manager = nullptr;
+        this->expert_mm_app_manager = nullptr;
+
+        this->up_proj_dequant_M = INTERMEDIATE_PADDED_FOUR_Q4NX_ROW;
+        this->gate_proj_dequant_M = INTERMEDIATE_PADDED_FOUR_Q4NX_ROW;
+        this->down_proj_dequant_M = D_PADDED_FOUR_Q4NX_ROW;
+        this->router_D_padded = round_up_to_multiple(D, 128);
+
+        for (int i = 0; i < real_num_hidden_layers; i++) {
+            proj_weights[i] = buffer<u8>(total_proj_weights_size_in_byte);
+            rms_o_bias_weights[i] = buffer<bf16>(total_rms_o_bias_weights_size_in_byte / 2);
+            kv_caches[i] = buffer<bf16>(is_sliding_window(i) ? kv_cache_size_sliding : kv_cache_size);
+            kv_caches[i].memset((bf16)0.0f);
+            host_sink[i] = buffer<bf16>(NUM_ATTN_HEADS);
+            host_router_weight[i] = buffer<bf16>(NUM_OF_EXPERT * router_D_padded);
+            host_router_bias[i] = buffer<bf16>(NUM_OF_EXPERT);
+            host_up_bias[i] = buffer<bf16>(NUM_OF_EXPERT * up_proj_dequant_M);
+            host_gate_bias[i] = buffer<bf16>(NUM_OF_EXPERT * gate_proj_dequant_M);
+            host_down_bias[i] = buffer<bf16>(NUM_OF_EXPERT * down_proj_dequant_M);
+        }
+        this->final_rms_weight = buffer<bf16>(GPTOSS_HIDDEN_SIZE);
+        this->w_lm_head = buffer<u8>(LM_HEAD_LM_HEAD_WEIGHT_BUFFER_SIZE);
+        this->logits = buffer<bf16>(VOCAB_SIZE_PADDED);
+        this->rope_weights = buffer<bf16>(GPTOSS_HEAD_DIM);
+        this->x = buffer<bf16>(D_ATTEN_O_PADDED_MVM_SIZE);
+        this->logits_temp = buffer<bf16>(this->config.get("vocab_size"));
+
+        this->K03_offset = 0;
+        this->K47_offset = 1 * kv_cache_size / 4;
+        this->V03_offset = 2 * kv_cache_size / 4;
+        this->V47_offset = 3 * kv_cache_size / 4;
+
+        this->sliding_K03_offset = 0 * kv_cache_size_sliding / 4;
+        this->sliding_K47_offset = 1 * kv_cache_size_sliding / 4;
+        this->sliding_V03_offset = 2 * kv_cache_size_sliding / 4;
+        this->sliding_V47_offset = 3 * kv_cache_size_sliding / 4;
+        this->set_context_length(0);
+        this->embedding = std::make_unique<Embedding>(config.get("vocab_size"), config.get("hidden_size"));
+        return;
+    }
+
     this->gemm = std::make_unique<GPT_OSS_Gemm>();
     this->gemm->m = 64;
     this->gemm->k = 128;
@@ -72,35 +151,6 @@ gpt_oss_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, int 
 
     this->expert_mm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "expert.xclbin"));
     this->expert_mm = this->expert_mm_app_manager->create_app();
-
-    int real_num_hidden_layers = 24;
-    rms_o_bias_weights.resize(real_num_hidden_layers);
-    proj_weights.resize(real_num_hidden_layers);
-    kv_caches.resize(real_num_hidden_layers);
-    attn_mask.resize(real_num_hidden_layers);
-    for (int i = 0; i < real_num_hidden_layers; i++) attn_mask[i] = !is_sliding_window(i);
-    host_sink.resize(real_num_hidden_layers);
-    host_router_weight.resize(real_num_hidden_layers);
-    host_router_bias.resize(real_num_hidden_layers);
-    up_bias.resize(real_num_hidden_layers);
-    gate_bias.resize(real_num_hidden_layers);
-    down_bias.resize(real_num_hidden_layers);
-    host_up_bias.resize(real_num_hidden_layers);
-    host_gate_bias.resize(real_num_hidden_layers);
-    host_down_bias.resize(real_num_hidden_layers);
-
-    size_t total_proj_weights_size_in_byte = (GATE_UP_DOWN_WEIGHT_BYTE);
-        // 2 rms weight + o bias + q, k, v o quantization weight
-    size_t total_rms_o_bias_weights_size_in_byte = 3 * GPTOSS_HIDDEN_SIZE * 2 + Q_WEIGHT_BYTE + K_WEIGHT_BYTE + V_WEIGHT_BYTE + O_WEIGHT_BYTE;
-    // moe router weights and bias
-    total_rms_o_bias_weights_size_in_byte = total_rms_o_bias_weights_size_in_byte + EXPERT_WEIGHT_SIZE_IN_BYTE + EXPERT_BIAS_SIZE_IN_BYTE;
-    // q, k, v, o bias weights and sink weights
-    total_rms_o_bias_weights_size_in_byte = total_rms_o_bias_weights_size_in_byte + (GPTOSS_DQ + GPTOSS_DK + GPTOSS_DV +NUM_ATTN_HEADS) * 2;
-
-    size_t weight_buffer_padding = 512 * 1024 * 1024; // 512 MB
-    size_t total_proj_weights_size_padded = (total_proj_weights_size_in_byte + weight_buffer_padding - 1) / weight_buffer_padding * weight_buffer_padding;
-    size_t kv_cache_size = MAX_L * GPTOSS_DV * 2;
-    size_t kv_cache_size_sliding = 128 * GPTOSS_DV * 2;
 
     for (size_t i = 0; i < real_num_hidden_layers; i++){
         proj_weights[i] = this->layer.create_bo_buffer<u8>(total_proj_weights_size_padded);
@@ -389,15 +439,16 @@ void gpt_oss_npu::Impl::load_weights(Q4NX& q4nx){
 
         // memcpy(this->host_down_bias[layer_idx].data(), down_bias.data(), 32 * D * sizeof(bf16));
         for(int exp_id = 0; exp_id < NUM_OF_EXPERT; exp_id++){
+            if (!this->is_aie2) {
+                memcpy(up_bias[layer_idx].data() + exp_id * up_proj_dequant_M, _up_bias.data() + exp_id * D, D * sizeof(bf16));
+                memset(up_bias[layer_idx].data() + exp_id * up_proj_dequant_M + D, 0, (up_proj_dequant_M - D) * sizeof(bf16));
 
-            memcpy(up_bias[layer_idx].data() + exp_id * up_proj_dequant_M, _up_bias.data() + exp_id * D, D * sizeof(bf16));
-            memset(up_bias[layer_idx].data() + exp_id * up_proj_dequant_M + D, 0, (up_proj_dequant_M - D) * sizeof(bf16));
+                memcpy(gate_bias[layer_idx].data() + exp_id * gate_proj_dequant_M, _gate_bias.data() + exp_id * D, D * sizeof(bf16));
+                memset(gate_bias[layer_idx].data() + exp_id * gate_proj_dequant_M + D, 0, (gate_proj_dequant_M - D) * sizeof(bf16));
 
-            memcpy(gate_bias[layer_idx].data() + exp_id * gate_proj_dequant_M, _gate_bias.data() + exp_id * D, D * sizeof(bf16));
-            memset(gate_bias[layer_idx].data() + exp_id * gate_proj_dequant_M + D, 0, (gate_proj_dequant_M - D) * sizeof(bf16));
-
-            memcpy(down_bias[layer_idx].data() + exp_id * down_proj_dequant_M, _down_bias.data() + exp_id * D, D * sizeof(bf16));
-            memset(down_bias[layer_idx].data() + exp_id * down_proj_dequant_M + D, 0, (down_proj_dequant_M - D) * sizeof(bf16));
+                memcpy(down_bias[layer_idx].data() + exp_id * down_proj_dequant_M, _down_bias.data() + exp_id * D, D * sizeof(bf16));
+                memset(down_bias[layer_idx].data() + exp_id * down_proj_dequant_M + D, 0, (down_proj_dequant_M - D) * sizeof(bf16));
+            }
 
             memcpy(host_up_bias[layer_idx].data() + exp_id * up_proj_dequant_M, _up_bias.data() + exp_id * D, D * sizeof(bf16));
             memset(host_up_bias[layer_idx].data() + exp_id * up_proj_dequant_M + D, 0, (up_proj_dequant_M - D) * sizeof(bf16));
@@ -407,9 +458,11 @@ void gpt_oss_npu::Impl::load_weights(Q4NX& q4nx){
             memcpy(host_down_bias[layer_idx].data() + exp_id * down_proj_dequant_M, _down_bias.data() + exp_id * D, D * sizeof(bf16));
             memset(host_down_bias[layer_idx].data() + exp_id * down_proj_dequant_M + D, 0, (down_proj_dequant_M - D) * sizeof(bf16));
         }
-        this->proj_weights[layer_idx].sync_to_device();
-        this->rms_o_bias_weights[layer_idx].sync_to_device();
-        this->rope_weights.sync_to_device();
+        if (!this->is_aie2) {
+            this->proj_weights[layer_idx].sync_to_device();
+            this->rms_o_bias_weights[layer_idx].sync_to_device();
+            this->rope_weights.sync_to_device();
+        }
     }
     LOG_VERBOSE(1, "Loading lm head weights");
     {
@@ -417,13 +470,13 @@ void gpt_oss_npu::Impl::load_weights(Q4NX& q4nx){
         q4nx.load_weights(w_lm_head_w, "lm_head.weight");
 
         memcpy(this->w_lm_head.data(),w_lm_head_w.data(), sizeof(uint8_t)*w_lm_head_w.size());
-        this->w_lm_head.sync_to_device();
+        if (!this->is_aie2) this->w_lm_head.sync_to_device();
 
         buffer<bf16> w_lm_head_norm_weight_buf;
         // load the rms weight
         q4nx.load_weights(w_lm_head_norm_weight_buf, "model.norm.weight");
         memcpy(this->final_rms_weight.data(),  w_lm_head_norm_weight_buf.data(), sizeof(bf16)*w_lm_head_norm_weight_buf.size());
-        this->final_rms_weight.sync_to_device();
+        if (!this->is_aie2) this->final_rms_weight.sync_to_device();
     }
 
     LOG_VERBOSE(1, "Weights loaded, clearing context");
@@ -440,9 +493,27 @@ void gpt_oss_npu::Impl::_set_rope_weights(int idx){
     this->rope_weights.sync_to_device();
 }
 
+std::vector<flm::gpt_oss_aie2::LayerWeightsView> gpt_oss_npu::Impl::aie2_layer_views() const {
+    std::vector<flm::gpt_oss_aie2::LayerWeightsView> views(num_hidden_layers);
+    for (uint32_t i = 0; i < num_hidden_layers; ++i) {
+        views[i].proj_weights       = proj_weights[i].data();
+        views[i].rms_o_bias_weights = reinterpret_cast<const uint8_t*>(rms_o_bias_weights[i].data());
+        views[i].host_sink          = host_sink[i].data();
+        views[i].host_router_weight = host_router_weight[i].data();
+        views[i].host_router_bias   = host_router_bias[i].data();
+        views[i].host_up_bias       = host_up_bias[i].data();
+        views[i].host_gate_bias     = host_gate_bias[i].data();
+        views[i].host_down_bias     = host_down_bias[i].data();
+        views[i].kv_cache           = const_cast<bf16*>(kv_caches[i].data());
+        views[i].is_sliding         = (i % 2 == 0);
+    }
+    return views;
+}
+
 void gpt_oss_npu::Impl::set_context_length(int L){
     this->current_context_length = L;
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L));
+    if (this->is_aie2) return;
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, false);
     this->sequence->gen_layer_seq(this->sliding_layer.seq(), L + 1, true);
 
@@ -462,6 +533,16 @@ void gpt_oss_npu::Impl::set_context_length(int L){
 }
 
 buffer<bf16> gpt_oss_npu::Impl::forward(buffer<bf16>& x){
+    if (this->is_aie2) {
+        this->x.copy_from(x);
+        const int pos = this->current_context_length;
+        this->aie2_bridge->forward_layers(
+            this->x.data(), 1, pos, this->aie2_layer_views(), this->router_D_padded,
+            K03_offset, K47_offset, V03_offset, V47_offset,
+            sliding_K03_offset, sliding_K47_offset, sliding_V03_offset, sliding_V47_offset, inv_freq);
+        this->set_context_length(pos + 1);
+        return this->x;
+    }
 
     int L = this->current_context_length;
     std::cout << "Index: " << L << std::endl;
@@ -509,6 +590,17 @@ buffer<bf16> gpt_oss_npu::Impl::forward(buffer<bf16>& x){
 
 buffer<bf16> gpt_oss_npu::Impl::forward(int ids){
     this->embedding->forward(ids, this->x);
+    if (this->is_aie2) {
+        const int pos = this->current_context_length;
+        this->aie2_bridge->forward_layers(
+            this->x.data(), 1, pos, this->aie2_layer_views(), this->router_D_padded,
+            K03_offset, K47_offset, V03_offset, V47_offset,
+            sliding_K03_offset, sliding_K47_offset, sliding_V03_offset, sliding_V47_offset, inv_freq);
+        this->aie2_bridge->compute_logits(this->logits.data(), this->x.data(),
+                                          this->final_rms_weight.data(), this->w_lm_head.data());
+        this->set_context_length(pos + 1);
+        return this->logits;
+    }
 
     this->x.sync_to_device();
 
@@ -535,6 +627,26 @@ buffer<bf16> gpt_oss_npu::Impl::forward(int ids){
 }
 
 buffer<bf16> gpt_oss_npu::Impl::prefill(std::vector<int>& ids, void* payload){
+    if (this->is_aie2) {
+        (void)payload;
+        const int L = static_cast<int>(ids.size());
+        if (L <= 0) return this->logits;
+        const int L_begin = this->current_context_length;
+        std::vector<bf16> x_seq(static_cast<size_t>(L) * D);
+        for (int i = 0; i < L; ++i) {
+            buffer<bf16> row_view(x_seq.data() + static_cast<size_t>(i) * D, D);
+            this->embedding->forward(ids[i], row_view);
+        }
+        this->aie2_bridge->forward_layers(
+            x_seq.data(), L, L_begin, this->aie2_layer_views(), this->router_D_padded,
+            K03_offset, K47_offset, V03_offset, V47_offset,
+            sliding_K03_offset, sliding_K47_offset, sliding_V03_offset, sliding_V47_offset, inv_freq);
+        std::memcpy(this->x.data(), x_seq.data() + static_cast<size_t>(L - 1) * D, D * sizeof(bf16));
+        this->aie2_bridge->compute_logits(this->logits.data(), this->x.data(),
+                                          this->final_rms_weight.data(), this->w_lm_head.data());
+        this->set_context_length(L_begin + L);
+        return this->logits;
+    }
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
     return this->_prefill_with_mv(ids);
@@ -1565,6 +1677,11 @@ buffer<bf16> gpt_oss_npu::Impl::get_v_cache(int layer_idx, int idx){
 }
 
 buffer<bf16> gpt_oss_npu::Impl::get_logits(buffer<bf16>& x){
+    if (this->is_aie2) {
+        this->aie2_bridge->compute_logits(this->logits.data(), x.data(),
+                                          this->final_rms_weight.data(), this->w_lm_head.data());
+        return this->logits;
+    }
     this->lm_head_run.start();
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
     this->logits.sync_from_device();
@@ -2212,7 +2329,9 @@ void gpt_oss_npu::Impl::_allocate_checkpoint_buffers(){
     this->kv_checkpoint.resize(num_hidden_layers);
     for (int i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
-            this->kv_checkpoint[i] = this->layer.create_bo_buffer<bf16>(this->kv_caches[i].size());
+            this->kv_checkpoint[i] = this->is_aie2
+                ? buffer<bf16>(this->kv_caches[i].size())
+                : this->layer.create_bo_buffer<bf16>(this->kv_caches[i].size());
         }
     }
 }
@@ -2274,21 +2393,27 @@ void gpt_oss_npu::Impl::update_max_length(uint32_t MAX_L){
     this->V03_offset = 2 * kv_cache_size / 4;
     this->V47_offset = 3 * kv_cache_size / 4;
     buffer<bf16> kv_cache_temp(this->kv_caches[0].size());
-    this->sequence->set_max_length(MAX_L);
+    if (!this->is_aie2) {
+        this->sequence->set_max_length(MAX_L);
+    }
     for (uint32_t i = 0; i < num_hidden_layers; i++){
         if (is_sliding_window(i)){
             this->kv_caches[i].memset((bf16)0.0f);
-            this->kv_caches[i].sync_to_device();
+            if (!this->is_aie2) this->kv_caches[i].sync_to_device();
         }
         else{
-            this->kv_caches[i] = this->layer.create_bo_buffer<bf16>(kv_cache_size);
+            this->kv_caches[i] = this->is_aie2
+                ? buffer<bf16>(kv_cache_size)
+                : this->layer.create_bo_buffer<bf16>(kv_cache_size);
             this->kv_caches[i].memset((bf16)0.0f);
-            this->kv_caches[i].sync_to_device();
+            if (!this->is_aie2) this->kv_caches[i].sync_to_device();
         }
     }
-    this->sliding_temp_cache = this->layer.create_bo_buffer<bf16>(kv_cache_size);
-    this->sliding_temp_cache.memset((bf16)0.0f);
-    this->sliding_temp_cache.sync_to_device();
+    if (!this->is_aie2) {
+        this->sliding_temp_cache = this->layer.create_bo_buffer<bf16>(kv_cache_size);
+        this->sliding_temp_cache.memset((bf16)0.0f);
+        this->sliding_temp_cache.sync_to_device();
+    }
     this->temp_dirty = false;
     this->dirty_rows = 0; // everything was zeroed
     this->set_context_length(0); // regenerate sequence

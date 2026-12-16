@@ -514,6 +514,8 @@ void test_engine_profile_traits() {
     TEST_REQUIRE(std::string(EngineProfileTraits<inkling2_npu>::flush_symbol) == "inkling2_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<inkling2_npu>::windows_module) == "inkling2_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<gemma_text_npu>::windows_module) == "gemma_text_npu.dll");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gpt_oss_npu>::flush_symbol) == "gpt_oss_npu_flush_profile");
+    TEST_REQUIRE(std::string(EngineProfileTraits<gpt_oss_npu>::windows_module) == "gpt_oss_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<hunyuan_npu>::flush_symbol) == "hunyuan_npu_flush_profile");
     TEST_REQUIRE(std::string(EngineProfileTraits<hunyuan_npu>::windows_module) == "hunyuan_npu.dll");
     TEST_REQUIRE(std::string(EngineProfileTraits<lfm2_npu>::flush_symbol) == "lfm2_npu_flush_profile");

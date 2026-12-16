@@ -23,6 +23,7 @@
 #include "minicpm_v_4_7_moe_npu_aie2.hpp"
 #include "qwen3_6_moe_npu_aie2.hpp"
 #include "qwen4_moe_npu_aie2.hpp"
+#include "gpt_oss_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1881,6 +1882,121 @@ void test_qwen4_moe_qmat_and_vision_tile_scalar() {
     }
 }
 
+void test_gpt_oss_q41_mxfp4_and_swiglu_scalar() {
+    using namespace flm::gpt_oss_aie2;
+
+    // 1. Q4_1 32x128 vblocks=4 & vblocks=2 block offsets + submatrix dequant.
+    check_true(q41_block_offset(0, 0, 2, 4) == 0, "gpt_oss q41 offset(0,0)");
+    check_true(q41_block_offset(1, 0, 2, 4) == 1 * kQBlockBytes, "gpt_oss q41 offset(1,0) vb=4");
+    check_true(q41_block_offset(0, 1, 2, 4) == 4 * kQBlockBytes, "gpt_oss q41 offset(0,1) vb=4");
+    check_true(q41_block_offset(2, 0, 2, 2) == 4 * kQBlockBytes, "gpt_oss q41 offset(2,0) vb=2");
+
+    const int K = 256, N = 128, bpr = K / kQCols;
+    std::vector<uint8_t> q41_buf(static_cast<size_t>(N / kQRows) * bpr * kQBlockBytes, 0);
+    for (int rb = 0; rb < N / kQRows; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            uint8_t* blk = q41_buf.data() + q41_block_offset(rb, cb, bpr, 4);
+            for (int g = 0; g < kQGroups; ++g) {
+                for (int r = 0; r < kQRows; ++r) {
+                    const uint16_t d = f32_to_bf16_rne(0.25f * static_cast<float>(1 + ((rb + cb + g + r) % 4)));
+                    const uint16_t m = f32_to_bf16_rne(-0.5f * static_cast<float>((rb + g + r) % 3));
+                    std::memcpy(blk + (g * kQRows + r) * sizeof(uint16_t), &d, sizeof(uint16_t));
+                    std::memcpy(blk + 256 + (g * kQRows + r) * sizeof(uint16_t), &m, sizeof(uint16_t));
+                }
+            }
+            uint8_t* qs = blk + 512;
+            for (int c = 0; c < kQCols; ++c) {
+                for (int plane = 0; plane < 2; ++plane) {
+                    for (int rp = 0; rp < 8; ++rp) {
+                        const int r0 = plane * 16 + 2 * rp;
+                        const int r1 = r0 + 1;
+                        const uint8_t lo = static_cast<uint8_t>((rb * 3 + cb * 5 + c + r0) & 0x0F);
+                        const uint8_t hi = static_cast<uint8_t>((rb * 3 + cb * 5 + c + r1) & 0x0F);
+                        qs[(plane * kQCols + c) * 8 + rp] = static_cast<uint8_t>(lo | (hi << 4));
+                    }
+                }
+            }
+        }
+    }
+    const int n0 = 14, k0 = 122, nv = 22, kv = 12, stride = 16;
+    std::vector<uint16_t> out(static_cast<size_t>(nv) * stride, 0xFFFF);
+    dequant_q41_32x128_submatrix_bf16(q41_buf.data(), K, N, 4, out.data(), stride, n0, k0, nv, kv);
+    for (int dn = 0; dn < nv; ++dn) {
+        const int row = n0 + dn, rb = row / kQRows, r = row % kQRows;
+        for (int dk = 0; dk < kv; ++dk) {
+            const int col = k0 + dk, cb = col / kQCols, c = col % kQCols, g = c >> 5;
+            const float d  = bf16_to_f32_scalar(f32_to_bf16_rne(0.25f * static_cast<float>(1 + ((rb + cb + g + r) % 4))));
+            const float m  = bf16_to_f32_scalar(f32_to_bf16_rne(-0.5f * static_cast<float>((rb + g + r) % 3)));
+            const uint8_t q = static_cast<uint8_t>((rb * 3 + cb * 5 + c + r) & 0x0F);
+            const uint16_t want = f32_to_bf16_rne(d * static_cast<float>(q) + m);
+            check_true(out[static_cast<size_t>(dn) * stride + dk] == want, "gpt_oss q41 32x128 dequant");
+        }
+    }
+
+    // 2. MXFP4 UE8M0 half-scale + interleaved gate/up/down expert layout + submatrix dequant.
+    check_true(std::fabs(mxfp4_scale_half_f32(128) - 1.0f) < 1e-6f, "gpt_oss mxfp4 scale s=128 -> 1.0");
+    check_true(std::fabs(mxfp4_scale_half_f32(127) - 0.5f) < 1e-6f, "gpt_oss mxfp4 scale s=127 -> 0.5");
+    check_true(std::fabs(mxfp4_scale_half_f32(130) - 4.0f) < 1e-6f, "gpt_oss mxfp4 scale s=130 -> 4.0");
+    check_true(mxfp4_scale_half_f32(0) > 0.0f && mxfp4_scale_half_f32(1) == 2.0f * mxfp4_scale_half_f32(0),
+               "gpt_oss mxfp4 subnormal scales s=0,1");
+
+    const int n_exp = 2, nrb = N / kQRows;
+    const size_t total_blks = static_cast<size_t>(n_exp) * 3 * nrb * bpr;
+    std::vector<uint8_t> mx_buf(total_blks * kQBlockBytes, 0);
+    for (int e = 0; e < n_exp; ++e) {
+        for (int pk = 0; pk < 3; ++pk) {
+            for (int rb = 0; rb < nrb; ++rb) {
+                for (int cb = 0; cb < bpr; ++cb) {
+                    uint8_t* blk = mx_buf.data() + mxfp4_expert_block_offset(e, pk, rb, cb, bpr, nrb);
+                    for (int g = 0; g < kQGroups; ++g) {
+                        for (int r = 0; r < kQRows; ++r) {
+                            blk[g * kQRows + r] = static_cast<uint8_t>(125 + ((e + pk + rb + cb + g + r) % 6));
+                        }
+                    }
+                    uint8_t* qs = blk + 512;
+                    for (int bc = 0; bc < 64; ++bc) {
+                        for (int plane = 0; plane < 2; ++plane) {
+                            uint8_t* p16 = qs + (plane * 64 + bc) * 16;
+                            for (int rp = 0; rp < 8; ++rp) {
+                                const int r0 = plane * 16 + 2 * rp;
+                                const int r1 = r0 + 1;
+                                const uint8_t e0 = static_cast<uint8_t>((e + pk + rb + cb + 2 * bc + r0) & 0x0F);
+                                const uint8_t e1 = static_cast<uint8_t>((e + pk + rb + cb + 2 * bc + r1) & 0x0F);
+                                const uint8_t o0 = static_cast<uint8_t>((e + pk + rb + cb + 2 * bc + 1 + r0) & 0x0F);
+                                const uint8_t o1 = static_cast<uint8_t>((e + pk + rb + cb + 2 * bc + 1 + r1) & 0x0F);
+                                p16[rp]     = static_cast<uint8_t>(e0 | (e1 << 4));
+                                p16[8 + rp] = static_cast<uint8_t>(o0 | (o1 << 4));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int pk = 0; pk < 3; ++pk) {
+        std::fill(out.begin(), out.end(), uint16_t{0xFFFF});
+        dequant_mxfp4_32x128_submatrix_bf16(mx_buf.data(), 1, pk, K, N, out.data(), stride, n0, k0, nv, kv);
+        for (int dn = 0; dn < nv; ++dn) {
+            const int row = n0 + dn, rb = row / kQRows, r = row % kQRows;
+            for (int dk = 0; dk < kv; ++dk) {
+                const int col = k0 + dk, cb = col / kQCols, c = col % kQCols, g = c >> 5;
+                const uint8_t s   = static_cast<uint8_t>(125 + ((1 + pk + rb + cb + g + r) % 6));
+                const uint8_t nib = static_cast<uint8_t>((1 + pk + rb + cb + c + r) & 0x0F);
+                const uint16_t want = f32_to_bf16_rne(kMxfp4Lut2x[nib] * mxfp4_scale_half_f32(s));
+                check_true(out[static_cast<size_t>(dn) * stride + dk] == want, "gpt_oss mxfp4 expert submatrix dequant");
+            }
+        }
+    }
+
+    // 3. GPT-OSS clamped QuickGELU-GLU activation check.
+    const float sw_clamp = gpt_oss_swiglu_scalar(20.0f, 15.0f);
+    const float sw_want  = (7.0f / (1.0f + std::exp(-1.702f * 7.0f))) * 8.0f;
+    check_true(std::fabs(sw_clamp - sw_want) < 1e-4f, "gpt_oss swiglu upper clamp");
+    const float sw_neg_u = gpt_oss_swiglu_scalar(1.0f, -20.0f);
+    const float sw_neg_w = (1.0f / (1.0f + std::exp(-1.702f))) * (-6.0f);
+    check_true(std::fabs(sw_neg_u - sw_neg_w) < 1e-4f, "gpt_oss swiglu up lower clamp");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1955,6 +2071,7 @@ int main() {
     test_minicpm_v_4_7_moe_q4k_shexp_interleaved_and_vision_scalar();
     test_qwen3_6_moe_q4k_and_blocked_vision_tile_scalar();
     test_qwen4_moe_qmat_and_vision_tile_scalar();
+    test_gpt_oss_q41_mxfp4_and_swiglu_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

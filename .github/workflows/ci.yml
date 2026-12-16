@@ -392,6 +392,7 @@ jobs:
             dist-xrt/lib/libphi4_npu.so \
             dist-xrt/lib/libgemma_text_npu.so \
             dist-xrt/lib/libgemma_npu.so \
+            dist-xrt/lib/libgpt_oss_npu.so \
             dist-xrt/lib/libnanbeige_npu.so \
             dist-xrt/lib/libhunyuan_npu.so \
             dist-xrt/lib/libhy_mem_npu.so \

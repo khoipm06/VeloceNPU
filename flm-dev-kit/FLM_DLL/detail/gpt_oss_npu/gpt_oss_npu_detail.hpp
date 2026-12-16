@@ -11,6 +11,7 @@
 #include "gpt_expert_mm.hpp"
 #include "gpt_router.hpp"
 #include "gpt_mlp.hpp"
+#include "gpt_oss_npu_aie2.hpp"
 #include <thread>
 #include <future>
 #include <cmath>
@@ -250,6 +251,9 @@ struct gpt_oss_npu::Impl{
 
     LM_Config config;
     npu_xclbin_manager *npu;
+    bool is_aie2 = false;
+    std::unique_ptr<flm::gpt_oss_aie2::Aie2Bridge> aie2_bridge;
+    std::vector<flm::gpt_oss_aie2::LayerWeightsView> aie2_layer_views() const;
 
     void _set_rope_weights(int idx);
     inline void _rms_norm(buffer<bf16>& y, buffer<bf16>& x, buffer<bf16>& rms_weight, int length = 0);
