@@ -42,11 +42,17 @@ minicpm_ocr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, 
         lin.ssm_beta_cpu.indp();
     }
 
+    this->aie2 = flm::minicpm_ocr_aie2::Aie2Bridge::try_create(npu_instance, this->config.exec_path);
+    const bool aie2_mode = (this->aie2 != nullptr);
+    this->layer_app_manager = nullptr;
+    this->lm_head_app_manager = nullptr;
+
     // layer.xclbin and lm_head.xclbin belong to decode; with DECODE=cpu neither is
     // registered and a token runs through the prefill graph at L = 1 plus a host lm_head.
     // layer_with_lm_head.xclbin, if present, replaces both (README "lm_head inside layer.xclbin");
     // FLM_MINICPM_OCR_LM_HEAD_IN_LAYER=0 keeps the two-xclbin path.
 #if MINICPM_OCR_DECODE_ON_NPU
+    if (!aie2_mode) {
     {
         const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
         const std::string with_lm_head = utils::path_join(dir, "layer_with_lm_head.xclbin");
@@ -77,6 +83,7 @@ minicpm_ocr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, 
     lm_head_app_manager = lm_head_in_layer ? layer_app_manager
                                            : npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
     this->lm_head = lm_head_app_manager->create_app();
+    }
 #endif
 
     // allocate all buffers. The weights, caches, x and logits are device BOs in every
@@ -151,6 +158,7 @@ minicpm_ocr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, 
     pctx->attn_block->kv_cache_elems = desc.get_kv_cache_size(this->MAX_L);
 
 #if MINICPM_OCR_DECODE_ON_NPU
+    if (!aie2_mode) {
     lm_head = this->lm_head_app_manager->create_app();
     if (lm_head_in_layer){
         this->sequence->gen_lm_head_in_layer_seq(lm_head.seq());
@@ -163,6 +171,7 @@ minicpm_ocr_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, 
 
     this->sequence->gen_layer_seq(this->linear_layer.seq(), 0, false, false);
     this->sequence->gen_layer_seq(this->first_linear_layer.seq(), 0, false, true);
+    }
 #endif
 
     set_context_length(0, 0);
@@ -203,6 +212,20 @@ void minicpm_ocr_npu::Impl::_load_vision(){
                                  " != language hidden_size " + std::to_string(desc.D));
     }
     canvas_ids.image_pad = config.get<int>("image_token_id", image_soft_token_id);
+
+    if (this->aie2){
+        const char* be = std::getenv("FLM_MINICPM_OCR_VISION_BACKEND");
+        if (be && std::string(be) == "cpu"){
+            this->image_mod = std::make_unique<mco::vision_tower>(vision_desc,
+                                                                  std::make_unique<mco::vision::cpu_op_factory>());
+        }
+        else {
+            this->image_mod = std::make_unique<mco::vision_tower>(
+                vision_desc,
+                this->aie2->make_vision_op_factory());
+        }
+        return;
+    }
 
     const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
     const std::string attn = utils::path_join(dir, "vision_attn.xclbin");
@@ -383,6 +406,9 @@ void minicpm_ocr_npu::Impl::_set_rope_rms_weights(int idx){
 void minicpm_ocr_npu::Impl::set_context_length(int L, int new_general_token_idx){
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
+    if (this->aie2){
+        return;
+    }
 
 #if MINICPM_OCR_DECODE_ON_NPU
     if (decode_kv_bfp16){
@@ -420,6 +446,16 @@ void minicpm_ocr_npu::Impl::set_context_length(int L, int new_general_token_idx)
 ///        L = 1, so its conv state, recurrent state and kv cache are the same buffers in
 ///        the same layout the array decode reads. It is the golden reference for S4.
 buffer<bf16> minicpm_ocr_npu::Impl::forward(int ids){
+    if (this->aie2){
+        this->embed_forward(ids, this->decode_hidden);
+        std::vector<int> input_idx(3, this->general_token_idx);
+        for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
+            pctx->forward(layer_idx, this->decode_hidden, 1, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
+        }
+        this->get_logits(this->decode_hidden);
+        this->set_context_length(this->current_context_length + 1, this->general_token_idx + 1);
+        return this->logits_valid;
+    }
 #if MINICPM_OCR_DECODE_ON_NPU
 #if MINICPM_OCR_DECODE_PROFILE
     static double t_embed = 0, t_layers = 0, t_lmstart = 0, t_setctx = 0, t_lmwait = 0, t_sync = 0;
@@ -594,6 +630,17 @@ buffer<bf16> minicpm_ocr_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void
     // worth knowing. For a finer split inside a layer, build with -DMINICPM_OCR_PREFILL_PROFILE
     // (minicpm_ocr_prefill.hpp).
     const bool profile_layers = std::getenv("FLM_MINICPM_OCR_PREFILL_PROFILE") != nullptr;
+    std::unique_ptr<minicpm_ocr_cpu::scoped_gemm_override> aie2_mm_guard;
+    if (this->aie2){
+        auto hook = [](bf16* y, int ldy, const u8* w, const bf16* x, int ldx,
+                       int L, int K, int N, const minicpm_ocr_cpu::weight_layout& lay, void* ctx) -> bool {
+            if (lay.dtype != flm_q4k && lay.dtype != flm_q80) return false;
+            return static_cast<const flm::minicpm_ocr_aie2::Aie2Bridge*>(ctx)->dequant_mm(
+                reinterpret_cast<uint16_t*>(y), ldy, w, reinterpret_cast<const uint16_t*>(x), ldx,
+                L, K, N, lay.dtype == flm_q80, lay.vblocks, lay.streams);
+        };
+        aie2_mm_guard = std::make_unique<minicpm_ocr_cpu::scoped_gemm_override>(hook, this->aie2.get());
+    }
     double t_attn = 0, t_linear = 0;
     int n_attn = 0, n_linear = 0;
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
@@ -704,6 +751,10 @@ buffer<bf16> minicpm_ocr_npu::Impl::get_v_cache(int layer_idx, int idx){
 
 buffer<bf16> minicpm_ocr_npu::Impl::get_logits(buffer<bf16>& predict){
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
+    if (this->aie2){
+        this->_lm_head_host();
+        return this->logits_valid;
+    }
     this->x.sync_to_device();
 #if MINICPM_OCR_DECODE_ON_NPU
     this->lm_head_run.start();
@@ -973,6 +1024,9 @@ minicpm_ocr_npu::minicpm_ocr_npu(LM_Config config, npu_xclbin_manager *npu_insta
 
     this->load_vision_preprocess_parameters(config);
     this->_impl = new Impl(config, npu_instance, this,   MAX_L);
+    if (this->_impl && this->_impl->aie2){
+        this->_impl->aie2->register_engine(this);
+    }
 }
 
 buffer<bf16> minicpm_ocr_npu::forward(int ids){
@@ -1047,5 +1101,6 @@ extern "C" const flm_state_api* minicpm_ocr_state_api(void* engine){
 }
 
 minicpm_ocr_npu::~minicpm_ocr_npu(){
+    flm::minicpm_ocr_aie2::Aie2Bridge::unregister_engine(this);
     delete this->_impl;
 }

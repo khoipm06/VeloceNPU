@@ -39,7 +39,8 @@
             "qwen2.5vl-it:3b",
             "nanbeige4.1:3b",
             "hy-mt2-flash:1.8b",
-            "hy-mt3-flash:1.8b"
+            "hy-mt3-flash:1.8b",
+            "minicpm-ocr:1.0"
         ]
     },
     "field_patches": {

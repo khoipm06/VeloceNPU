@@ -12,6 +12,7 @@
 #include "minicpm_ocr_prefill.hpp"
 #include "utils/avx512_util.hpp"
 #include "embedding_q8_0.hpp"
+#include "minicpm_ocr_npu_aie2.hpp"
 #include "decode_kv_bfp16.hpp"
 
 struct minicpm_ocr_npu::Impl{
@@ -52,6 +53,8 @@ struct minicpm_ocr_npu::Impl{
     uint32_t V_offset;
 
     std::unique_ptr<minicpm_ocr_npu_sequence> sequence;
+
+    std::unique_ptr<flm::minicpm_ocr_aie2::Aie2Bridge> aie2;
 
     /// @brief the vision tower (image/). The desc must outlive the tower, which
     ///        holds it by reference -- hence declared first.

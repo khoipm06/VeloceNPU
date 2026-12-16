@@ -136,6 +136,19 @@ function(flm_add_devkit_engine target_name)
             "${_devkit_root}/detail/lm_head/*.cpp"
         )
         target_sources("${target_name}" PRIVATE ${_qwen3vl_extra})
+    elseif(target_name STREQUAL "minicpm_ocr_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        file(GLOB _minicpm_ocr_img CONFIGURE_DEPENDS
+            "${_engine_dir}/image/*.cpp"
+            "${_engine_dir}/image/npu/*.cpp"
+            "${_devkit_root}/detail/gemm/*.cpp"
+            "${_devkit_root}/detail/lm_head/*.cpp"
+        )
+        file(GLOB _minicpm_ocr_dequant CONFIGURE_DEPENDS "${_devkit_root}/detail/dequant/*.cpp")
+        if(NOT MSVC AND _minicpm_ocr_dequant)
+            set_source_files_properties(${_minicpm_ocr_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+        target_sources("${target_name}" PRIVATE ${_minicpm_ocr_img} ${_minicpm_ocr_dequant})
     endif()
 
     find_package(OpenMP REQUIRED)

@@ -369,10 +369,36 @@ namespace minicpm_ocr_cpu {
     /// \note The host equivalent of one gen_dequant_mm_512() run. Each band is dequantized
     ///       once and reused across all L rows, so weight traffic is the weight size, not
     ///       L times it. fp32 accumulation, rounded to bf16 once at the end.
+    using gemm_override_fn = bool (*)(bf16* y, int ldy, const u8* w, const bf16* x, int ldx,
+                                      int L, int K, int N, const weight_layout& lay, void* ctx);
+
+    struct scoped_gemm_override {
+        struct slot {
+            gemm_override_fn fn = nullptr;
+            void* ctx = nullptr;
+        };
+        static slot& current() {
+            static thread_local slot s;
+            return s;
+        }
+        slot prev;
+        scoped_gemm_override(gemm_override_fn fn, void* ctx) : prev(current()) {
+            current() = slot{fn, ctx};
+        }
+        ~scoped_gemm_override() {
+            current() = prev;
+        }
+        scoped_gemm_override(const scoped_gemm_override&) = delete;
+        scoped_gemm_override& operator=(const scoped_gemm_override&) = delete;
+    };
+
     inline void dequant_mm(bf16* y, int ldy, const u8* w, const bf16* x, int ldx,
                            int L, int K, int N, const weight_layout& lay) {
         assert(K % QB_COLS == 0 && "q4nx needs a 256 element input dimension");
         if (L <= 0 || N <= 0) return;
+        if (auto& ov = scoped_gemm_override::current(); ov.fn && ov.fn(y, ldy, w, x, ldx, L, K, N, lay, ov.ctx)) {
+            return;
+        }
         const int row_blocks = (N + QB_ROWS - 1) / QB_ROWS;
 
         // activations to fp32 once, shared by every band

@@ -149,15 +149,18 @@ struct minicpm_ocr_linear_block_prefill_context{
     npu_xclbin_manager* npu;
 
 #if MINICPM_OCR_MM_ON_NPU
+    bool has_mm = false;
     //!< one run per row chunk (common_bufs->chunks); [0] covers all rows when there is one chunk
     npu_app linear_qkv_proj[minicpm_ocr_chunks::max_chunks];
     npu_app linear_g_proj;
     npu_app linear_o_proj[minicpm_ocr_chunks::max_chunks];
 #endif
 #if MINICPM_OCR_CONV_ON_NPU
+    bool has_conv = false;
     npu_app conv1d;
 #endif
 #if MINICPM_OCR_GDN_ON_NPU
+    bool has_gdn = false;
     npu_app deltanet;
 #endif
 
@@ -176,19 +179,28 @@ struct minicpm_ocr_linear_block_prefill_context{
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu)
     {
 #if MINICPM_OCR_MM_ON_NPU
-        for (npu_app& app : this->linear_qkv_proj) {
-            app = gemm_app_manager->create_app();
-        }
-        this->linear_g_proj = gemm_app_manager->create_app();
-        for (npu_app& app : this->linear_o_proj) {
-            app = gemm_app_manager->create_app();
+        if (gemm_app_manager != nullptr) {
+            this->has_mm = true;
+            for (npu_app& app : this->linear_qkv_proj) {
+                app = gemm_app_manager->create_app();
+            }
+            this->linear_g_proj = gemm_app_manager->create_app();
+            for (npu_app& app : this->linear_o_proj) {
+                app = gemm_app_manager->create_app();
+            }
         }
 #endif
 #if MINICPM_OCR_CONV_ON_NPU
-        this->conv1d = conv1d_app_manager->create_app();
+        if (conv1d_app_manager != nullptr) {
+            this->has_conv = true;
+            this->conv1d = conv1d_app_manager->create_app();
+        }
 #endif
 #if MINICPM_OCR_GDN_ON_NPU
-        this->deltanet = gate_delta_net_manager->create_app();
+        if (gate_delta_net_manager != nullptr) {
+            this->has_gdn = true;
+            this->deltanet = gate_delta_net_manager->create_app();
+        }
 #endif
     }
 
@@ -226,9 +238,9 @@ struct minicpm_ocr_linear_block_prefill_context{
     /// @brief Whether this prefill call's gated delta rule goes to the array. A pure
     ///        function of L, which is what keeps the cached array sequence (gdn_seq_L)
     ///        consistent.
-    static bool _gdn_on_npu(int L) {
+    bool _gdn_on_npu(int L) const {
 #if MINICPM_OCR_GDN_ON_NPU
-        return L >= gdn_npu_min_tokens();
+        return has_gdn && L >= gdn_npu_min_tokens();
 #else
         (void)L;
         return false;
@@ -257,9 +269,9 @@ struct minicpm_ocr_linear_block_prefill_context{
     }
 
     /// @brief Whether this prefill call's conv1d goes to the array. A pure function of L.
-    static bool _conv_on_npu(int L) {
+    bool _conv_on_npu(int L) const {
 #if MINICPM_OCR_CONV_ON_NPU
-        return L >= conv_npu_min_tokens();
+        return has_conv && L >= conv_npu_min_tokens();
 #else
         (void)L;
         return false;
@@ -274,7 +286,7 @@ struct minicpm_ocr_linear_block_prefill_context{
     /// paths make conv_qkv valid only where it is consumed. This is the one deliberate
     /// exception to "every stage leaves its output valid on host and device" above.
     /// A debug build always keeps the host copy, for the cross reference.
-    static bool _conv_qkv_needed_on_host(int L) {
+    bool _conv_qkv_needed_on_host(int L) const {
 #ifdef ENABLE_DEBUG
         (void)L;
         return true;
@@ -288,6 +300,7 @@ struct minicpm_ocr_linear_block_prefill_context{
         PREFILL_PROF_INIT();
         if (L_padded_old != L_padded){
 #if MINICPM_OCR_MM_ON_NPU
+            if (has_mm) {
             if (common_bufs->mm_bfp16) {
                 const minicpm_ocr_chunks::layout& chunks = common_bufs->chunks;
                 for (int c = 0; c < chunks.count; c++) {
@@ -303,6 +316,7 @@ struct minicpm_ocr_linear_block_prefill_context{
                 seq_gen->gen_dequant_mm_512(this->linear_qkv_proj[0].seq(), L_padded, desc->D, (desc->Linear_DQKV), desc->get_linear_qkv_offset(), (size_t)(desc->conv_kernel_size - 1) * (desc->Linear_DQKV), 0);
                 seq_gen->gen_dequant_mm_512(this->linear_g_proj.seq(), L_padded, desc->D, desc->Linear_DV, desc->get_linear_g_offset(), 0, 1);
                 seq_gen->gen_dequant_mm_512(this->linear_o_proj[0].seq(), L_padded, desc->Linear_DV, desc->D, desc->get_linear_o_offset(), 0, 0);
+            }
             }
 #endif
             PREFILL_PROF_TICK("linear:.mm_seq_gen");
@@ -367,6 +381,7 @@ struct minicpm_ocr_linear_block_prefill_context{
     bool _in_proj_overlapped_npu(int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights, buffer<bf16>& cache,
                                  buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         PREFILL_PROF_INIT();
         bytes& x_in = common_bufs->mm_in(common_bufs->x, common_bufs->xb);
         const minicpm_ocr_chunks::layout& chunks = common_bufs->chunks;
@@ -642,6 +657,7 @@ struct minicpm_ocr_linear_block_prefill_context{
     /// @brief out_proj of after_mix into common x
     bool _o_proj_npu(buffer<u8>& proj_weights) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         // no push of x first: the run only writes it, and the host copy is already clean
         // (pushed after the input norm, untouched since)
         PREFILL_PROF_INIT();
@@ -1024,6 +1040,7 @@ struct minicpm_ocr_attn_block_prefill_context{
 #endif // ENABLE_DEBUG
 
 #if MINICPM_OCR_MM_ON_NPU
+    bool has_mm = false;
     npu_app q_proj;
     npu_app k_proj;
     npu_app v_proj;
@@ -1031,6 +1048,7 @@ struct minicpm_ocr_attn_block_prefill_context{
     npu_app o_proj[minicpm_ocr_chunks::max_chunks];
 #endif
 #if MINICPM_OCR_ATTN_ON_NPU
+    bool has_mha = false;
     npu_app mha;
     npu_app mha_bfp16;
 #endif
@@ -1051,20 +1069,25 @@ struct minicpm_ocr_attn_block_prefill_context{
         npu_app_manager* mha_bfp16_app_manager
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu){
 #if MINICPM_OCR_MM_ON_NPU
-        this->q_proj = gemm_app_manager->create_app();
-        this->k_proj = gemm_app_manager->create_app();
-        this->v_proj = gemm_app_manager->create_app();
-        this->g_proj = gemm_app_manager->create_app();
-        for (npu_app& app : this->o_proj) {
-            app = gemm_app_manager->create_app();
+        if (gemm_app_manager != nullptr) {
+            this->has_mm = true;
+            this->q_proj = gemm_app_manager->create_app();
+            this->k_proj = gemm_app_manager->create_app();
+            this->v_proj = gemm_app_manager->create_app();
+            this->g_proj = gemm_app_manager->create_app();
+            for (npu_app& app : this->o_proj) {
+                app = gemm_app_manager->create_app();
+            }
         }
 #endif
 #if MINICPM_OCR_ATTN_ON_NPU
         if (mha_bfp16_app_manager != nullptr) {
+            this->has_mha = true;
             this->use_bfp16 = true;
             this->mha_bfp16 = mha_bfp16_app_manager->create_app();
         }
-        else {
+        else if (mha_app_manager != nullptr) {
+            this->has_mha = true;
             this->mha = mha_app_manager->create_app();
         }
 #else
@@ -1161,6 +1184,7 @@ struct minicpm_ocr_attn_block_prefill_context{
     ///        L_begin, which keeps the cached array sequence (mha_seq_*) consistent.
     bool _attn_on_npu(int L, int L_begin) const {
 #if MINICPM_OCR_ATTN_ON_NPU
+        if (!has_mha) return false;
         switch (attn_backend_setting()) {
             case attn_backend::npu:  return true;
             case attn_backend::host: return false;
@@ -1178,6 +1202,7 @@ struct minicpm_ocr_attn_block_prefill_context{
         PREFILL_PROF_INIT();
         if (L_padded_old != L_padded){
 #if MINICPM_OCR_MM_ON_NPU
+            if (has_mm) {
             if (common_bufs->mm_bfp16) {
                 seq_gen->gen_dequant_mm_bfp16(this->q_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_q_offset(), 0, 0);
                 seq_gen->gen_dequant_mm_bfp16(this->k_proj.seq(), L_padded, desc->D, desc->DK, desc->get_attn_k_offset(), 0, 0);
@@ -1194,6 +1219,7 @@ struct minicpm_ocr_attn_block_prefill_context{
                 seq_gen->gen_dequant_mm_512(this->v_proj.seq(), L_padded, desc->D, desc->DV, desc->get_attn_v_offset(), 0, 0);
                 seq_gen->gen_dequant_mm_512(this->g_proj.seq(), L_padded, desc->D, desc->DQ, desc->get_attn_g_offset(), 0, 0);
                 seq_gen->gen_dequant_mm_512(this->o_proj[0].seq(), L_padded, desc->DQ, desc->D, desc->get_attn_o_offset(), 0, 0);
+            }
             }
 #endif
             PREFILL_PROF_TICK("reserve:attn.mm_seq_gen");
@@ -1227,6 +1253,7 @@ struct minicpm_ocr_attn_block_prefill_context{
     ///        the gate into g_sigmoid. On the array the host stages overlap the next run.
     bool _qkvg_proj_npu(int L, buffer<u8>& proj_weights, bf16* q_norm_weight, bf16* k_norm_weight, std::vector<int>& input_idx, bool make_qb) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         PREFILL_PROF_INIT();
         bytes& x_in = common_bufs->mm_in(common_bufs->x, common_bufs->xb);
         q_proj(q, x_in, proj_weights);
@@ -1345,7 +1372,7 @@ struct minicpm_ocr_attn_block_prefill_context{
     bool _qkvg_attend_bfp16_npu(int L, buffer<u8>& proj_weights, bf16* q_norm_weight, bf16* k_norm_weight,
                                 std::vector<int>& input_idx, buffer<bf16>& cache, int L_begin) {
 #if MINICPM_OCR_MM_ON_NPU && MINICPM_OCR_ATTN_ON_NPU
-        if (!use_bfp16 || !_attn_on_npu(L, L_begin)) {
+        if (!has_mm || !use_bfp16 || !_attn_on_npu(L, L_begin)) {
             return false;
         }
         PREFILL_PROF_INIT();
@@ -1500,6 +1527,7 @@ struct minicpm_ocr_attn_block_prefill_context{
     /// @brief o_proj of the gated attention (g) into common x
     bool _o_proj_npu(buffer<u8>& proj_weights) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         PREFILL_PROF_INIT();
         o_proj[0](common_bufs->x, common_bufs->mm_in(g, common_bufs->ab), proj_weights);
         PREFILL_PROF_TICK("attn:.o_run");
@@ -1641,6 +1669,7 @@ struct minicpm_ocr_mlp_prefill_context{
 #endif
 
 #if MINICPM_OCR_MM_ON_NPU
+    bool has_mm = false;
     npu_app upgate_proj[minicpm_ocr_chunks::max_chunks];
     npu_app down_proj[minicpm_ocr_chunks::max_chunks];
 #endif
@@ -1662,9 +1691,12 @@ struct minicpm_ocr_mlp_prefill_context{
         npu_app_manager* gemm_app_manager
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), npu(npu){
 #if MINICPM_OCR_MM_ON_NPU
-        for (int c = 0; c < minicpm_ocr_chunks::max_chunks; c++) {
-            upgate_proj[c] = gemm_app_manager->create_app();
-            down_proj[c] = gemm_app_manager->create_app();
+        if (gemm_app_manager != nullptr) {
+            this->has_mm = true;
+            for (int c = 0; c < minicpm_ocr_chunks::max_chunks; c++) {
+                upgate_proj[c] = gemm_app_manager->create_app();
+                down_proj[c] = gemm_app_manager->create_app();
+            }
         }
 #endif
     }
@@ -1688,6 +1720,7 @@ struct minicpm_ocr_mlp_prefill_context{
 #endif
         if (L_old != L_padded){
 #if MINICPM_OCR_MM_ON_NPU
+            if (has_mm) {
             if (common_bufs->mm_bfp16) {
                 const minicpm_ocr_chunks::layout& chunks = common_bufs->chunks;
                 for (int c = 0; c < chunks.count; c++) {
@@ -1701,6 +1734,7 @@ struct minicpm_ocr_mlp_prefill_context{
                 seq_gen->gen_dequant_mm_512(this->upgate_proj[0].seq(), L_padded, desc->D, desc->intermediate_size * 2, desc->get_upgate_offset(), 0, 0);
                 seq_gen->gen_dequant_mm_512(this->down_proj[0].seq(), L_padded, desc->intermediate_size, desc->D, desc->get_down_offset(), 0, 0);
             }
+            }
 #endif
             L_old = L_padded;
             upgate = minicpm_ocr_cpu::scratch_alloc<bf16>(npu, (size_t)L_padded * desc->intermediate_size * 2);
@@ -1713,6 +1747,7 @@ struct minicpm_ocr_mlp_prefill_context{
     /// @brief up/gate projection and the glu, into hid
     bool _upgate_npu(int L, buffer<u8>& proj_weights) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         if (common_bufs->glu_npu) {
             // no host step: the run writes the down run's x itself
             this->upgate_proj[0](hid_slots, common_bufs->xb.buf, proj_weights);
@@ -1758,6 +1793,7 @@ struct minicpm_ocr_mlp_prefill_context{
     /// @brief down projection of hid into common x
     bool _down_npu(buffer<u8>& proj_weights) {
 #if MINICPM_OCR_MM_ON_NPU
+        if (!has_mm) return false;
         PREFILL_PROF_INIT();
         if (common_bufs->glu_npu) {
             this->down_proj[0](common_bufs->x, hid_slots, proj_weights);
@@ -1985,6 +2021,8 @@ struct minicpm_ocr_prefill_context{
         minicpm_ocr_npu_sequence* seq_gen,
         LM_Config& config
     ) : desc(model_desc), seq_gen(seq_gen), npu(npu) {
+        const bool aie2_mode = (npu != nullptr && npu->get_device_gen() == npu_device::device_npu1);
+        if (!aie2_mode) {
 #if MINICPM_OCR_MM_ON_NPU
         // mm_bfp16_glu.xclbin, else mm_bfp16.xclbin (FLM_Xclbin/minicpm_ocr/dequant_mm_prefill) when it is in the
         // xclbin folder; FLM_MINICPM_OCR_MM_BFP16=0 keeps mm.xclbin. The _glu build also has the GLU epilogue, used
@@ -2026,6 +2064,7 @@ struct minicpm_ocr_prefill_context{
             }
         }
 #endif
+        }
 
         // this is to ensure they have same out projection
         assert(desc->Linear_DV == desc->DQ);
