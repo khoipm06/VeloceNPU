@@ -259,49 +259,42 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
     const int DH = self.desc.DH, nh = self.desc.num_heads, nkv = self.desc.num_kv_heads, DQ = self.desc.DQ;
     const int rep = nh / nkv;
     const bool sliding = w.kind == lfm3_block_kind::sliding_attention;
+    const int sw = static_cast<int>(self.desc.sliding_window);
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
     const uint16_t* kv = u16p(self.kv_cache[layer].data());
     const uint32_t ML = self.MAX_L;
+    const size_t kv_stride = static_cast<size_t>(self.desc.DK / 2);
     const size_t score_cap = static_cast<size_t>(pos0 + n);
     const bool use_omp = (static_cast<size_t>(n) * static_cast<size_t>(nh) * score_cap) >= 1024;
+    const int chunk = (n == 1) ? 1 : 8;
     #pragma omp parallel if(use_omp) num_threads(host_threads())
     {
         static thread_local std::vector<float> scores;
-        static thread_local std::vector<float> qf;
         static thread_local std::vector<float> acc;
         if (scores.size() < score_cap) scores.resize(score_cap);
-        if (qf.size() < static_cast<size_t>(DH)) qf.resize(static_cast<size_t>(DH));
         if (acc.size() < static_cast<size_t>(DH)) acc.resize(static_cast<size_t>(DH));
-        #pragma omp for schedule(dynamic, 4) collapse(2)
-        for (int t = 0; t < n; t++) {
-            for (int hd = 0; hd < nh; hd++) {
+        #pragma omp for schedule(dynamic, chunk) collapse(2)
+        for (int hd = 0; hd < nh; hd++) {
+            for (int t = 0; t < n; t++) {
                 const int pos = pos0 + t;
-                const int lo = sliding ? std::max(0, pos - static_cast<int>(self.desc.sliding_window) + 1) : 0;
+                const int lo = sliding ? std::max(0, pos - sw + 1) : 0;
+                const int count = pos - lo + 1;
                 const int kh = hd / rep;
                 const uint16_t* qh = &q[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
-                for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
+                const uint16_t* k_base = kv + self.desc.kv_index(false, kh, lo, 0, ML);
+                const uint16_t* v_base = kv + self.desc.kv_index(true, kh, lo, 0, ML);
+
                 float mx = -3.4e38f;
-                for (int j = lo; j <= pos; j++) {
-                    const uint16_t* kj = kv + self.desc.kv_index(false, kh, j, 0, ML);
-                    const float sc = bf16_dot_f32(qf.data(), kj, DH) * scale;
-                    scores[j - lo] = sc;
-                    if (j == lo || sc > mx) mx = sc;
-                }
-                float sum = 0.0f;
-                for (int j = lo; j <= pos; j++) {
-                    scores[j - lo] = std::exp(scores[j - lo] - mx);
-                    sum += scores[j - lo];
-                }
+                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k_base, kv_stride, count,
+                                                  static_cast<uint32_t>(DH), scale, mx, true);
+                flm::q4nx::gqa_softmax_inplace(scores.data(), count, mx);
                 std::fill_n(acc.data(), DH, 0.0f);
-                const float inv_sum = 1.0f / sum;
-                for (int j = lo; j <= pos; j++) {
-                    const float p = bf2f(f2bf(scores[j - lo] * inv_sum));
-                    const uint16_t* vj = kv + self.desc.kv_index(true, kh, j, 0, ML);
-                    bf16_axpy_f32(acc.data(), p, vj, DH);
-                }
+                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, kv_stride, count,
+                                                   static_cast<uint32_t>(DH));
                 const float g = bf2f(gate[static_cast<size_t>(t) * nh + hd]);
+                uint16_t* oh = &o[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
                 for (int d = 0; d < DH; d++) {
-                    o[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH + d] = f2bf(bf2f(f2bf(acc[d])) * g);
+                    oh[d] = f2bf(bf2f(f2bf(acc[d])) * g);
                 }
             }
         }
@@ -919,15 +912,17 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
             }
         }
 
-        for (int begin = 0; begin < total; begin += CHUNK) {
-            const int n = std::min(CHUNK, total - begin);
+        constexpr int AIE2_CHUNK = 1024;
+        for (int begin = 0; begin < total; begin += AIE2_CHUNK) {
+            const int n = std::min(AIE2_CHUNK, total - begin);
             const bool last = (begin + n == total);
             buffer<bf16> r = aie2_state::run_embeds(*this, x_all.data() + static_cast<size_t>(begin) * D, n, last);
             if (last) logits = std::move(r);
         }
     } else {
-        for (int begin = 0; begin < total; begin += CHUNK) {
-            const int n = std::min(CHUNK, total - begin);
+        constexpr int AIE2_CHUNK = 1024;
+        for (int begin = 0; begin < total; begin += AIE2_CHUNK) {
+            const int n = std::min(AIE2_CHUNK, total - begin);
             const bool last = begin + n == total;
             buffer<bf16> r = this->_aie2_run(ids.data() + begin, n, last);
             if (last) logits = std::move(r);
