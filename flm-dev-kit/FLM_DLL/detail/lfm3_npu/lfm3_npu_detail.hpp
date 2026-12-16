@@ -180,6 +180,7 @@ struct lfm3_npu::Impl {
     void _aie2_build_desc(const LM_Config& cfg);
     bool _aie2_init(npu_xclbin_manager* npu_instance);
     bool _aie2_is_active() const;
+    const uint16_t* _aie2_embed_table() const;
     void _aie2_copy_embed_row(int id, uint16_t* dst) const;
     void _aie2_prefetch_embed_tokens(const int* ids, size_t n) const;
     void _aie2_load_weights(Q4NX& q4nx);

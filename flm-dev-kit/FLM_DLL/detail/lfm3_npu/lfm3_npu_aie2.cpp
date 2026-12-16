@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
@@ -416,12 +417,18 @@ buffer<bf16> lfm3_npu::Impl::aie2_state::run_embeds(Impl& self, const uint16_t* 
         }
     };
     dump("embed");
+    const bool capture_taps = self.begin_dspark_taps(n);
     for (uint32_t li = 0; li < self.desc.num_hidden_layers; li++) {
         host_layer(self, li, x.data(), h.data(), mix.data(), n, self.ctx);
+        if (capture_taps) {
+            const int slot = self.dspark_tap_slot(static_cast<int>(li));
+            if (slot >= 0) self.record_dspark_tap(slot, x.data(), n);
+        }
         dump("layer" + std::to_string(li));
     }
     if (dump_dir) self.dump_done = true;
     self.ctx += n;
+    if (capture_taps) self.spec->tap_length = self.ctx;
     self.note_context();
     if (!want_logits) return buffer<bf16>();
 
@@ -513,6 +520,13 @@ void lfm3_npu::Impl::_aie2_copy_embed_row(int id, uint16_t* dst) const {
                 static_cast<size_t>(this->desc.D) * sizeof(uint16_t));
 }
 
+const uint16_t* lfm3_npu::Impl::_aie2_embed_table() const {
+    if (this->aie2 && this->aie2->mapped_embedding.valid()) {
+        return this->aie2->mapped_embedding.row_ptr(0);
+    }
+    return u16p(this->embedding.w.data());
+}
+
 void lfm3_npu::Impl::_aie2_prefetch_embed_tokens(const int* ids, size_t n) const {
     if (this->aie2 && this->aie2->mapped_embedding.valid()) {
         this->aie2->mapped_embedding.prefetch_tokens(ids, n);
@@ -520,6 +534,7 @@ void lfm3_npu::Impl::_aie2_prefetch_embed_tokens(const int* ids, size_t n) const
 }
 
 void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
+    this->spec.reset();
     auto& st = *this->aie2;
     const int D = this->desc.D, I = this->desc.intermediate_size, DQ = this->desc.DQ, DK = this->desc.DK;
     const std::string q4nx_path = utils::path_join(this->config.model_path, "model.q4nx");
@@ -666,6 +681,13 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
                     w.conv_in = lfm3_view_ptr(proj, this->desc.slot0_off(), 3 * D, D);
                     w.conv_out = lfm3_view_ptr(proj, this->desc.slot1_off(), D, D);
                     lfm3_load_bf16_raw(reader, w.conv_taps, n + "conv.conv.weight", static_cast<size_t>(D) * this->desc.conv_kernel);
+                    w.conv_taps_kd.resize(static_cast<size_t>(this->desc.conv_kernel) * D);
+                    const uint16_t* src_t = u16p(w.conv_taps.data());
+                    for (uint32_t tk = 0; tk < this->desc.conv_kernel; tk++) {
+                        for (int td = 0; td < D; td++) {
+                            w.conv_taps_kd[static_cast<size_t>(tk) * D + td] = src_t[static_cast<size_t>(td) * this->desc.conv_kernel + tk];
+                        }
+                    }
                 }
             } catch (const std::exception& e) {
                 std::lock_guard<std::mutex> lk(err_mtx);
@@ -718,6 +740,13 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
                 w.conv_in = lfm3_view_ptr(proj, this->desc.slot0_off(), 3 * D, D);
                 w.conv_out = lfm3_view_ptr(proj, this->desc.slot1_off(), D, D);
                 lfm3_load_bf16(q4nx, w.conv_taps, n + "conv.conv.weight", static_cast<size_t>(D) * this->desc.conv_kernel);
+                w.conv_taps_kd.resize(static_cast<size_t>(this->desc.conv_kernel) * D);
+                const uint16_t* src_t = u16p(w.conv_taps.data());
+                for (uint32_t tk = 0; tk < this->desc.conv_kernel; tk++) {
+                    for (int td = 0; td < D; td++) {
+                        w.conv_taps_kd[static_cast<size_t>(tk) * D + td] = src_t[static_cast<size_t>(td) * this->desc.conv_kernel + tk];
+                    }
+                }
             }
             if (pbo.valid()) pbo.sync_to_device();
             else this->sync_proj(w.proj);
@@ -742,6 +771,17 @@ void lfm3_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     this->weights_loaded = true;
     if (this->decode_npu) this->build_decode_weights();
     this->clear_context();
+
+    const auto draft = this->config.get<std::string>("draft_model_path", {});
+    if (!draft.empty()) {
+        this->load_dspark(draft);
+    } else if (!this->config.model_path.empty()) {
+        const auto package = std::filesystem::path(this->config.model_path);
+        std::error_code ec;
+        if (std::filesystem::exists(package / "dspark_weight.q4nx", ec)) {
+            this->load_dspark(package.string());
+        }
+    }
 }
 
 buffer<bf16> lfm3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits) {
@@ -937,11 +977,14 @@ int lfm3_npu::Impl::_aie2_read_state(hybrid_engine_state& state, int kv_from) {
         state.state[i] = buffer<bf16>(hist.size());
         std::memcpy(state.state[i].data(), hist.data(), hist.size() * sizeof(bf16));
     }
+    if (this->spec) this->save_dspark_taps(state);
     return length;
 }
 
 int lfm3_npu::Impl::_aie2_write_state_kv(const hybrid_engine_state& state) {
-    return flm::q4nx::host_kv_write(state, this->kv_cache, this->kv_layout(), this->MAX_L, &this->attn_mask);
+    const int length = flm::q4nx::host_kv_write(state, this->kv_cache, this->kv_layout(), this->MAX_L, &this->attn_mask);
+    if (length >= 0) this->restore_dspark_taps(state);
+    return length;
 }
 
 int lfm3_npu::Impl::_aie2_write_state(const hybrid_engine_state& state) {
@@ -964,6 +1007,7 @@ int lfm3_npu::Impl::_aie2_write_state(const hybrid_engine_state& state) {
     flm::q4nx::host_kv_zero(this->kv_cache, this->kv_layout(), static_cast<size_t>(length), this->dirty_rows, &this->attn_mask);
     this->dirty_rows = static_cast<size_t>(length);
     this->set_context_length(length);
+    this->restore_dspark_taps(state);
     return length;
 }
 

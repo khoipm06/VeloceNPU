@@ -7,6 +7,7 @@
             "lfm2-trans:2.6b",
             "lfm2.5-it:1.2b",
             "lfm3:1.7b",
+            "lfm3-dspark:1.7b",
             "lfm2.5-tk:1.2b",
             "phi4-mini-it:4b",
             "embed-gemma:300m",

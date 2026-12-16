@@ -492,7 +492,7 @@ buffer<bf16> lfm3_npu::Impl::run(const int* ids, int n, bool want_logits) {
 
 buffer<bf16> lfm3_npu::Impl::forward(int id) {
     if (!decode_npu) return run(&id, 1, true);
-    if (!spec || spec->single_remaining == 0 || !spec->verify) return decode_token(id);
+    if (!spec || spec->single_remaining == 0 || (!spec->verify && !spec->aie2_verify)) return decode_token(id);
 
     const bool sample = spec->single_remaining <= lfm3_dspark::speculation::kPlainSampleTokens;
     const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

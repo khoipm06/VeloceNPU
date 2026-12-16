@@ -58,6 +58,7 @@ struct speculation {
     drafter draft;
     std::unique_ptr<output_head> lm8;
     std::unique_ptr<block_verifier> verify;
+    bool aie2_verify = false;
     std::unique_ptr<verify_workspace> workspace;
     std::vector<uint16_t> conv_candidate;
     bool capture_verify_taps = false;

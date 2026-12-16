@@ -575,6 +575,24 @@ void lfm3_npu::Impl::load_dspark(const std::string& package_dir) {
         desc.num_hidden_layers <= static_cast<uint32_t>(kTapLayers.back()))
         throw std::runtime_error("lfm3 DSpark: expected an empty LFM3-1.7B target context");
     auto next = std::make_unique<speculation>(package_dir);
+    const char* verify_env = std::getenv("FLM_DSPARK_VERIFY");
+    const bool disable_v8 = verify_env && std::strcmp(verify_env, "1") == 0;
+    const bool require_v8 = verify_env && std::strcmp(verify_env, "8") == 0;
+    const bool dims_compat = desc.intermediate_size == kProjectionIntermediate &&
+        desc.DH == kHeadDim && desc.num_heads == kKVHeads * kGroupHeads && desc.num_kv_heads == kKVHeads &&
+        desc.conv_kernel == kConvTaps;
+
+    if (this->_aie2_is_active()) {
+        if (!disable_v8 && dims_compat) {
+            next->aie2_verify = true;
+            header_print("FLM", "lfm3 DSpark: AIE2 batched host/AVX-512 verify path");
+        } else if (require_v8) {
+            throw std::runtime_error("lfm3 DSpark: incompatible model dimensions for AIE2 block verification");
+        }
+        spec = std::move(next);
+        return;
+    }
+
     const char* mode = std::getenv("LFM3_SPEC");
     const bool host = mode && std::strcmp(mode, "host") == 0;
     const bool require_npu = mode && std::strcmp(mode, "npu") == 0;
@@ -591,14 +609,9 @@ void lfm3_npu::Impl::load_dspark(const std::string& package_dir) {
     const auto lm8 = dir / "lm_head_8.xclbin";
     if (npu && std::filesystem::exists(lm8, ec))
         next->lm8 = std::make_unique<output_head>(*npu, lm8.string(), lm_head.base, final_norm.data());
-    const char* verify_env = std::getenv("FLM_DSPARK_VERIFY");
-    const bool disable_v8 = verify_env && std::strcmp(verify_env, "1") == 0;
-    const bool require_v8 = verify_env && std::strcmp(verify_env, "8") == 0;
     ec.clear();
     const auto kernel = dir / "verify.xclbin";
-    const bool compat = next->lm8 && decode_npu && desc.intermediate_size == kProjectionIntermediate &&
-        desc.DH == kHeadDim && desc.num_heads == kKVHeads * kGroupHeads && desc.num_kv_heads == kKVHeads &&
-        desc.conv_kernel == kConvTaps;
+    const bool compat = next->lm8 && decode_npu && dims_compat;
     if (!disable_v8 && compat && std::filesystem::exists(kernel, ec)) {
         next->verify = std::make_unique<block_verifier>(*npu, kernel.string());
         header_print("FLM", "lfm3 DSpark: 8-row NPU verify overlay");
@@ -628,7 +641,8 @@ buffer<bf16> lfm3_npu::Impl::run_lm_head_8(const buffer<bf16>& hidden, bool on_n
 }
 
 bool lfm3_npu::Impl::can_verify_block() const {
-    return spec && spec->verify && static_cast<uint32_t>(ctx + kBlockSize) <= MAX_L && ctx + kBlockSize <= kMaxContext;
+    return spec && (spec->verify || spec->aie2_verify) &&
+           static_cast<uint32_t>(ctx + kBlockSize) <= MAX_L && ctx + kBlockSize <= kMaxContext;
 }
 
 struct lfm3_dspark::verify_workspace {
@@ -638,6 +652,9 @@ struct lfm3_dspark::verify_workspace {
     std::array<std::array<float, static_cast<size_t>(n) * half>, 2> cos_tab, sin_tab;
     std::array<bool, 2> rope_ready{};
     std::vector<float> attn_scores; ///< Reused per-thread attention score scratch when span > 264.
+    std::vector<uint16_t> ffn_gate; ///< Reused AIE2 verify FFN gate scratch [n * kProjectionIntermediate].
+    std::vector<uint16_t> ffn_up;   ///< Reused AIE2 verify FFN up scratch [n * kProjectionIntermediate].
+    std::vector<bf16> host_logits;  ///< Reused AIE2 verify LM-head output [n * kVocab].
 };
 
 void lfm3_npu::Impl::verify_embeddings(const int* ids, int rows, uint16_t* x) const {
@@ -645,20 +662,61 @@ void lfm3_npu::Impl::verify_embeddings(const int* ids, int rows, uint16_t* x) co
         const int id = ids[std::min(t, rows - 1)];
         if (id < 0 || static_cast<uint32_t>(id) >= desc.vocab_size)
             throw std::runtime_error("lfm3 verify: token id out of range");
-        std::memcpy(x + static_cast<size_t>(t) * kHidden,
-                    lfm3_cpu::u16p(embedding.w.data()) + static_cast<size_t>(id) * kHidden,
-                    static_cast<size_t>(kHidden) * sizeof(uint16_t));
+        if (this->aie2) {
+            this->_aie2_copy_embed_row(id, x + static_cast<size_t>(t) * kHidden);
+        } else {
+            std::memcpy(x + static_cast<size_t>(t) * kHidden,
+                        lfm3_cpu::u16p(embedding.w.data()) + static_cast<size_t>(id) * kHidden,
+                        static_cast<size_t>(kHidden) * sizeof(uint16_t));
+        }
     }
 }
 
 void lfm3_npu::Impl::verify_target_layer(uint32_t li, uint16_t* x, verify_workspace& work) {
     using namespace lfm3_cpu;
     constexpr int n = verify_workspace::n, qkv = verify_workspace::qkv, half = verify_workspace::half;
-    auto& overlay = *spec->verify;
     auto& w = layers[li];
     for (int t = 0; t < n; ++t)
         rms_norm_avx(work.normed.data() + static_cast<size_t>(t) * kHidden,
                      x + static_cast<size_t>(t) * kHidden, u16p(w.operator_norm.data()), kHidden, desc.eps);
+    if (spec->aie2_verify) {
+        if (w.is_attn()) {
+            matmul(work.band.data(), qkv, w.q_proj, work.normed.data(), kHidden, n);
+            matmul(work.band.data() + kHidden, qkv, w.k_proj, work.normed.data(), kHidden, n);
+            matmul(work.band.data() + kHidden + kKVWidth, qkv, w.v_proj, work.normed.data(), kHidden, n);
+            const int kind_idx = w.kind == lfm3_block_kind::sliding_attention ? 1 : 0;
+            if (!work.rope_ready[kind_idx]) {
+                for (int t = 0; t < n; ++t)
+                    desc.rope_cos_sin(w.kind, ctx + t,
+                        work.cos_tab[kind_idx].data() + static_cast<size_t>(t) * half,
+                        work.sin_tab[kind_idx].data() + static_cast<size_t>(t) * half);
+                work.rope_ready[kind_idx] = true;
+            }
+            attention_l8_avx(desc, u16p(kv_cache[li].data()), MAX_L, work.band.data(), work.normed.data(),
+                u16p(w.gate_proj.data()), u16p(w.q_norm.data()), u16p(w.k_norm.data()),
+                work.cos_tab[kind_idx].data(), work.sin_tab[kind_idx].data(), ctx,
+                kind_idx ? static_cast<int>(desc.sliding_window) : 0, work.mixed.data(), work.attn_scores);
+            matmul(work.band.data(), kHidden, w.o_proj, work.mixed.data(), kHidden, n);
+        } else {
+            matmul(work.band.data(), 3 * kHidden, w.conv_in, work.normed.data(), kHidden, n);
+            const size_t ci = static_cast<size_t>(conv_index[li]);
+            conv_l8_avx(work.band.data(), u16p(conv_hist[ci].data()), w.conv_taps_kd.data(),
+                        work.mixed.data(), spec->conv_candidate.data() + ci * n * kHidden);
+            matmul(work.band.data(), kHidden, w.conv_out, work.mixed.data(), kHidden, n);
+        }
+        post_norm_residual_avx(work.band.data(), u16p(w.post_operator_norm.data()), x,
+                               u16p(w.ffn_norm.data()), work.normed.data(), desc.eps);
+        const size_t ffn_need = static_cast<size_t>(n) * kProjectionIntermediate;
+        if (work.ffn_gate.size() < ffn_need) work.ffn_gate.resize(ffn_need);
+        if (work.ffn_up.size() < ffn_need) work.ffn_up.resize(ffn_need);
+        matmul(work.ffn_gate.data(), kProjectionIntermediate, w.w1, work.normed.data(), kHidden, n);
+        matmul(work.ffn_up.data(), kProjectionIntermediate, w.w3, work.normed.data(), kHidden, n);
+        flm::q4nx::swiglu_bf16(work.ffn_gate.data(), work.ffn_gate.data(), work.ffn_up.data(), ffn_need);
+        matmul(work.mixed.data(), kHidden, w.w2, work.ffn_gate.data(), kProjectionIntermediate, n);
+        post_norm_residual_avx(work.mixed.data(), u16p(w.post_ffn_norm.data()), x, nullptr, nullptr, desc.eps);
+        return;
+    }
+    auto& overlay = *spec->verify;
     if (w.is_attn()) {
         overlay.run(w.proj, desc.q_off(), kHidden, qkv, work.normed.data(), work.band.data());
         const int kind_idx = w.kind == lfm3_block_kind::sliding_attention ? 1 : 0;
@@ -716,7 +774,8 @@ buffer<bf16> lfm3_npu::Impl::verify_target_block(const int* ids, int rows) {
     buffer<bf16> hidden(static_cast<size_t>(kBlockSize) * kHidden);
     try {
         verify_target_hidden(ids, rows, lfm3_cpu::u16p(hidden.data()));
-        return spec->lm8->run(hidden.data());
+        if (spec->lm8) return spec->lm8->run(hidden.data());
+        return run_lm_head_8(hidden, /*on_npu=*/false);
     } catch (...) {
         finish_verify_target(0);
         throw;
@@ -907,7 +966,8 @@ std::vector<int> lfm3_npu::Impl::speculate(int anchor, int max_tokens, std::span
             }
         }
         if (measure) extended = clock::now();
-        count = spec->draft.draft(anchor, lfm3_cpu::u16p(embedding.w.data()), std::min(spec->max_draft, limit - 1),
+        const uint16_t* embed_table = this->aie2 ? this->_aie2_embed_table() : lfm3_cpu::u16p(embedding.w.data());
+        count = spec->draft.draft(anchor, embed_table, std::min(spec->max_draft, limit - 1),
                                  spec->min_confidence, proposed.data());
     }
     const auto drafted = measure ? clock::now() : clock::time_point{};
@@ -930,17 +990,40 @@ std::vector<int> lfm3_npu::Impl::speculate(int anchor, int max_tokens, std::span
         alignas(64) std::array<bf16, static_cast<size_t>(kBlockSize) * kHidden> hidden;
         try {
             verify_target_hidden(inputs.data(), count + 1, lfm3_cpu::u16p(hidden.data()));
-            if (choose) {
-                bf16* logits = spec->lm8->run_unpacked(hidden.data(), count + 1);
-                for (int i = 0; i <= count; ++i) {
-                    buffer<bf16> row(logits + static_cast<size_t>(i) * desc.vocab_size, desc.vocab_size);
-                    if (!accept(i, choose(i, row))) break;
+            if (spec->lm8) {
+                if (choose) {
+                    bf16* logits = spec->lm8->run_unpacked(hidden.data(), count + 1);
+                    for (int i = 0; i <= count; ++i) {
+                        buffer<bf16> row(logits + static_cast<size_t>(i) * desc.vocab_size, desc.vocab_size);
+                        if (!accept(i, choose(i, row))) break;
+                    }
+                } else {
+                    std::array<int, kBlockSize> greedy_ids;
+                    spec->lm8->argmax(hidden.data(), count + 1, greedy_ids);
+                    for (int i = 0; i <= count; ++i)
+                        if (!accept(i, greedy_ids[i])) break;
                 }
             } else {
-                std::array<int, kBlockSize> greedy_ids;
-                spec->lm8->argmax(hidden.data(), count + 1, greedy_ids);
-                for (int i = 0; i <= count; ++i)
-                    if (!accept(i, greedy_ids[i])) break;
+                const int rows = count + 1;
+                auto& work = *spec->workspace;
+                for (int i = 0; i < rows; ++i) {
+                    rms_norm_avx(work.normed.data() + static_cast<size_t>(i) * kHidden,
+                                 lfm3_cpu::u16p(hidden.data()) + static_cast<size_t>(i) * kHidden,
+                                 lfm3_cpu::u16p(final_norm.data()), kHidden, desc.eps);
+                }
+                const size_t logits_need = static_cast<size_t>(rows) * kVocab;
+                if (work.host_logits.size() < logits_need) work.host_logits.resize(logits_need);
+                lfm3_cpu::matmul(lfm3_cpu::u16p(work.host_logits.data()), kVocab, lm_head,
+                                 work.normed.data(), kHidden, rows);
+                for (int i = 0; i < rows; ++i) {
+                    bf16* row_ptr = work.host_logits.data() + static_cast<size_t>(i) * desc.vocab_size;
+                    if (choose) {
+                        buffer<bf16> row(row_ptr, desc.vocab_size);
+                        if (!accept(i, choose(i, row))) break;
+                    } else {
+                        if (!accept(i, greedy(row_ptr))) break;
+                    }
+                }
             }
         } catch (...) {
             finish_verify_target(0);
@@ -963,7 +1046,7 @@ std::vector<int> lfm3_npu::Impl::speculate(int anchor, int max_tokens, std::span
 }
 
 void lfm3_npu::load_dspark(const std::string& package_dir) { _impl->load_dspark(package_dir); }
-bool lfm3_npu::supports_speculation() const { return _impl->spec && _impl->spec->verify; }
+bool lfm3_npu::supports_speculation() const { return _impl->spec && (_impl->spec->verify || _impl->spec->aie2_verify); }
 uint64_t lfm3_npu::last_speculation_prime_us() const { return _impl->spec ? _impl->spec->last_prime_us : 0; }
 std::vector<int> lfm3_npu::speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
                                      const std::function<int(int, buffer<bf16>&)>& choose) {
