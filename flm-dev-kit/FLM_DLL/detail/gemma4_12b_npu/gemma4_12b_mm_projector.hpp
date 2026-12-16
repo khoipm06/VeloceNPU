@@ -38,6 +38,10 @@
 #include "avx512_util.hpp"
 #include "utils/utils.hpp"
 
+namespace flm::gemma4_12b_aie2 {
+class Aie2Bridge;
+}
+
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -198,7 +202,10 @@ inline void add_factorized_pos_embedding(bf16* rows_inout, const int* pos_ids,
 ///        runs on the array, plain host memory otherwise.
 inline buffer<bf16> gemma4_12b_mm_proj_alloc(npu_app_manager* mgr, size_t n) {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    return mgr->create_bo_buffer<bf16>(n);
+    if (mgr != nullptr) {
+        return mgr->create_bo_buffer<bf16>(n);
+    }
+    return buffer<bf16>(n);
 #else
     (void)mgr;
     return buffer<bf16>(n);
@@ -210,7 +217,7 @@ inline buffer<bf16> gemma4_12b_mm_proj_alloc(npu_app_manager* mgr, size_t n) {
 ///       called unconditionally.
 inline void gemma4_12b_mm_proj_push(buffer<bf16>& b) {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    b.sync_to_device();
+    if (b.has_bo()) b.sync_to_device();
 #else
     (void)b;
 #endif
@@ -219,7 +226,7 @@ inline void gemma4_12b_mm_proj_push(buffer<bf16>& b) {
 /// \brief Pull device writes back to the host; a no-op when the buffers are host memory.
 inline void gemma4_12b_mm_proj_pull(buffer<bf16>& b) {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    b.sync_from_device();
+    if (b.has_bo()) b.sync_from_device();
 #else
     (void)b;
 #endif
@@ -295,7 +302,8 @@ public:
     /// \param npu     used only when the projector is compiled for the array; ignored on
     ///                the host backend, so a text only or device-less session pays nothing
     /// \param config  the model config, for gemma4_12b_mm_dims and for the weights path
-    gemma4_12b_mm_projector(npu_xclbin_manager* npu, LM_Config& config);
+    gemma4_12b_mm_projector(npu_xclbin_manager* npu, LM_Config& config,
+                            flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge = nullptr);
     ~gemma4_12b_mm_projector();
 
     /// \brief Read the projector weights out of an already opened checkpoint.
@@ -344,6 +352,7 @@ private:
 
     //!< null on the host backend; the projector's xclbin on the array backend
     npu_app_manager* _mm_app_manager = nullptr;
+    flm::gemma4_12b_aie2::Aie2Bridge* _aie2_bridge = nullptr;
 
     bool _loaded     = false;
     bool _has_vision = false;

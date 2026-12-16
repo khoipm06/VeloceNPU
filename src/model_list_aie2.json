@@ -19,6 +19,7 @@
             "r2t2:1.7b",
             "gemma3:1b",
             "gemma3:4b",
+            "gemma4-it:12b",
             "medgemma:4b",
             "medgemma1.5:4b",
             "translategemma:4b",

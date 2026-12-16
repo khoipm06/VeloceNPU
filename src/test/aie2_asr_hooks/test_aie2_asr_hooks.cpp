@@ -14,6 +14,7 @@
 #include "minicpm_v_4_7_q80_npu_aie2.hpp"
 #include "d1o_npu_aie2.hpp"
 #include "d3_npu_aie2.hpp"
+#include "gemma4_12b_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1200,6 +1201,112 @@ void test_d3_q4k_and_vision_unpack_scalar() {
     }
 }
 
+void test_gemma4_12b_q40_q80_and_softcap_scalar() {
+    using namespace flm::gemma4_12b_aie2;
+    constexpr int K = 512;
+    constexpr int bpr = K / kQ40Cols;
+
+    // 1. Q4_0 16x256 body layout (vblocks=2): verify submatrix dequant across block & nibble boundaries.
+    constexpr int N4 = 64;
+    std::vector<uint8_t> w_q40(static_cast<size_t>((N4 / kQ40Rows) * bpr) * kQ40BlockBytes, 0);
+    std::vector<float> ref_q40(static_cast<size_t>(N4) * K, 0.0f);
+    for (int rb = 0; rb < N4 / kQ40Rows; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            uint8_t* blk = w_q40.data() + q40_block_offset(rb, cb, bpr);
+            auto* sc = reinterpret_cast<uint16_t*>(blk);
+            uint8_t* qs = blk + kQ40ScaleBytes;
+            for (int g = 0; g < kQ40Groups; ++g) {
+                for (int r = 0; r < kQ40Rows; ++r) {
+                    sc[g * kQ40Rows + r] = scalar_f32_to_bf16(0.0625f * static_cast<float>((rb + cb + g + r) % 7 + 1));
+                }
+            }
+            for (int c = 0; c < kQ40Cols; ++c) {
+                const int g = c >> 5;
+                for (int rr = 0; rr < kQ40Rows / 2; ++rr) {
+                    const int lo = ((rb * 3 + cb * 5 + c + rr * 2) % 15) - 7;
+                    const int hi = ((rb * 7 + cb * 2 + c + rr * 2 + 1) % 15) - 7;
+                    qs[static_cast<size_t>(c) * (kQ40Rows / 2) + rr] =
+                        static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+                    ref_q40[static_cast<size_t>(rb * kQ40Rows + 2 * rr) * K + cb * kQ40Cols + c] =
+                        static_cast<float>(lo) * scalar_bf16_to_f32(sc[g * kQ40Rows + 2 * rr]);
+                    ref_q40[static_cast<size_t>(rb * kQ40Rows + 2 * rr + 1) * K + cb * kQ40Cols + c] =
+                        static_cast<float>(hi) * scalar_bf16_to_f32(sc[g * kQ40Rows + 2 * rr + 1]);
+                }
+            }
+        }
+    }
+    constexpr int n0 = 13, k0 = 244, nv = 35, kv = 40, stride = 64;
+    std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xCAFEU);
+    dequant_q40_16x256_submatrix_bf16(w_q40.data(), K, dst.data(), stride, n0, k0, nv, kv);
+    bool q40_ok = true;
+    for (int r = 0; r < nv && q40_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] !=
+                scalar_f32_to_bf16(ref_q40[static_cast<size_t>(n0 + r) * K + (k0 + c)])) {
+                q40_ok = false;
+                break;
+            }
+        }
+        for (int c = kv; c < stride; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != 0xCAFEU) {
+                q40_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(q40_ok, "flm::gemma4_12b_aie2::dequant_q40_16x256_submatrix_bf16 parity");
+
+    // 2. Q8_0 16x256 lm_head layout (vblocks=4, 2 streams): verify both stream halves & group wrap.
+    constexpr int N8 = 128;
+    std::vector<uint8_t> w_q80(static_cast<size_t>((N8 / kQ80Rows) * bpr) * kQ80BlockBytes, 0);
+    std::vector<float> ref_q80(static_cast<size_t>(N8) * K, 0.0f);
+    for (int rb = 0; rb < N8 / kQ80Rows; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            uint8_t* blk = w_q80.data() + q80_lm_head_block_offset(rb, cb, bpr);
+            auto* sc = reinterpret_cast<uint16_t*>(blk);
+            auto* qs = reinterpret_cast<int8_t*>(blk + kQ80ScaleBytes);
+            for (int g = 0; g < kQ80Groups; ++g) {
+                for (int r = 0; r < kQ80Rows; ++r) {
+                    sc[g * kQ80Rows + r] = scalar_f32_to_bf16(0.03125f * static_cast<float>((rb + cb + g + r) % 9 + 1));
+                }
+            }
+            for (int c = 0; c < kQ80Cols; ++c) {
+                const int g = c >> 5;
+                for (int r = 0; r < kQ80Rows; ++r) {
+                    const int8_t q = static_cast<int8_t>(((rb * 11 + cb * 17 + c * 3 + r * 5) % 241) - 120);
+                    qs[static_cast<size_t>(c) * kQ80Rows + r] = q;
+                    ref_q80[static_cast<size_t>(rb * kQ80Rows + r) * K + cb * kQ80Cols + c] =
+                        static_cast<float>(q) * scalar_bf16_to_f32(sc[g * kQ80Rows + r]);
+                }
+            }
+        }
+    }
+    std::fill(dst.begin(), dst.end(), 0xBEEFU);
+    dequant_q80_16x256_submatrix_bf16(w_q80.data(), K, dst.data(), stride, /*n0=*/45, k0, nv, kv);
+    bool q80_ok = true;
+    for (int r = 0; r < nv && q80_ok; ++r) {
+        for (int c = 0; c < kv; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] !=
+                scalar_f32_to_bf16(ref_q80[static_cast<size_t>(45 + r) * K + (k0 + c)])) {
+                q80_ok = false;
+                break;
+            }
+        }
+        for (int c = kv; c < stride; ++c) {
+            if (dst[static_cast<size_t>(r) * stride + c] != 0xBEEFU) {
+                q80_ok = false;
+                break;
+            }
+        }
+    }
+    check_true(q80_ok, "flm::gemma4_12b_aie2::dequant_q80_16x256_submatrix_bf16 parity");
+
+    // 3. Logit softcapping: disabled when cap <= 0, bounded by +-cap when cap > 0.
+    check_true(apply_logit_softcap(42.5f, 0.0f) == 42.5f, "gemma4_12b_aie2 softcap disabled");
+    const float capped = apply_logit_softcap(30.0f, 30.0f);
+    check_true(std::fabs(capped - 30.0f * std::tanh(1.0f)) < 1e-5f, "gemma4_12b_aie2 softcap exact");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1265,6 +1372,7 @@ int main() {
     test_qwen3_5vl_dequant_and_vision_unpack_scalar();
     test_d1o_bfp16_and_exact_split_scalar();
     test_d3_q4k_and_vision_unpack_scalar();
+    test_gemma4_12b_q40_q80_and_softcap_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

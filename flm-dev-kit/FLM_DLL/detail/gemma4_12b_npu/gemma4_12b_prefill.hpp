@@ -8,6 +8,7 @@
 #include "gemma4_12b_npu_sequence.hpp"
 #include "gemma4_12b_npu_def.hpp"
 #include "gemma4_12b_prefill_xref.hpp"
+#include "gemma4_12b_npu_aie2.hpp"
 #include "avx512_util.hpp"
 #include "cpu_functions.hpp"
 
@@ -499,7 +500,10 @@ struct gemma4_12b_mm_run {
 ///        device BO when a stage runs on the NPU, plain host memory otherwise.
 inline buffer<bf16> gemma4_12b_scratch_alloc(npu_app_manager* mgr, size_t n) {
 #if GEMMA4_12B_SCRATCH_ON_DEVICE
-    return mgr->create_bo_buffer<bf16>(n);
+    if (mgr != nullptr) {
+        return mgr->create_bo_buffer<bf16>(n);
+    }
+    return buffer<bf16>(n);
 #else
     (void)mgr;
     return buffer<bf16>(n);
@@ -511,7 +515,7 @@ inline buffer<bf16> gemma4_12b_scratch_alloc(npu_app_manager* mgr, size_t n) {
 ///        called unconditionally.
 inline void gemma4_12b_scratch_push(buffer<bf16>& b) {
 #if GEMMA4_12B_SCRATCH_ON_DEVICE
-    b.sync_to_device();
+    if (b.has_bo()) b.sync_to_device();
 #else
     (void)b;
 #endif
@@ -536,7 +540,7 @@ inline void gemma4_12b_scratch_push(buffer<bf16>& b) {
 ///       cannot just be called unconditionally: PREFILL_MM=cpu allocates plain host memory.
 inline void gemma4_12b_scratch_pull(buffer<bf16>& b) {
 #if GEMMA4_12B_SCRATCH_ON_DEVICE
-    b.sync_from_device();
+    if (b.has_bo()) b.sync_from_device();
 #else
     (void)b;
 #endif
@@ -812,6 +816,7 @@ struct gemma4_12b_mm_attn_block {
     //!< runs on either bitstream -- but it must not be null, and PREFILL_MM=cpu leaves
     //!< mm_app_manager null while the attention still needs real bos.
     npu_app_manager*              bo_manager = nullptr;
+    flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge = nullptr;
     gemma4_12b_mm_common_buffers* common  = nullptr;  //!< x, shared with the mlp block
     gemma4_12b_layer_type_t       layer_type = gemma4_12b_swa_layer;
 
@@ -959,11 +964,13 @@ struct gemma4_12b_mm_attn_block {
         this->bufs.init(_DQ, _DK, _DV, is_global ? 0 : (int)SLIDING_LENGTH);
 
 #if GEMMA4_12B_MM_ON_NPU
-        this->q_proj = mm_app_manager->create_app();
-        this->k_proj = mm_app_manager->create_app();
-        this->o_proj = mm_app_manager->create_app();
-        if (has_v_proj) {
-            this->v_proj = mm_app_manager->create_app();
+        if (mm_app_manager != nullptr) {
+            this->q_proj = mm_app_manager->create_app();
+            this->k_proj = mm_app_manager->create_app();
+            this->o_proj = mm_app_manager->create_app();
+            if (has_v_proj) {
+                this->v_proj = mm_app_manager->create_app();
+            }
         }
         // the control sequences are generated for a row count, which is only known once
         // a prompt arrives; see reserve()
@@ -998,7 +1005,7 @@ struct gemma4_12b_mm_attn_block {
         const bool reallocated = this->bufs.reserve(bo_manager, L_padded);
 
 #if GEMMA4_12B_MM_ON_NPU
-        if (L_padded != L_seq) {
+        if (mm_app_manager != nullptr && L_padded != L_seq) {
             gemma4_12b_layer_weight_def& w = desc->weight_desc(layer_type);
             const int no_act = gemma4_12b_npu_sequence::DEQUANT_MM_ACT_NONE;
 
@@ -1028,6 +1035,11 @@ struct gemma4_12b_mm_attn_block {
                                 buffer<bf16>& y, buffer<bf16>& x,
                                 buffer<u8>& weights, size_t w_offset,
                                 int L, int K, int N) {
+        if (aie2_bridge != nullptr) {
+            (void)app; (void)name;
+            aie2_bridge->q40_gemm(y.data(), weights.data() + w_offset, x.data(), L, K, N);
+            return gemma4_12b_mm_run{};
+        }
 #if GEMMA4_12B_MM_ON_NPU
         (void)w_offset; (void)L; (void)K; (void)N; //!< all three are baked into the sequence
         gemma4_12b_mm_run h;
@@ -1481,6 +1493,7 @@ struct gemma4_12b_mm_attn_block {
     ///         output on the *device*; the host mapping is stale
     bool _attend_global_npu(const gemma4_12b_prefill_mm_shape& shape, buffer<bf16>& cache) {
 #if GEMMA4_12B_ATTN_GLOBAL_ON_NPU
+        if (this->attn_app_manager == nullptr) return false;
         const size_t kv_elems = cache.size();
         //!< the real row capacity of the cache, i.e. MAX_L, and deliberately not
         //!< shape.L_padded: the overlay's testbench passes its own padded length there
@@ -1609,6 +1622,7 @@ struct gemma4_12b_mm_attn_block {
     gemma4_12b_attn_run _attend_sliding_npu_start(const gemma4_12b_prefill_mm_shape& shape,
                                                   int win_begin, int win_len) {
 #if GEMMA4_12B_ATTN_SWA_ON_NPU
+        if (this->attn_app_manager == nullptr) return gemma4_12b_attn_run{};
         const int sliding = (int)SLIDING_LENGTH;
         //!< min(L_begin, sliding - 1) -- it stops growing once the window has filled, which
         //!< is what keeps the kv stream bounded no matter how long the prompt gets
@@ -1775,6 +1789,8 @@ struct gemma4_12b_mm_mlp_block {
     //!< same scratch and the largest tensors of the graph exist once
     gemma4_12b_mm_common_buffers* common  = nullptr;
     gemma4_12b_layer_type_t       layer_type = gemma4_12b_swa_layer;
+    npu_app_manager*              mm_app_manager = nullptr;
+    flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge = nullptr;
 
     int _INTERMEDIATE_SIZE = 0;
     int L_seq = 0;  //!< rows the projection sequences are generated for
@@ -1803,12 +1819,15 @@ struct gemma4_12b_mm_mlp_block {
         this->seq_gen    = seq_gen;
         this->common     = common;
         this->layer_type = layer_type;
+        this->mm_app_manager = mm_app_manager;
         this->_INTERMEDIATE_SIZE = (int)desc->intermediate_size;
 
 #if GEMMA4_12B_MM_ON_NPU
-        this->up_proj   = mm_app_manager->create_app();
-        this->gate_proj = mm_app_manager->create_app();
-        this->down_proj = mm_app_manager->create_app();
+        if (mm_app_manager != nullptr) {
+            this->up_proj   = mm_app_manager->create_app();
+            this->gate_proj = mm_app_manager->create_app();
+            this->down_proj = mm_app_manager->create_app();
+        }
         // the control sequences are generated for a row count, which is only known once
         // a prompt arrives; see reserve()
 #else
@@ -1823,25 +1842,27 @@ struct gemma4_12b_mm_mlp_block {
         if (L_padded == L_seq) return;
 
 #if GEMMA4_12B_MM_ON_NPU
-        gemma4_12b_layer_weight_def& w = desc->weight_desc(layer_type);
-        const int no_act = gemma4_12b_npu_sequence::DEQUANT_MM_ACT_NONE;
+        if (mm_app_manager != nullptr) {
+            gemma4_12b_layer_weight_def& w = desc->weight_desc(layer_type);
+            const int no_act = gemma4_12b_npu_sequence::DEQUANT_MM_ACT_NONE;
 
-        // One weight region, two runs: up and gate are stored as alternating
-        // UP_GATE_OUTDIM_REORDER row slabs, and the activation RTP reaches every core of
-        // the array, so the only way to GeLU the gate slabs alone is to run them alone.
-        // Both scatter into the same [L, 2 * IS] buffer, de-interleaved as [ up | gate ],
-        // which leaves cpu_func::_glu_mul with nothing but the multiply.
-        seq_gen->gen_dequant_mm_512(this->up_proj.seq(), L_padded, desc->D, _INTERMEDIATE_SIZE * 2,
-                                    w.ffn_up.offset, 0, no_act,
-                                    gemma4_12b_desc::UP_GATE_OUTDIM_REORDER,
-                                    gemma4_12b_npu_sequence::UP_MATRIX);
-        seq_gen->gen_dequant_mm_512(this->gate_proj.seq(), L_padded, desc->D, _INTERMEDIATE_SIZE * 2,
-                                    w.ffn_up.offset, 0,
-                                    gemma4_12b_npu_sequence::DEQUANT_MM_ACT_GELU,
-                                    gemma4_12b_desc::UP_GATE_OUTDIM_REORDER,
-                                    gemma4_12b_npu_sequence::GATE_MATRIX);
-        seq_gen->gen_dequant_mm_512(this->down_proj.seq(), L_padded, _INTERMEDIATE_SIZE, desc->D,
-                                    w.ffn_down.offset, 0, no_act);
+            // One weight region, two runs: up and gate are stored as alternating
+            // UP_GATE_OUTDIM_REORDER row slabs, and the activation RTP reaches every core of
+            // the array, so the only way to GeLU the gate slabs alone is to run them alone.
+            // Both scatter into the same [L, 2 * IS] buffer, de-interleaved as [ up | gate ],
+            // which leaves cpu_func::_glu_mul with nothing but the multiply.
+            seq_gen->gen_dequant_mm_512(this->up_proj.seq(), L_padded, desc->D, _INTERMEDIATE_SIZE * 2,
+                                        w.ffn_up.offset, 0, no_act,
+                                        gemma4_12b_desc::UP_GATE_OUTDIM_REORDER,
+                                        gemma4_12b_npu_sequence::UP_MATRIX);
+            seq_gen->gen_dequant_mm_512(this->gate_proj.seq(), L_padded, desc->D, _INTERMEDIATE_SIZE * 2,
+                                        w.ffn_up.offset, 0,
+                                        gemma4_12b_npu_sequence::DEQUANT_MM_ACT_GELU,
+                                        gemma4_12b_desc::UP_GATE_OUTDIM_REORDER,
+                                        gemma4_12b_npu_sequence::GATE_MATRIX);
+            seq_gen->gen_dequant_mm_512(this->down_proj.seq(), L_padded, _INTERMEDIATE_SIZE, desc->D,
+                                        w.ffn_down.offset, 0, no_act);
+        }
 #endif
         L_seq = L_padded;
     }
@@ -1851,6 +1872,19 @@ struct gemma4_12b_mm_mlp_block {
     void forward(const gemma4_12b_prefill_mm_shape& shape, buffer<u8>& proj_weights) {
         PREFILL_PROF_INIT();
         gemma4_12b_layer_weight_def& w = desc->weight_desc(layer_type);
+
+        if (aie2_bridge != nullptr) {
+            aie2_bridge->q40_gemm(common->upgate.data(), proj_weights.data() + w.ffn_up.offset,
+                                  common->x.data(), shape.L, (int)desc->D, _INTERMEDIATE_SIZE * 2);
+            PREFILL_PROF_TICK("mlp:upgate_proj");
+            cpu_func::_gelu_glu(common->hid.data(), common->upgate.data(), shape.L,
+                                _INTERMEDIATE_SIZE, gemma4_12b_desc::UP_GATE_OUTDIM_REORDER);
+            PREFILL_PROF_TICK("mlp:glu_mul");
+            aie2_bridge->q40_gemm(common->x.data(), proj_weights.data() + w.ffn_down.offset,
+                                  common->hid.data(), shape.L, _INTERMEDIATE_SIZE, (int)desc->D);
+            PREFILL_PROF_TICK("mlp:down_proj");
+            return;
+        }
 
 #if GEMMA4_12B_MM_ON_NPU
         up_proj(common->upgate, common->x, proj_weights);
@@ -1960,6 +1994,7 @@ struct gemma4_12b_prefill_mm_context {
     //!< A bo belongs to the device rather than to a hw context, so one allocation can be
     //!< bound to runs on either bitstream; this only has to be non null.
     npu_app_manager* bo_manager = nullptr;
+    flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge = nullptr;
 
     //!< the D and intermediate_size wide tensors, which both kinds and both blocks run
     //!< on. The q/k/v/attn scratch is not here: it is kind specific and lives in each
@@ -2003,11 +2038,12 @@ struct gemma4_12b_prefill_mm_context {
     /// \note Nothing here depends on the prompt length: the scratch and the control
     ///       sequences are sized by reserve(), which the first prefill calls once it
     ///       knows how many rows it has.
-    gemma4_12b_prefill_mm_context(npu_xclbin_manager*      npu,
-                                  gemma4_12b_desc*         model_desc,
-                                  gemma4_12b_npu_sequence* seq_gen,
-                                  LM_Config&               config)
-        : desc(model_desc), seq_gen(seq_gen)
+    gemma4_12b_prefill_mm_context(npu_xclbin_manager*               npu,
+                                  gemma4_12b_desc*                  model_desc,
+                                  gemma4_12b_npu_sequence*          seq_gen,
+                                  LM_Config&                        config,
+                                  flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge = nullptr)
+        : desc(model_desc), seq_gen(seq_gen), aie2_bridge(aie2_bridge)
 #ifdef ENABLE_DEBUG
         //!< layer 0 is the first SWA layer, sliding_window_pattern - 1 the first global
         //!< one, and the last layer the one carrying whatever drift the other 47 added
@@ -2015,32 +2051,38 @@ struct gemma4_12b_prefill_mm_context {
                (int)model_desc->num_hidden_layers - 1)
 #endif
     {
+        if (this->aie2_bridge != nullptr) {
+            // AIE2 uses the shared 16-core BF16 GEMM bridge + host attention / vision fix-up.
+            this->image_attn_tried = true;
+            this->bo_manager = nullptr;
+        } else {
 #if GEMMA4_12B_MM_ON_NPU
-        this->mm_app_manager = npu->register_xclbin(
-            utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm.xclbin"));
+            this->mm_app_manager = npu->register_xclbin(
+                utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm.xclbin"));
 #endif
 #if GEMMA4_12B_ATTN_GLOBAL_ON_NPU
-        this->global_attn_app_manager = npu->register_xclbin(
-            utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_global.xclbin"));
+            this->global_attn_app_manager = npu->register_xclbin(
+                utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_global.xclbin"));
 #endif
 #if GEMMA4_12B_ATTN_SWA_ON_NPU
-        this->swa_attn_app_manager = npu->register_xclbin(
-            utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_sliding.xclbin"));
+            this->swa_attn_app_manager = npu->register_xclbin(
+                utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_sliding.xclbin"));
 #endif
 #if GEMMA4_12B_ATTN_GLOBAL_IMAGE_ON_NPU
-        //!< resolved now, registered later: see set_vision_blocks()
-        this->xclbin_mgr        = npu;
-        this->image_attn_xclbin = utils::path_join(config.exec_path, "xclbins",
-                                                   config.model_name, "attn_global_image.xclbin");
+            //!< resolved now, registered later: see set_vision_blocks()
+            this->xclbin_mgr        = npu;
+            this->image_attn_xclbin = utils::path_join(config.exec_path, "xclbins",
+                                                       config.model_name, "attn_global_image.xclbin");
 #endif
 #if !GEMMA4_12B_MM_ON_NPU && !GEMMA4_12B_ATTN_ON_NPU
-        //!< nothing runs on the array, so do not make a decode only session -- or a model
-        //!< shipped without the xclbins -- pay for bitstreams it will never use
-        (void)npu; (void)config;
+            //!< nothing runs on the array, so do not make a decode only session -- or a model
+            //!< shipped without the xclbins -- pay for bitstreams it will never use
+            (void)npu; (void)config;
 #endif
-        this->bo_manager = (mm_app_manager != nullptr)          ? mm_app_manager
-                         : (global_attn_app_manager != nullptr) ? global_attn_app_manager
-                                                                : swa_attn_app_manager;
+            this->bo_manager = (mm_app_manager != nullptr)          ? mm_app_manager
+                             : (global_attn_app_manager != nullptr) ? global_attn_app_manager
+                                                                    : swa_attn_app_manager;
+        }
 
         for (int t = 0; t < gemma4_12b_total_layer_types; t++) {
             const gemma4_12b_layer_type_t type = static_cast<gemma4_12b_layer_type_t>(t);
@@ -2050,7 +2092,9 @@ struct gemma4_12b_prefill_mm_context {
             attn_block(type).build(desc, seq_gen, &common, type,
                                    mm_app_manager, attn_mgr, bo_manager);
             attn_block(type).blocks = &this->vision_blocks;
+            attn_block(type).aie2_bridge = this->aie2_bridge;
             mlp_block(type).build(desc, seq_gen, &common, type, mm_app_manager);
+            mlp_block(type).aie2_bridge = this->aie2_bridge;
         }
 
         DEBUG_BLOCK(1,

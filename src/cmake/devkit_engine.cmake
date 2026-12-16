@@ -196,6 +196,21 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_d3_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
         endif()
         target_sources("${target_name}" PRIVATE ${_d3_extra} ${_d3_dequant})
+    elseif(target_name STREQUAL "gemma4_12b_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
+        file(GLOB _gemma4_12b_extra CONFIGURE_DEPENDS
+            "${_devkit_root}/detail/gemm/*.cpp"
+            "${_devkit_root}/detail/lm_head/*.cpp"
+        )
+        list(APPEND _gemma4_12b_extra "${_devkit_root}/detail/vision_common/norm.cpp")
+        file(GLOB _gemma4_12b_dequant CONFIGURE_DEPENDS "${_devkit_root}/detail/dequant/*.cpp")
+        if(NOT MSVC AND _gemma4_12b_dequant)
+            set_source_files_properties(${_gemma4_12b_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+        target_sources("${target_name}" PRIVATE ${_gemma4_12b_extra} ${_gemma4_12b_dequant})
     endif()
 
     find_package(OpenMP REQUIRED)

@@ -7,6 +7,7 @@
 #include "gemma4_12b_npu_def.hpp"
 #include "gemma4_12b_prefill.hpp"
 #include "gemma4_12b_mm_projector.hpp"
+#include "gemma4_12b_npu_aie2.hpp"
 #include "avx512_util.hpp"
 #include "utils/kv_rows_state.hpp"
 #include "embedding_bf16_mapped.hpp"
@@ -34,6 +35,21 @@ struct gemma4_12b_npu::Impl{
 
     npu_app_manager* layer_app_manager;
     npu_app_manager* lm_head_app_manager;
+
+    bool is_aie2 = false;
+    std::unique_ptr<flm::gemma4_12b_aie2::Aie2Bridge> aie2_bridge;
+
+    // Persistent scratch buffers for AIE2 single-token decode (zero heap alloc per token).
+    std::vector<bf16> aie2_hidden;
+    std::vector<bf16> aie2_norm;
+    std::vector<bf16> aie2_q;
+    std::vector<bf16> aie2_k;
+    std::vector<bf16> aie2_v;
+    std::vector<bf16> aie2_attn;
+    std::vector<bf16> aie2_upgate;
+    std::vector<bf16> aie2_hid;
+    std::vector<float> aie2_scores;
+    std::vector<float> aie2_acc;
 
     npu_app global_layer;
     npu_app swa_layer;
@@ -121,6 +137,8 @@ struct gemma4_12b_npu::Impl{
 
     /// @brief decode one token
     buffer<bf16> forward(int ids);
+    buffer<bf16> _forward_aie2(int ids);
+    void _compute_lm_head_aie2();
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids, void* payload = nullptr);
 #ifndef MVPREFILL

@@ -52,6 +52,7 @@ target_include_directories(test_aie2_asr_hooks PRIVATE
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/minicpm_v_4_7_q80_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/d1o_npu"
     "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/d3_npu"
+    "${REPO_ROOT}/flm-dev-kit/FLM_DLL/detail/gemma4_12b_npu"
 )
 target_compile_definitions(test_aie2_asr_hooks PRIVATE
     FLM_GEMMA_AIE2_HELPERS_ONLY=1
@@ -66,6 +67,7 @@ target_compile_definitions(test_aie2_asr_hooks PRIVATE
     FLM_MINICPM_V_Q80_AIE2_HELPERS_ONLY=1
     FLM_D1O_AIE2_HELPERS_ONLY=1
     FLM_D3_AIE2_HELPERS_ONLY=1
+    FLM_GEMMA4_12B_AIE2_HELPERS_ONLY=1
     FLM_AVX512_HELPER_EXE="$<TARGET_FILE:test_aie2_asr_hooks_avx512>")
 
 enable_testing()

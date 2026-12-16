@@ -7,6 +7,7 @@
 ///      projector takes dimensions rather than a pointer back to the model.
 
 #include "gemma4_12b_mm_projector.hpp"
+#include "gemma4_12b_npu_aie2.hpp"
 #include "gemma4_12b_npu_sequence.hpp"  //!< gen_mm_projector_*, mm_projector_geometry
 
 #include <cstring>
@@ -97,34 +98,37 @@ std::string gemma4_12b_mm_dims::_str() const {
 // ===========================================================================
 //  construction
 // ===========================================================================
-gemma4_12b_mm_projector::gemma4_12b_mm_projector(npu_xclbin_manager* npu, LM_Config& config)
-    : _dims(gemma4_12b_mm_dims::from_config(config)), _config(config) {
+gemma4_12b_mm_projector::gemma4_12b_mm_projector(npu_xclbin_manager* npu, LM_Config& config,
+                                                 flm::gemma4_12b_aie2::Aie2Bridge* aie2_bridge)
+    : _dims(gemma4_12b_mm_dims::from_config(config)), _config(config), _aie2_bridge(aie2_bridge) {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    this->_mm_app_manager = npu->register_xclbin(
-        utils::path_join(config.exec_path, "xclbins", config.model_name, "audio_image_mm.xclbin"));
+    if (this->_aie2_bridge == nullptr) {
+        this->_mm_app_manager = npu->register_xclbin(
+            utils::path_join(config.exec_path, "xclbins", config.model_name, "audio_image_mm.xclbin"));
 
-    // Three apps for three matmul shapes. Creating them costs a control sequence object
-    // each and nothing on the array; the sequences themselves are generated on the first
-    // projection, once the row count is known.
-    this->_patch_dense_app  = this->_mm_app_manager->create_app();
-    this->_vision_proj_app  = this->_mm_app_manager->create_app();
-    this->_audio_proj_app   = this->_mm_app_manager->create_app();
+        // Three apps for three matmul shapes. Creating them costs a control sequence object
+        // each and nothing on the array; the sequences themselves are generated on the first
+        // projection, once the row count is known.
+        this->_patch_dense_app  = this->_mm_app_manager->create_app();
+        this->_vision_proj_app  = this->_mm_app_manager->create_app();
+        this->_audio_proj_app   = this->_mm_app_manager->create_app();
 
-    // The plain half is not a K-parametric engine (see gen_mm_projector_plain), so a
-    // checkpoint with a different audio frame width cannot run on it. Catch that here,
-    // at bring up, rather than as a silently wrong first projection.
-    if (this->_dims.audio_embed_dim != (int)mm_projector_geometry::k_plain) {
-        throw std::runtime_error("mm projector: audio_embed_dim is "
-                                 + std::to_string(this->_dims.audio_embed_dim)
-                                 + ", but the overlay's plain half is built for "
-                                 + std::to_string(mm_projector_geometry::k_plain));
-    }
-    if (this->_dims.patch_dim % (int)mm_projector_geometry::k_bias != 0
-        || this->_dims.mm_embed_dim % (int)mm_projector_geometry::k_bias != 0) {
-        throw std::runtime_error("mm projector: patch_dim / mm_embed_dim must be a whole"
-                                 " number of "
-                                 + std::to_string(mm_projector_geometry::k_bias)
-                                 + " wide k tiles");
+        // The plain half is not a K-parametric engine (see gen_mm_projector_plain), so a
+        // checkpoint with a different audio frame width cannot run on it. Catch that here,
+        // at bring up, rather than as a silently wrong first projection.
+        if (this->_dims.audio_embed_dim != (int)mm_projector_geometry::k_plain) {
+            throw std::runtime_error("mm projector: audio_embed_dim is "
+                                     + std::to_string(this->_dims.audio_embed_dim)
+                                     + ", but the overlay's plain half is built for "
+                                     + std::to_string(mm_projector_geometry::k_plain));
+        }
+        if (this->_dims.patch_dim % (int)mm_projector_geometry::k_bias != 0
+            || this->_dims.mm_embed_dim % (int)mm_projector_geometry::k_bias != 0) {
+            throw std::runtime_error("mm projector: patch_dim / mm_embed_dim must be a whole"
+                                     " number of "
+                                     + std::to_string(mm_projector_geometry::k_bias)
+                                     + " wide k tiles");
+        }
     }
 #else
     //!< nothing runs on the array, so a text only session -- or a build with no device --
@@ -303,7 +307,7 @@ size_t gemma4_12b_mm_projector::_padded_rows(size_t rows) {
 }
 
 void gemma4_12b_mm_projector::_reserve_vision(size_t rows) {
-    const size_t M = _padded_rows(rows);
+    const size_t M = (this->_aie2_bridge != nullptr) ? rows : _padded_rows(rows);
     if (M <= this->_v_rows) return;
 
     const size_t K    = (size_t)this->_dims.patch_dim;
@@ -317,11 +321,13 @@ void gemma4_12b_mm_projector::_reserve_vision(size_t rows) {
     gemma4_12b_mm_proj_push(this->_v_wide);
     gemma4_12b_mm_proj_push(this->_v_narrow);
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    //!< the array cannot write into the caller's std::vector, so the last projection lands
-    //!< here and is copied out; on the host backend it writes `out` directly
-    this->_v_out = gemma4_12b_mm_proj_alloc(this->_mm_app_manager, M * Dout);
-    this->_v_out.memset((bf16)0.0f);
-    gemma4_12b_mm_proj_push(this->_v_out);
+    if (this->_aie2_bridge == nullptr) {
+        //!< the array cannot write into the caller's std::vector, so the last projection lands
+        //!< here and is copied out; on the host/AIE2 backend it writes `out` directly
+        this->_v_out = gemma4_12b_mm_proj_alloc(this->_mm_app_manager, M * Dout);
+        this->_v_out.memset((bf16)0.0f);
+        gemma4_12b_mm_proj_push(this->_v_out);
+    }
 #else
     (void)Dout;
 #endif
@@ -329,7 +335,7 @@ void gemma4_12b_mm_projector::_reserve_vision(size_t rows) {
 }
 
 void gemma4_12b_mm_projector::_reserve_audio(size_t rows) {
-    const size_t M = _padded_rows(rows);
+    const size_t M = (this->_aie2_bridge != nullptr) ? rows : _padded_rows(rows);
     if (M <= this->_a_rows) return;
 
     const size_t A    = (size_t)this->_dims.audio_embed_dim;
@@ -339,9 +345,11 @@ void gemma4_12b_mm_projector::_reserve_audio(size_t rows) {
     this->_a_frames.memset((bf16)0.0f);
     gemma4_12b_mm_proj_push(this->_a_frames);
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    this->_a_out = gemma4_12b_mm_proj_alloc(this->_mm_app_manager, M * Dout);
-    this->_a_out.memset((bf16)0.0f);
-    gemma4_12b_mm_proj_push(this->_a_out);
+    if (this->_aie2_bridge == nullptr) {
+        this->_a_out = gemma4_12b_mm_proj_alloc(this->_mm_app_manager, M * Dout);
+        this->_a_out.memset((bf16)0.0f);
+        gemma4_12b_mm_proj_push(this->_a_out);
+    }
 #else
     (void)Dout;
 #endif
@@ -402,14 +410,19 @@ void gemma4_12b_mm_projector::project_vision(const bf16* patches, const int* pos
 
     // 2. patch_embd: 6912 -> 3840, with a bias. This single matmul is ~64% of the cost of
     //    an image (6.8 GMAC of 10.6 for a full 280 tile one).
+    if (this->_aie2_bridge != nullptr) {
+        this->_aie2_bridge->dense_bf16_gemm(narrow, wide, this->_patch_dense_weight(),
+                                            this->_patch_dense_bias(), (int)rows, K, D);
+    } else {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    this->_dense_npu(this->_patch_dense_app, this->_patch_seq_rows,
-                     this->_v_narrow, this->_v_wide, this->_patch_dense,
-                     this->_v_rows, K, D, /*bias_half=*/true, /*add_bias=*/true);
+        this->_dense_npu(this->_patch_dense_app, this->_patch_seq_rows,
+                         this->_v_narrow, this->_v_wide, this->_patch_dense,
+                         this->_v_rows, K, D, /*bias_half=*/true, /*add_bias=*/true);
 #else
-    gemma4_12b_mm_cpu::dense(narrow, wide, this->_patch_dense_weight(),
-                             this->_patch_dense_bias(), rows, K, D);
+        gemma4_12b_mm_cpu::dense(narrow, wide, this->_patch_dense_weight(),
+                                 this->_patch_dense_bias(), rows, K, D);
 #endif
+    }
 
     // 3. LayerNorm again, now 3840 wide.
     gemma4_12b_mm_cpu::layer_norm(narrow, narrow,
@@ -432,14 +445,19 @@ void gemma4_12b_mm_projector::project_vision(const bf16* patches, const int* pos
 
     // 7. Into the language space. No bias -- but still the bias half of the overlay, which
     //    is the only one whose K is programmable, and 3840 is 5 tiles of 768.
+    if (this->_aie2_bridge != nullptr) {
+        this->_aie2_bridge->dense_bf16_gemm(out, narrow, this->_vision_proj_w.data(),
+                                            nullptr, (int)rows, D, Dout);
+    } else {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    this->_dense_npu(this->_vision_proj_app, this->_vision_seq_rows,
-                     this->_v_out, this->_v_narrow, this->_vision_proj_w,
-                     this->_v_rows, D, Dout, /*bias_half=*/true, /*add_bias=*/false);
-    std::memcpy(out, this->_v_out.data(), rows * (size_t)Dout * sizeof(bf16));
+        this->_dense_npu(this->_vision_proj_app, this->_vision_seq_rows,
+                         this->_v_out, this->_v_narrow, this->_vision_proj_w,
+                         this->_v_rows, D, Dout, /*bias_half=*/true, /*add_bias=*/false);
+        std::memcpy(out, this->_v_out.data(), rows * (size_t)Dout * sizeof(bf16));
 #else
-    gemma4_12b_mm_cpu::dense(out, narrow, this->_vision_proj_w.data(), nullptr, rows, D, Dout);
+        gemma4_12b_mm_cpu::dense(out, narrow, this->_vision_proj_w.data(), nullptr, rows, D, Dout);
 #endif
+    }
 }
 
 void gemma4_12b_mm_projector::project_audio(const bf16* frames, size_t rows, bf16* out) {
@@ -461,12 +479,17 @@ void gemma4_12b_mm_projector::project_audio(const bf16* frames, size_t rows, bf1
 
     // The plain half of the overlay, whose K tile is compiled in at 640 -- exactly one
     // audio frame, which is why the audio projection needs no K loop at all.
+    if (this->_aie2_bridge != nullptr) {
+        this->_aie2_bridge->dense_bf16_gemm(out, normed, this->_audio_proj_w.data(),
+                                            nullptr, (int)rows, A, Dout);
+    } else {
 #if GEMMA4_12B_MM_PROJ_ON_NPU
-    this->_dense_npu(this->_audio_proj_app, this->_audio_seq_rows,
-                     this->_a_out, this->_a_frames, this->_audio_proj_w,
-                     this->_a_rows, A, Dout, /*bias_half=*/false, /*add_bias=*/false);
-    std::memcpy(out, this->_a_out.data(), rows * (size_t)Dout * sizeof(bf16));
+        this->_dense_npu(this->_audio_proj_app, this->_audio_seq_rows,
+                         this->_a_out, this->_a_frames, this->_audio_proj_w,
+                         this->_a_rows, A, Dout, /*bias_half=*/false, /*add_bias=*/false);
+        std::memcpy(out, this->_a_out.data(), rows * (size_t)Dout * sizeof(bf16));
 #else
-    gemma4_12b_mm_cpu::dense(out, normed, this->_audio_proj_w.data(), nullptr, rows, A, Dout);
+        gemma4_12b_mm_cpu::dense(out, normed, this->_audio_proj_w.data(), nullptr, rows, A, Dout);
 #endif
+    }
 }

@@ -81,45 +81,72 @@ gemma4_12b_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
         throw e;
     }
 
-    gemma4_12b_seq_gen_parameters_t seq_gen_params = {
-        .D = D,
-        .DH = DH,
-        .DQ = DQ,
-        .DK = DK,
-        .DV = DV,
-        .SWA_DH = SWA_DH,
-        .SWA_DQ = SWA_DQ,
-        .SWA_DK = SWA_DK,
-        .SWA_DV = SWA_DV,
-        .INTERMEDIATE_SIZE = INTERMEDIATE_SIZE,
-        .NUM_ATTENTION_HEADS = (int)desc.num_attention_heads,
-        .NUM_KEY_VALUE_HEADS = (int)desc.num_kv_heads,
-        .SWA_NUM_KEY_VALUE_HEADS = (int)desc.swa_num_kv_heads,
-        .SLIDING_WINDOW_SIZE = SLIDING_LENGTH,
-        .VOCAB_SIZE_PADDED = vocab_size_padded,
-    };
+    this->is_aie2 = (npu != nullptr && npu->get_device_gen() == npu_device::device_npu1);
 
-    this->sequence = std::make_unique<gemma4_12b_npu_sequence>(seq_gen_params, MAX_L);
+    if (!this->is_aie2){
+        gemma4_12b_seq_gen_parameters_t seq_gen_params = {
+            .D = D,
+            .DH = DH,
+            .DQ = DQ,
+            .DK = DK,
+            .DV = DV,
+            .SWA_DH = SWA_DH,
+            .SWA_DQ = SWA_DQ,
+            .SWA_DK = SWA_DK,
+            .SWA_DV = SWA_DV,
+            .INTERMEDIATE_SIZE = INTERMEDIATE_SIZE,
+            .NUM_ATTENTION_HEADS = (int)desc.num_attention_heads,
+            .NUM_KEY_VALUE_HEADS = (int)desc.num_kv_heads,
+            .SWA_NUM_KEY_VALUE_HEADS = (int)desc.swa_num_kv_heads,
+            .SLIDING_WINDOW_SIZE = SLIDING_LENGTH,
+            .VOCAB_SIZE_PADDED = vocab_size_padded,
+        };
 
-    layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
-    
-    this->global_layer = layer_app_manager->create_app();
-    this->swa_layer = layer_app_manager->create_app();
-    this->layer_pre_load = layer_app_manager->create_app();
+        this->sequence = std::make_unique<gemma4_12b_npu_sequence>(seq_gen_params, MAX_L);
 
-    this->layer_scale_apps.resize(num_hidden_layers);
-    for (int i = 0; i < num_hidden_layers; i++){
-        this->layer_scale_apps[i] = layer_app_manager->create_app();
-        npu_sequence* scale_seq = this->layer_scale_apps[i].seq();
-        scale_seq->clear_cmds();
-        scale_seq->cmds2seq();
+        layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
+        
+        this->global_layer = layer_app_manager->create_app();
+        this->swa_layer = layer_app_manager->create_app();
+        this->layer_pre_load = layer_app_manager->create_app();
+
+        this->layer_scale_apps.resize(num_hidden_layers);
+        for (int i = 0; i < num_hidden_layers; i++){
+            this->layer_scale_apps[i] = layer_app_manager->create_app();
+            npu_sequence* scale_seq = this->layer_scale_apps[i].seq();
+            scale_seq->clear_cmds();
+            scale_seq->cmds2seq();
+        }
+
+        // layers_run is filled in by set_context_length(), which is the only place that knows
+        // the control sequence for the current context length.
+
+        lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+        this->lm_head = lm_head_app_manager->create_app();
+    }
+    else {
+        layer_app_manager = nullptr;
+        lm_head_app_manager = nullptr;
+        const int max_k = std::max(INTERMEDIATE_SIZE, 6912);
+        const int max_n = std::max(INTERMEDIATE_SIZE * 2, std::max(D, std::max(DQ, SWA_DQ)));
+        this->aie2_bridge = std::make_unique<flm::gemma4_12b_aie2::Aie2Bridge>(npu, config.exec_path, max_k, max_n);
+        this->aie2_hidden.resize((size_t)D);
+        this->aie2_norm.resize((size_t)D);
+        this->aie2_q.resize((size_t)std::max(DQ, SWA_DQ));
+        this->aie2_k.resize((size_t)std::max(DK, SWA_DK));
+        this->aie2_v.resize((size_t)std::max(DV, SWA_DV));
+        this->aie2_attn.resize((size_t)std::max(DQ, SWA_DQ));
+        this->aie2_upgate.resize((size_t)INTERMEDIATE_SIZE * 2);
+        this->aie2_hid.resize((size_t)INTERMEDIATE_SIZE);
+        this->aie2_acc.resize((size_t)std::max(DH, SWA_DH));
     }
 
-    // layers_run is filled in by set_context_length(), which is the only place that knows
-    // the control sequence for the current context length.
-
-    lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
-    this->lm_head = lm_head_app_manager->create_app();
+    auto alloc_bf16 = [&](size_t elems) {
+        return this->is_aie2 ? npu->create_bo_buffer<bf16>(elems) : layer_app_manager->create_bo_buffer<bf16>(elems);
+    };
+    auto alloc_u8 = [&](size_t bytes) {
+        return this->is_aie2 ? npu->create_bo_buffer<u8>(bytes) : layer_app_manager->create_bo_buffer<u8>(bytes);
+    };
 
     // allocate all buffers, every size comes from the model description
     rms_weights.resize(num_hidden_layers);
@@ -130,23 +157,23 @@ gemma4_12b_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
     for (int i = 0; i < num_hidden_layers; i++) attn_mask[i] = is_global_layer_idx(i);
     layer_scale = buffer<bf16>(num_hidden_layers);
 
-    this->x = layer_app_manager->create_bo_buffer<bf16>((3 * D + 8191) / 8192 * 8192); // Iterative Hidden States (D) + Final RMS NORM (D) + INITIAL EMBEDDING (D)
+    this->x = alloc_bf16((3 * D + 8191) / 8192 * 8192); // Iterative Hidden States (D) + Final RMS NORM (D) + INITIAL EMBEDDING (D)
 
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
         gemma4_12b_layer_type_t type = layer_types[layer_idx];
 
         // q + k (+ v) + o + up/gate + down, all q4_0
-        proj_weights[layer_idx] = layer_app_manager->create_bo_buffer<u8>(desc.get_proj_weights_byte_size(type));
+        proj_weights[layer_idx] = alloc_u8(desc.get_proj_weights_byte_size(type));
         this->proj_weights[layer_idx].memset((uint8_t)0);
         this->proj_weights[layer_idx].sync_to_device();
 
         // input_layer_norm (D) + post_attn_layer_norm (D) + pre_ffn_layer_norm (D) + post_ffn_layer_norm (D)
-        rms_weights[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_rms_elems());
+        rms_weights[layer_idx] = alloc_bf16(desc.get_rms_elems());
 
         // COS/SIN (_DH) + Q_NORM (_DH) + K_NORM (_DH) + layer_scale + padding
-        rope_rms_weights[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_rope_rms_elems(type));
+        rope_rms_weights[layer_idx] = alloc_bf16(desc.get_rope_rms_elems(type));
 
-        kv_caches[layer_idx] = layer_app_manager->create_bo_buffer<bf16>(desc.get_kv_cache_size(type, MAX_L));
+        kv_caches[layer_idx] = alloc_bf16(desc.get_kv_cache_size(type, MAX_L));
         kv_caches[layer_idx].memset((bf16)0);
         kv_caches[layer_idx].sync_to_device();
 
@@ -166,23 +193,29 @@ gemma4_12b_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
         proj_offsets[type].upgate_offset = desc.get_upgate_offset(layer_type);
         proj_offsets[type].down_offset   = desc.get_down_offset(layer_type);
     }
-    this->sequence->update_buffer_offsets(this->proj_offsets);
+    if (!this->is_aie2){
+        this->sequence->update_buffer_offsets(this->proj_offsets);
+    }
 
     is_checkpoint_valid = false; // checkpoint is not valid until we load kv cache to device after resizing buffers
 
-    lm_head_weights = lm_head_app_manager->create_bo_buffer<u8>(desc.get_lm_head_w_size());
-    logits = lm_head_app_manager->create_bo_buffer<bf16>(vocab_size_padded);
+    lm_head_weights = this->is_aie2 ? npu->create_bo_buffer<u8>(desc.get_lm_head_w_size())
+                                    : lm_head_app_manager->create_bo_buffer<u8>(desc.get_lm_head_w_size());
+    logits = this->is_aie2 ? npu->create_bo_buffer<bf16>(vocab_size_padded)
+                           : lm_head_app_manager->create_bo_buffer<bf16>(vocab_size_padded);
     logits_valid = buffer<bf16>(logits.data(), vocab_size);
 
     this->embedding = std::make_unique<EmbeddingBF16Mapped>(vocab_size, D);
 
-    this->sequence->gen_lm_head_seq(this->lm_head.seq(), final_logit_softcapping);
-    this->lm_head_run = this->lm_head.create_run(this->logits, this->lm_head_weights, this->x);
+    if (!this->is_aie2){
+        this->sequence->gen_lm_head_seq(this->lm_head.seq(), final_logit_softcapping);
+        this->lm_head_run = this->lm_head.create_run(this->logits, this->lm_head_weights, this->x);
 
-    // empty seq for preload xclbin
-    npu_sequence* pre_load_seq = this->layer_pre_load.seq();
-    pre_load_seq->clear_cmds();
-    pre_load_seq->cmds2seq();
+        // empty seq for preload xclbin
+        npu_sequence* pre_load_seq = this->layer_pre_load.seq();
+        pre_load_seq->clear_cmds();
+        pre_load_seq->cmds2seq();
+    }
     
     this->clear_context();
 
@@ -231,6 +264,9 @@ void gemma4_12b_npu::Impl::set_context_length(int L){
     this->current_context_length = L;
     // the prefill works on whole 512-row blocks: what it leaves in the rows past the length is zeroed up to here
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L) + 512);
+    if (this->is_aie2){
+        return;
+    }
     DEBUG_BLOCK(2,
     header_print_r("info", "Setting context length to " + std::to_string(L) + " for all layers in the sequence");
     )
@@ -268,7 +304,137 @@ void gemma4_12b_npu::Impl::set_context_length(int L){
 
 }
 
+void gemma4_12b_npu::Impl::_compute_lm_head_aie2(){
+    this->aie2_bridge->lm_head_q80(this->logits.data(),
+                                   this->x.data(),
+                                   this->lm_head_weights.data(),
+                                   this->D,
+                                   this->vocab_size,
+                                   this->final_logit_softcapping);
+}
+
+buffer<bf16> gemma4_12b_npu::Impl::_forward_aie2(int ids){
+    const int pos = std::min(this->current_context_length, this->MAX_L - 1);
+    buffer<bf16> emb = this->embedding->forward(ids);
+    memcpy(this->aie2_hidden.data(), emb.data(), (size_t)this->D * sizeof(bf16));
+
+    for (int l = 0; l < this->num_hidden_layers; l++){
+        const gemma4_12b_layer_type_t type = this->layer_types[l];
+        const bool is_global = is_global_layer(type);
+        gemma4_12b_layer_weight_def& w = this->desc.weight_desc(type);
+
+        const int _DH = is_global ? this->DH : this->SWA_DH;
+        const int _DQ = is_global ? this->DQ : this->SWA_DQ;
+        const int _DK = is_global ? this->DK : this->SWA_DK;
+        const int _DV = is_global ? this->DV : this->SWA_DV;
+        const int num_attn_heads = _DQ / _DH;
+        const int num_kv_heads   = _DK / _DH;
+        const int groups         = num_attn_heads / num_kv_heads;
+
+        const bf16* input_norm_w     = this->rms_weights[l].data() + w.input_layer_norm.offset / sizeof(bf16);
+        const bf16* post_attn_norm_w = this->rms_weights[l].data() + w.post_attention_norm.offset / sizeof(bf16);
+        const bf16* pre_ffn_norm_w   = this->rms_weights[l].data() + w.pre_feedforward_norm.offset / sizeof(bf16);
+        const bf16* post_ffn_norm_w  = this->rms_weights[l].data() + w.post_feedforward_norm.offset / sizeof(bf16);
+        const bf16* q_norm_w         = this->rope_rms_weights[l].data() + this->desc.get_q_norm_offset(type);
+        const bf16* k_norm_w         = this->rope_rms_weights[l].data() + this->desc.get_k_norm_offset(type);
+        const f32*  inv_freq         = this->desc.inv_freq(type).data();
+        const u8*   pw               = this->proj_weights[l].data();
+
+        // 1. input_layernorm -> q / k / v projections
+        cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_hidden.data(), input_norm_w,
+                                  this->D, this->D, 1, 0, 0);
+        this->aie2_bridge->q40_gemm(this->aie2_q.data(), pw + w.attn_q.offset, this->aie2_norm.data(), 1, this->D, _DQ);
+        this->aie2_bridge->q40_gemm(this->aie2_k.data(), pw + w.attn_k.offset, this->aie2_norm.data(), 1, this->D, _DK);
+        if (w.has_v_proj){
+            this->aie2_bridge->q40_gemm(this->aie2_v.data(), pw + w.attn_v.offset, this->aie2_norm.data(), 1, this->D, _DV);
+        }
+        else {
+            memcpy(this->aie2_v.data(), this->aie2_k.data(), (size_t)_DV * sizeof(bf16));
+        }
+
+        // 2. Q/K RMSNorm + partial RoPE; V unweighted RMSNorm
+        cpu_func::_rope_rms_batch(this->aie2_q.data(), _DQ, 0, pos, 1, q_norm_w, _DH, inv_freq);
+        cpu_func::_rope_rms_batch(this->aie2_k.data(), _DK, 0, pos, 1, k_norm_w, _DH, inv_freq);
+        cpu_func::_rms_norm_batch(this->aie2_v.data(), this->aie2_v.data(), nullptr, _DH, _DV, 1, 0, 0);
+
+        // 3. Store K/V into the layer's decoding cache and run GQA attention
+        bf16* k_cache = this->kv_caches[l].data();
+        bf16* v_cache = k_cache + this->kv_caches[l].size() / 2;
+        const size_t write_row = is_global ? (size_t)pos : (size_t)(pos % this->SLIDING_LENGTH);
+        memcpy(k_cache + write_row * _DK, this->aie2_k.data(), (size_t)_DK * sizeof(bf16));
+        memcpy(v_cache + write_row * _DV, this->aie2_v.data(), (size_t)_DV * sizeof(bf16));
+
+        const int kv_begin = is_global ? 0 : std::max(0, pos - this->SLIDING_LENGTH + 1);
+        const int kv_len   = pos - kv_begin + 1;
+        if ((int)this->aie2_scores.size() < kv_len){
+            this->aie2_scores.resize((size_t)kv_len);
+        }
+        for (int h = 0; h < num_attn_heads; h++){
+            const int hk = h / groups;
+            const bf16* qh = this->aie2_q.data() + (size_t)h * _DH;
+            float max_s = -INFINITY;
+            for (int j = 0; j < kv_len; j++){
+                const int p = kv_begin + j;
+                const size_t row = is_global ? (size_t)p : (size_t)(p % this->SLIDING_LENGTH);
+                const float s = gemma4_12b_cpu::dot_bf16(qh, k_cache + row * _DK + (size_t)hk * _DH, _DH);
+                this->aie2_scores[j] = s;
+                if (s > max_s) max_s = s;
+            }
+            float sum = 0.0f;
+            for (int j = 0; j < kv_len; j++){
+                const float e = expf(this->aie2_scores[j] - max_s);
+                this->aie2_scores[j] = e;
+                sum += e;
+            }
+            const float inv = 1.0f / sum;
+            std::fill(this->aie2_acc.begin(), this->aie2_acc.begin() + _DH, 0.0f);
+            for (int j = 0; j < kv_len; j++){
+                const int p = kv_begin + j;
+                const size_t row = is_global ? (size_t)p : (size_t)(p % this->SLIDING_LENGTH);
+                gemma4_12b_cpu::axpy_bf16(this->aie2_acc.data(), v_cache + row * _DV + (size_t)hk * _DH,
+                                          this->aie2_scores[j] * inv, _DH);
+            }
+            bf16* oh = this->aie2_attn.data() + (size_t)h * _DH;
+            for (int d = 0; d < _DH; d++){
+                oh[d] = static_cast<bf16>(this->aie2_acc[d]);
+            }
+        }
+
+        // 4. o_proj -> post_attention_layernorm -> residual add
+        this->aie2_bridge->q40_gemm(this->aie2_norm.data(), pw + w.attn_output.offset, this->aie2_attn.data(), 1, _DQ, this->D);
+        cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_norm.data(), post_attn_norm_w,
+                                  this->D, this->D, 1, 0, 0);
+        cpu_func::_residual_add_batch(this->aie2_hidden.data(), this->aie2_norm.data(), this->aie2_hidden.data(),
+                                      this->D, 1, 0, 0, 0);
+
+        // 5. pre_feedforward_layernorm -> up/gate -> GeGLU -> down -> post_feedforward_layernorm -> residual add
+        cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_hidden.data(), pre_ffn_norm_w,
+                                  this->D, this->D, 1, 0, 0);
+        this->aie2_bridge->q40_gemm(this->aie2_upgate.data(), pw + w.ffn_up.offset,
+                                    this->aie2_norm.data(), 1, this->D, this->INTERMEDIATE_SIZE * 2);
+        cpu_func::_gelu_glu(this->aie2_hid.data(), this->aie2_upgate.data(), 1,
+                            this->INTERMEDIATE_SIZE, gemma4_12b_desc::UP_GATE_OUTDIM_REORDER);
+        this->aie2_bridge->q40_gemm(this->aie2_norm.data(), pw + w.ffn_down.offset,
+                                    this->aie2_hid.data(), 1, this->INTERMEDIATE_SIZE, this->D);
+        cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_norm.data(), post_ffn_norm_w,
+                                  this->D, this->D, 1, 0, 0);
+        cpu_func::_residual_add_batch(this->aie2_hidden.data(), this->aie2_norm.data(), this->aie2_hidden.data(),
+                                      this->D, 1, 0, 0, 0);
+
+        // 6. per-layer output scale
+        cpu_func::_elementwise_scale_batch(this->aie2_hidden.data(), (float)this->layer_scale[l], this->D, 1, 0);
+    }
+
+    memcpy(this->x.data(), this->aie2_hidden.data(), (size_t)this->D * sizeof(bf16));
+    this->set_context_length(this->current_context_length + 1);
+    this->_compute_lm_head_aie2();
+    return this->logits_valid;
+}
+
 buffer<bf16> gemma4_12b_npu::Impl::forward(int ids){
+    if (this->is_aie2){
+        return this->_forward_aie2(ids);
+    }
     this->_drain_preload();
     
     _process_embedding(ids);
@@ -428,7 +594,8 @@ void gemma4_12b_npu::Impl::_init_mm_projector(){
     if (this->mm_projector != nullptr){
         return;
     }
-    this->mm_projector = std::make_unique<gemma4_12b_mm_projector>(this->npu, this->config);
+    this->mm_projector = std::make_unique<gemma4_12b_mm_projector>(
+        this->npu, this->config, this->is_aie2 ? this->aie2_bridge.get() : nullptr);
     this->mm_projector->load_weights();
 }
 
@@ -589,7 +756,8 @@ void gemma4_12b_npu::Impl::_init_prefill_mm(){
         return;
     }
     this->prefill_mm = std::make_unique<gemma4_12b_prefill_mm_context>(
-        this->npu, &this->desc, this->sequence.get(), this->config);
+        this->npu, &this->desc, this->sequence.get(), this->config,
+        this->is_aie2 ? this->aie2_bridge.get() : nullptr);
 }
 
 buffer<bf16> gemma4_12b_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* payload){
@@ -781,6 +949,13 @@ buffer<bf16> gemma4_12b_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void*
     // The hidden state of the last prompt token is what the lm head consumes; the final
     // rms norm weights live at x + D and are applied by the lm head kernel itself.
     memcpy(this->x.data(), residual.data() + (size_t)(L_in - 1) * D, D * sizeof(bf16));
+
+    if (this->is_aie2){
+        this->set_context_length(L_prompt_begin + L_in);
+        this->_compute_lm_head_aie2();
+        return this->logits_valid;
+    }
+
     this->x.sync_to_device();
 
     // Advance the context: regenerates the decoding sequences, the runlist and the rope
@@ -923,7 +1098,9 @@ void gemma4_12b_npu::Impl::update_max_length(uint32_t MAX_L){
 	}
     const size_t old_K_rows = (size_t)this->MAX_L; //!< rows the old global halves held
     this->MAX_L = MAX_L;
-    this->sequence->set_max_length(MAX_L);
+    if (!this->is_aie2){
+        this->sequence->set_max_length(MAX_L);
+    }
 
     // The rows already in the caches stay valid, they just move: the global halves are
     // [MAX_L * DK | MAX_L * DV], so growing MAX_L pushes the V half further out. Migrate
@@ -946,7 +1123,8 @@ void gemma4_12b_npu::Impl::update_max_length(uint32_t MAX_L){
         memcpy(static_cast<void*>(kv_cache_temp.data()),
                static_cast<void*>(this->kv_caches[i].data()), old_size * sizeof(bf16));
 
-        this->kv_caches[i] = layer_app_manager->create_bo_buffer<bf16>(desc.get_kv_cache_size(type, MAX_L));
+        this->kv_caches[i] = this->is_aie2 ? npu->create_bo_buffer<bf16>(desc.get_kv_cache_size(type, MAX_L))
+                                           : layer_app_manager->create_bo_buffer<bf16>(desc.get_kv_cache_size(type, MAX_L));
         this->kv_caches[i].memset((bf16)0); //!< everything past rows_in_use must read as zero
         bf16* new_K = this->kv_caches[i].data();
         bf16* new_V = new_K + this->kv_caches[i].size() / 2;
@@ -985,9 +1163,11 @@ void gemma4_12b_npu::Impl::load_weights(Q4NX& q4nx){
     }
 
     // now that every layer_scale is known, bake it into its own tiny sequence
-    for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
-        this->sequence->gen_layer_scale_seq(this->layer_scale_apps[layer_idx].seq(),
-                                            this->layer_scale[layer_idx]);
+    if (!this->is_aie2){
+        for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
+            this->sequence->gen_layer_scale_seq(this->layer_scale_apps[layer_idx].seq(),
+                                                this->layer_scale[layer_idx]);
+        }
     }
 
     // the final rms norm lives right behind the hidden states in x
@@ -1006,7 +1186,9 @@ void gemma4_12b_npu::Impl::load_weights(Q4NX& q4nx){
     DEBUG_BLOCK(1,
     header_print("info", "Finished loading all layer weights");
     )
-    this->sequence->update_buffer_offsets(this->proj_offsets);
+    if (!this->is_aie2){
+        this->sequence->update_buffer_offsets(this->proj_offsets);
+    }
 
 
     DEBUG_BLOCK(1,
