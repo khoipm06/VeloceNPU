@@ -392,6 +392,7 @@ jobs:
             dist-xrt/lib/libgemma_npu.so \
             dist-xrt/lib/libnanbeige_npu.so \
             dist-xrt/lib/libhunyuan_npu.so \
+            dist-xrt/lib/libhy_mem_npu.so \
             dist-xrt/lib/libminicpm_ocr_npu.so \
             dist-xrt/lib/libminicpm_v_4_7_npu.so \
             dist-xrt/lib/libminicpm_v_4_7_bf16_npu.so \

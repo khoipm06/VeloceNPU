@@ -14,6 +14,7 @@ class gemma4e_npu;
 class gemma_npu;
 class gemma_text_npu;
 class hunyuan_npu;
+class hy_mem_npu;
 class lfm2_npu;
 class lfm3_npu;
 class llama_npu;
@@ -165,6 +166,12 @@ template <>
 struct EngineProfileTraits<hunyuan_npu> {
     static constexpr const char* flush_symbol = "hunyuan_npu_flush_profile";
     static constexpr const char* windows_module = "hunyuan_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<hy_mem_npu> {
+    static constexpr const char* flush_symbol = "hy_mem_npu_flush_profile";
+    static constexpr const char* windows_module = "hy_mem_npu.dll";
 };
 
 template <>

@@ -4,6 +4,7 @@
 #pragma once
 #include "models/hy_mem/hy_mem_npu.hpp"
 #include "hy_mem_model_def.hpp"
+#include "hy_mem_npu_aie2.hpp"
 #include "hy_mem_npu_sequence.hpp"
 #include "hy_mem_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
@@ -22,6 +23,8 @@ struct hy_mem_npu::Impl{
     std::unique_ptr<hy_mem_npu_sequence> sequence;
     std::unique_ptr<hy_mem_prefill_context> pctx;   // the batched prefill
     std::unique_ptr<hy_mem_prefill_overlay> overlay; // its NPU stages (prefill_overlay.xclbin)
+    bool is_aie2 = false;
+    std::unique_ptr<flm::hy_mem_aie2::Aie2Bridge> aie2_bridge;
     uint32_t MAX_L;
     // tokens per batched prefill chunk: bounds the scratch (~100 KB a token, ~400 MB a chunk)
     static constexpr int PREFILL_CHUNK = 4096;

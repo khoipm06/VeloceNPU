@@ -986,6 +986,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "nanbeige4.1:3b",
         "hy-mt2-flash:1.8b",
         "hy-mt3-flash:1.8b",
+        "hy-memory:30b-a3b",
         "minicpm-ocr:1.0",
         "minicpm-v-4.7:1b",
         "minicpm-v-4.7-bf16:1b",
@@ -1019,6 +1020,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma4e",
         "nanbeige",
         "hunyuan",
+        "hy-memory",
         "minicpm-ocr",
         "minicpm-v-4.7",
         "minicpm-v-4.7-bf16",
@@ -1045,6 +1047,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("gemma4-it:12b"));
     TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt:e4b"));
     TEST_REQUIRE(models.is_model_supported("qwen3.8-mtp:27b"));
+    TEST_REQUIRE(models.is_model_supported("hy-memory:30b-a3b"));
     // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
     TEST_REQUIRE(!models.is_model_supported("qwen3.8-dflash2:27b"));
     TEST_REQUIRE(!models.is_model_supported("qwen3.5-dflash2:4b"));

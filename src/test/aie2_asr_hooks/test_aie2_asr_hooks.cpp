@@ -17,6 +17,7 @@
 #include "gemma4_12b_npu_aie2.hpp"
 #include "gemma4e_npu_aie2.hpp"
 #include "qwen3_8mtp_npu_aie2.hpp"
+#include "hy_mem_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1471,6 +1472,94 @@ void test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar() {
                "qwen3_8mtp vision gelu_tanh distinct from gelu_erf");
 }
 
+void test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar() {
+    using namespace flm::hy_mem_aie2;
+
+    // 1. Verify unrelayout_q4k_block is exact inverse of forward relayout.
+    std::vector<uint8_t> plain_ref(kQ4kBlockBytes);
+    for (size_t i = 0; i < kQ4kBlockBytes; ++i) {
+        plain_ref[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+    }
+    std::vector<uint8_t> relaid(kQ4kBlockBytes, 0);
+    std::memcpy(relaid.data() + 256, plain_ref.data() + 256, 256);
+    std::memcpy(relaid.data() + 4608, plain_ref.data() + 4608, kQ4kBlockBytes - 4608);
+    for (int k = 0; k < 16; ++k) {
+        for (int t = 0; t < 2; ++t) {
+            for (int c = 0; c < 16; ++c) {
+                std::memcpy(relaid.data() + 512 + (k * 2 + t) * 128 + c * 8,
+                            plain_ref.data() + 512 + (k * 16 + c) * 16 + t * 8,
+                            8);
+            }
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        for (int t = 0; t < 2; ++t) {
+            for (int a = 0; a < 4; ++a) {
+                std::memcpy(relaid.data() + ((h * 2 + t) * 4 + a) * 16,
+                            plain_ref.data() + (4 * h + a) * 32 + 16 * t,
+                            16);
+            }
+        }
+    }
+    std::vector<uint8_t> roundtrip(kQ4kBlockBytes, 0);
+    unrelayout_q4k_block(roundtrip.data(), relaid.data());
+    check_true(roundtrip == plain_ref, "hy_mem unrelayout_q4k_block exact inverse");
+
+    // 2. Verify pairs & expert_channels block indexing and dequant_hy_mem_q4k_submatrix_bf16.
+    constexpr int K = 512, N = 128;  // bpr = 2, nrb = 4
+    constexpr int bpr = K / kQ4kCols;
+    constexpr int nrb = N / kQ4kRows;
+    const size_t total_blocks = static_cast<size_t>(nrb) * bpr;
+    const size_t ch_bytes = (total_blocks / 2) * kQ4kBlockBytes;
+    std::vector<uint8_t> pairs_buf(total_blocks * kQ4kBlockBytes, 0);
+    std::vector<uint8_t> exp_buf(total_blocks * kQ4kBlockBytes, 0);
+
+    for (int rb = 0; rb < nrb; ++rb) {
+        for (int cb = 0; cb < bpr; ++cb) {
+            std::vector<uint8_t> blk(kQ4kBlockBytes, 0);
+            for (int i = 0; i < 256; ++i) {
+                blk[i] = static_cast<uint8_t>(1 + ((rb + cb + i) & 3));
+                blk[256 + i] = static_cast<uint8_t>((rb + cb) & 1);
+            }
+            for (int r = 0; r < 32; ++r) {
+                const uint16_t S = f32_to_bf16_rne(0.25f);
+                const uint16_t M = f32_to_bf16_rne(-0.5f);
+                std::memcpy(blk.data() + 4608 + r * 2, &S, 2);
+                std::memcpy(blk.data() + 4672 + r * 2, &M, 2);
+            }
+            for (int i = 0; i < 4096; ++i) {
+                blk[512 + i] = static_cast<uint8_t>(((rb * 19 + cb * 7 + i) & 0xFF));
+            }
+            std::memcpy(pairs_buf.data() + hy_mem_q4k_block_offset(rb, cb, bpr, false, 0, 0), blk.data(), kQ4kBlockBytes);
+            std::memcpy(exp_buf.data() + hy_mem_q4k_block_offset(rb, cb, bpr, true, ch_bytes, 0), blk.data(), kQ4kBlockBytes);
+        }
+    }
+    std::vector<uint16_t> out_pairs(40 * 32, 0xFFFF);
+    std::vector<uint16_t> out_exp(40 * 32, 0xEEEE);
+    dequant_hy_mem_q4k_submatrix_bf16(pairs_buf.data(), K, N, false, false, 0, 0, out_pairs.data(), 32, 60, 248, 40, 20);
+    dequant_hy_mem_q4k_submatrix_bf16(exp_buf.data(), K, N, true, false, ch_bytes, 0, out_exp.data(), 32, 60, 248, 40, 20);
+    for (int rn = 0; rn < 40; ++rn) {
+        for (int rk = 0; rk < 20; ++rk) {
+            check_true(out_pairs[static_cast<size_t>(rn) * 32 + rk] == out_exp[static_cast<size_t>(rn) * 32 + rk],
+                       "hy_mem pairs vs expert_channels submatrix parity");
+        }
+    }
+
+    // 3. Verify lm_head Q8_0 2-stream block addressing and dequant.
+    std::vector<uint8_t> lmh(total_blocks * kQ80BlockBytes, 0);
+    {
+        uint8_t* blk = lmh.data() + hy_mem_lm_head_block_offset(3, 1, bpr);
+        for (int i = 0; i < 256; ++i) {
+            const uint16_t d = f32_to_bf16_rne(0.5f);
+            std::memcpy(blk + i * 2, &d, 2);
+        }
+        reinterpret_cast<int8_t*>(blk + 512)[10 * 32 + 5] = -6;  // row 3*32+5=101, col 256+10=266 -> -3.0f
+    }
+    std::vector<uint16_t> lm_out(4 * 4, 0xFFFF);
+    dequant_hy_mem_lm_head_submatrix_bf16(lmh.data(), K, N, lm_out.data(), 4, 101, 266, 1, 1);
+    check_true(lm_out[0] == f32_to_bf16_rne(-3.0f), "hy_mem lm_head Q8_0 2-stream dequant");
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1539,6 +1628,7 @@ int main() {
     test_gemma4_12b_q40_q80_and_softcap_scalar();
     test_gemma4e_blocked_tile_pos_and_postop_scalar();
     test_qwen3_8mtp_q4nx_dequant_and_vision_postop_scalar();
+    test_hy_mem_q4k_relayout_expert_channels_and_lm_head_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

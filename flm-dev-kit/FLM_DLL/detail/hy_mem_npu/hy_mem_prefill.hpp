@@ -26,6 +26,7 @@
 #include "hy_mem_model_def.hpp"
 #include "hy_mem_prefill_ops.hpp"
 #include "hy_mem_cpu_functions.hpp"
+#include "hy_mem_npu_aie2.hpp"
 #include "hy_mem_prefill_overlay.hpp"
 
 // Where the two heavy prefill stages run (1 = the prefill overlay, 0 = the host).
@@ -60,6 +61,8 @@ public:
 
     /// \brief the prefill overlay the NPU stages run on (nullptr: all on the host)
     void set_overlay(hy_mem_prefill_overlay* ovl) { overlay = ovl; }
+    /// \brief AIE2 (NPU1) 16-core BF16 GEMM + AVX-512 Q4_K bridge (nullptr on AIE2P)
+    void set_aie2_bridge(flm::hy_mem_aie2::Aie2Bridge* bridge) { aie2_bridge = bridge; }
 
     /// \brief L tokens at positions pos0 .. pos0 + L - 1 through every layer
     /// \param x in: the embeddings [L][D]; out: the last layer's output [L][D]
@@ -83,6 +86,7 @@ public:
 private:
     hy_mem_desc& desc;
     hy_mem_prefill_overlay* overlay = nullptr;
+    flm::hy_mem_aie2::Aie2Bridge* aie2_bridge = nullptr;
     bool attn_on_npu = false;   // this forward()'s attention runs on the overlay
     bool mm_on_npu = false;     // ... and so do its dequant_mm calls
     bool experts_on_npu = false;// ... including the routed experts (long chunks only)

@@ -182,6 +182,11 @@ size_t hy_mem_prefill_context::_w_offset(const q4k_matrix& w, const hy_mem_layer
 }
 
 void hy_mem_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, hy_mem_layer_buffers& buf) {
+    if (aie2_bridge) {
+        aie2_bridge->q4k_mm(y, w.base, w.K, w.N, w.kind == q4k_matrix::expert_channels, w.relaid,
+                            w.channel_bytes, w.part_offset, x, L);
+        return;
+    }
     const bool experts = w.kind == q4k_matrix::expert_channels;
     if (!mm_on_npu || (experts && !experts_on_npu) || !hy_mem_prefill_overlay::fits(w.K, w.N)) {
         dequant_mm(y, w, x, L);

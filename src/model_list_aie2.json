@@ -49,6 +49,7 @@
             "nanbeige4.1:3b",
             "hy-mt2-flash:1.8b",
             "hy-mt3-flash:1.8b",
+            "hy-memory:30b-a3b",
             "minicpm-ocr:1.0",
             "minicpm-v-4.7:1b",
             "minicpm-v-4.7-bf16:1b",
