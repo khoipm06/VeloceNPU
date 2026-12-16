@@ -8,6 +8,7 @@
 #include "AutoModel/model_backend.hpp"
 
 class d1o_npu;
+class d3_npu;
 class gemma_npu;
 class gemma_text_npu;
 class hunyuan_npu;
@@ -41,6 +42,12 @@ template <>
 struct EngineProfileTraits<d1o_npu> {
     static constexpr const char* flush_symbol = "d1o_npu_flush_profile";
     static constexpr const char* windows_module = "d1o_npu.dll";
+};
+
+template <>
+struct EngineProfileTraits<d3_npu> {
+    static constexpr const char* flush_symbol = "d3_npu_flush_profile";
+    static constexpr const char* windows_module = "d3_npu.dll";
 };
 
 template <>

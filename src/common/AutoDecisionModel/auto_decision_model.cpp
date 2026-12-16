@@ -17,6 +17,7 @@
 #include "image_process_utils/imageproc.hpp"
 #include "minja/chat-template.hpp"
 #include "models/d3/flm/aie2p/d3_npu.hpp"   // d3_image_payload (the d3_npu class only with FLM_HAS_D3_NPU)
+#include "utils/npu_platform.hpp"
 #include "utils/utils.hpp"
 #ifdef FLM_D3_VIDEO
 #include "video/video_input.hpp"
@@ -261,7 +262,8 @@ void AutoDecisionModel::load_model(const std::string& model_path, const nlohmann
 #endif
     header_print("FLM", "d3 engine: " << engine_rev
                  << ((engine_caps & 1u) && state_once_ ? " (state once per request)" : " (per-row prefix_bidir)"));
-    npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, npu_device_inst_, enable_preemption);
+    const npu_device dev = utils::is_aie2_host() ? npu_device::device_npu1 : npu_device::device_npu2;
+    npu_ = std::make_unique<npu_xclbin_manager>(dev, npu_device_inst_, enable_preemption);
     auto engine = std::make_unique<d3_npu>(*config_, npu_.get(), MAX_INPUT_TOKENS);
     {
         Q4NX q4nx(model_path);

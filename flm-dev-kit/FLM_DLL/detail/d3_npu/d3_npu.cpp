@@ -197,7 +197,7 @@ void d3_npu::Impl::_encode_pack(const std::vector<std::vector<int>>& ids, size_t
 void d3_npu::Impl::_ensure_vision() {
     if (vision) return;
     try {
-        auto v = std::make_unique<D3VisionEncoder>(config, npu);
+        auto v = std::make_unique<D3VisionEncoder>(config, npu, pctx ? pctx->aie2_bridge.get() : nullptr);
         SafeTensors w(config.get<std::string>("vision_model_weight", ""));
         v->init_weights(w);
         vision = std::move(v);
@@ -601,12 +601,16 @@ void d3_npu::load_weights(Q4NX& q4nx) { this->_impl->load_weights(q4nx); }
 // A request owns the array from its vision tower to its last layer when the prefill runs switches (d3_array_lock).
 std::vector<buffer<bf16>> d3_npu::encode_batch(const std::vector<std::vector<int>>& ids, void* payload) {
     d3_array_lock array(this->_impl->pctx->ll.possible());
-    return this->_impl->encode_batch(ids, static_cast<const d3_image_payload*>(payload));
+    auto res = this->_impl->encode_batch(ids, static_cast<const d3_image_payload*>(payload));
+    this->_impl->pctx->flush_profile();
+    return res;
 }
 
 std::vector<buffer<bf16>> d3_npu::encode_state_once(const d3_state_request& req) {
     d3_array_lock array(this->_impl->pctx->ll.possible());
-    return this->_impl->encode_state_once(req);
+    auto res = this->_impl->encode_state_once(req);
+    this->_impl->pctx->flush_profile();
+    return res;
 }
 
 extern "C" int d3_npu_abi_version() { return D3_NPU_ABI_VERSION; }

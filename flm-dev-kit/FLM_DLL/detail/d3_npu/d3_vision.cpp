@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "d3_vision.hpp"
+#include "d3_npu_aie2.hpp"
 
 #include <thread>
 #include <vector>
@@ -24,8 +25,10 @@ D3VisionEncoder::~D3VisionEncoder()
 {
 }
 
-D3VisionEncoder::D3VisionEncoder(LM_Config config, npu_xclbin_manager *npu_instance)
-    : config(config), npu(npu_instance), model_path(config.model_path)
+D3VisionEncoder::D3VisionEncoder(LM_Config config, npu_xclbin_manager *npu_instance, flm::d3_aie2::Aie2Bridge *aie2_bridge)
+    : config(config), npu(npu_instance), model_path(config.model_path),
+      aie2_bridge_(aie2_bridge),
+      aie2_mode_(aie2_bridge != nullptr || (npu_instance && npu_instance->get_device_gen() == npu_device::device_npu1))
 {
     QWEN3_5_SPATIAL_MERGE_SIZE = config.sub("vision_config").value("QWEN3_5_SPATIAL_MERGE_SIZE", 2);
     QWEN3_5_TEMPORAL_PATCH_SIZE = config.sub("vision_config").value("QWEN3_5_TEMPORAL_PATCH_SIZE", 2);
@@ -78,16 +81,18 @@ D3VisionEncoder::D3VisionEncoder(LM_Config config, npu_xclbin_manager *npu_insta
 
     #endif
 
-    this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
-    this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
+    if (!aie2_mode_) {
+        this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
+        this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
 
-    this->flash_attention_app = this->fla->create_app();
-    this->qkv_projection_app = this->proj->create_app();
-    this->o_projection_app = this->proj->create_app();
-    this->mlp_fc1_app = this->proj->create_app();
-    this->mlp_fc2_app = this->proj->create_app();
-    this->merger_fc1_app = this->proj->create_app();
-    this->merger_fc2_app = this->proj->create_app();
+        this->flash_attention_app = this->fla->create_app();
+        this->qkv_projection_app = this->proj->create_app();
+        this->o_projection_app = this->proj->create_app();
+        this->mlp_fc1_app = this->proj->create_app();
+        this->mlp_fc2_app = this->proj->create_app();
+        this->merger_fc1_app = this->proj->create_app();
+        this->merger_fc2_app = this->proj->create_app();
+    }
 
     // attempting to read the info that vision model needs from config.sub("vision_config")
 
@@ -126,8 +131,10 @@ void D3VisionEncoder::init_weights(SafeTensors &q4nx){
             "model.visual.blocks." + std::to_string(layer_idx) + ".norm2.bias"
         );
 
-        this->attn_qkv_weight[layer_idx] = qkv_projection_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_HIDDEN_SIZE*(3*Padded_QWEN3_5_VISION_HIDDEN_SIZE) + 3*Padded_QWEN3_5_VISION_HIDDEN_SIZE);
-        this->o_proj_weight[layer_idx] = o_projection_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_HIDDEN_SIZE*(Padded_QWEN3_5_VISION_HIDDEN_SIZE) + Padded_QWEN3_5_VISION_HIDDEN_SIZE );
+        const size_t qkv_sz = Padded_QWEN3_5_VISION_HIDDEN_SIZE*(3*Padded_QWEN3_5_VISION_HIDDEN_SIZE) + 3*Padded_QWEN3_5_VISION_HIDDEN_SIZE;
+        const size_t o_sz = Padded_QWEN3_5_VISION_HIDDEN_SIZE*(Padded_QWEN3_5_VISION_HIDDEN_SIZE) + Padded_QWEN3_5_VISION_HIDDEN_SIZE;
+        this->attn_qkv_weight[layer_idx] = aie2_mode_ ? buffer<bf16>(qkv_sz) : qkv_projection_app.create_bo_buffer<bf16>(qkv_sz);
+        this->o_proj_weight[layer_idx] = aie2_mode_ ? buffer<bf16>(o_sz) : o_projection_app.create_bo_buffer<bf16>(o_sz);
 
         q4nx.load_weights(this->attn_qkv_weight[layer_idx],
             "model.visual.blocks." + std::to_string(layer_idx) + ".attn.qkv.bias",
@@ -146,14 +153,18 @@ void D3VisionEncoder::init_weights(SafeTensors &q4nx){
             "model.visual.blocks." + std::to_string(layer_idx) + ".attn.proj.weight",
             sizeof(bf16) * Padded_QWEN3_5_VISION_HIDDEN_SIZE
         );
-        this->attn_qkv_weight[layer_idx].sync_to_device();
-        this->o_proj_weight[layer_idx].sync_to_device();
+        if (!aie2_mode_) {
+            this->attn_qkv_weight[layer_idx].sync_to_device();
+            this->o_proj_weight[layer_idx].sync_to_device();
+        }
 
         // mlo
-        this->mlp_fc1_weight[layer_idx] = mlp_fc1_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_HIDDEN_SIZE*Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE
-             + Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE);
-        this->mlp_fc2_weight[layer_idx] = mlp_fc2_app.create_bo_buffer<bf16>(Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE*Padded_QWEN3_5_VISION_HIDDEN_SIZE
-            + Padded_QWEN3_5_VISION_HIDDEN_SIZE);
+        const size_t fc1_sz = Padded_QWEN3_5_VISION_HIDDEN_SIZE*Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE
+             + Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE;
+        const size_t fc2_sz = Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE*Padded_QWEN3_5_VISION_HIDDEN_SIZE
+            + Padded_QWEN3_5_VISION_HIDDEN_SIZE;
+        this->mlp_fc1_weight[layer_idx] = aie2_mode_ ? buffer<bf16>(fc1_sz) : mlp_fc1_app.create_bo_buffer<bf16>(fc1_sz);
+        this->mlp_fc2_weight[layer_idx] = aie2_mode_ ? buffer<bf16>(fc2_sz) : mlp_fc2_app.create_bo_buffer<bf16>(fc2_sz);
 
         q4nx.load_weights(this->mlp_fc1_weight[layer_idx],
             "model.visual.blocks." + std::to_string(layer_idx) + ".mlp.linear_fc1.bias",
@@ -172,8 +183,10 @@ void D3VisionEncoder::init_weights(SafeTensors &q4nx){
             "model.visual.blocks." + std::to_string(layer_idx) + ".mlp.linear_fc2.weight",
             sizeof(bf16) * Padded_QWEN3_5_VISION_HIDDEN_SIZE
         );
-        this->mlp_fc1_weight[layer_idx].sync_to_device();
-        this->mlp_fc2_weight[layer_idx].sync_to_device();
+        if (!aie2_mode_) {
+            this->mlp_fc1_weight[layer_idx].sync_to_device();
+            this->mlp_fc2_weight[layer_idx].sync_to_device();
+        }
     }
     q4nx.load_weights(
         this->merger_norm_weight,
@@ -184,15 +197,12 @@ void D3VisionEncoder::init_weights(SafeTensors &q4nx){
         "model.visual.merger.norm.bias"
     );
 
-    this->merger_fc1_weight = merger_fc1_app.create_bo_buffer<bf16>(
-        Padded_QWEN3_5_MERGER_HIDDEN_SIZE*Padded_QWEN3_5_MERGER_HIDDEN_SIZE+Padded_QWEN3_5_MERGER_HIDDEN_SIZE
-
-    );
+    const size_t mfc1_sz = Padded_QWEN3_5_MERGER_HIDDEN_SIZE*Padded_QWEN3_5_MERGER_HIDDEN_SIZE+Padded_QWEN3_5_MERGER_HIDDEN_SIZE;
+    const size_t mfc2_sz = Padded_QWEN3_5_MERGER_HIDDEN_SIZE * std::max(Padded_QWEN3_5_MERGER_HIDDEN_SIZE, Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE) + Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE;
+    this->merger_fc1_weight = aie2_mode_ ? buffer<bf16>(mfc1_sz) : merger_fc1_app.create_bo_buffer<bf16>(mfc1_sz);
     // fc2 maps the merged hidden to the language model's hidden size: [out][merged], which is not square
     // (the chat engines' vision towers have out <= merged; d3-turbo's 27B has 5120 > 4608)
-    this->merger_fc2_weight = merger_fc2_app.create_bo_buffer<bf16>(
-        Padded_QWEN3_5_MERGER_HIDDEN_SIZE * std::max(Padded_QWEN3_5_MERGER_HIDDEN_SIZE, Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE) + Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE
-    );
+    this->merger_fc2_weight = aie2_mode_ ? buffer<bf16>(mfc2_sz) : merger_fc2_app.create_bo_buffer<bf16>(mfc2_sz);
     q4nx.load_weights(this->merger_fc1_weight,
         "model.visual.merger.linear_fc1.bias",
         0
@@ -250,7 +260,7 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
     hidden_state.resize((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
     memset(hidden_state.data(), 0, hidden_state.size() * sizeof(bf16)); // clear the buffer to avoid reading uninitialized data in case of partial tiles
 
-    {
+    if (!aie2_mode_) {
         bool ADD_BIAS= true;
 
         // pre-generate the mm runtime sequence
@@ -342,7 +352,28 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
         );
     }
 
-    {
+    if (aie2_mode_) {
+        mm_qkv_input = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
+        mm_qkv_output_mha_input = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE * 3);
+        mha_qkv_output_mm_o_input = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
+        mm_o_output_fc1_proj_input = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
+        mm_fc1_output_fc2_input = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE);
+        mm_fc2_output = buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
+
+        merger_fc1_input = buffer<bf16>((size_t)merger_seq_len_padded * Padded_QWEN3_5_MERGER_HIDDEN_SIZE);
+        merger_fc1_output_fc2_input = buffer<bf16>((size_t)merger_seq_len_padded * Padded_QWEN3_5_MERGER_HIDDEN_SIZE);
+        merger_fc2_output = buffer<bf16>((size_t)merger_seq_len_padded * Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE);
+
+        memset(mm_qkv_input.data(), 0, mm_qkv_input.size() * sizeof(bf16));
+        memset(mm_o_output_fc1_proj_input.data(), 0, mm_o_output_fc1_proj_input.size() * sizeof(bf16));
+        memset(mm_fc1_output_fc2_input.data(), 0, mm_fc1_output_fc2_input.size() * sizeof(bf16));
+        memset(mm_fc2_output.data(), 0, mm_fc2_output.size() * sizeof(bf16));
+        memset(mm_qkv_output_mha_input.data(), 0, mm_qkv_output_mha_input.size() * sizeof(bf16));
+        memset(mha_qkv_output_mm_o_input.data(), 0, mha_qkv_output_mm_o_input.size() * sizeof(bf16));
+        memset(merger_fc1_input.data(), 0, merger_fc1_input.size() * sizeof(bf16));
+        memset(merger_fc1_output_fc2_input.data(), 0, merger_fc1_output_fc2_input.size() * sizeof(bf16));
+        memset(merger_fc2_output.data(), 0, merger_fc2_output.size() * sizeof(bf16));
+    } else {
         // initialize the remainig buffer
         mm_qkv_input = qkv_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN3_5_VISION_HIDDEN_SIZE);
         mm_qkv_output_mha_input = qkv_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded*Padded_QWEN3_5_VISION_HIDDEN_SIZE*3);
@@ -610,10 +641,18 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
         #endif
 
         auto time_start_qkv_projection = std::chrono::high_resolution_clock::now();
-        mm_qkv_input.sync_to_device();
-        attn_qkv_weight[layer_idx].sync_to_device();
-        qkv_projection_app( mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
-        mm_qkv_output_mha_input.sync_from_device();
+        if (aie2_mode_) {
+            aie2_bridge_->vision_mm(mm_qkv_output_mha_input.data(), 3 * (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    mm_qkv_input.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    attn_qkv_weight[layer_idx].data(), seq_len,
+                                    (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE, 3 * (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    (int)MM_tile_K, (int)MM_tile_N, false);
+        } else {
+            mm_qkv_input.sync_to_device();
+            attn_qkv_weight[layer_idx].sync_to_device();
+            qkv_projection_app( mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
+            mm_qkv_output_mha_input.sync_from_device();
+        }
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
             header_print_r("DEBUG", "After QKV projection, before adding bias, hidden states");
@@ -724,7 +763,11 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
 
         // now mha
         auto time_start_mha = std::chrono::high_resolution_clock::now();
-        if (host_attn) {
+        if (aie2_mode_) {
+            aie2_bridge_->vision_mha(mha_qkv_output_mm_o_input.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                     mm_qkv_output_mha_input.data(), 3 * (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                     image_grid_thw, (int)QWEN3_5_VISION_NUM_HEADS, (int)QWEN3_5_VISION_HEAD_DIM);
+        } else if (host_attn) {
             // small segments: attention on the host. The array's attention is its own xclbin, so each layer would switch
             // hw_contexts twice (~2.7 ms each, more than the attention itself); no device work between the two matmuls
             const size_t HD = (size_t)QWEN3_5_VISION_NUM_HEADS * QWEN3_5_VISION_HEAD_DIM;
@@ -785,10 +828,18 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
 
         // now the o projection
         auto time_start_o_projection = std::chrono::high_resolution_clock::now();
-        mha_qkv_output_mm_o_input.sync_to_device();
-        o_proj_weight[layer_idx].sync_to_device();
-        o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
-        mm_o_output_fc1_proj_input.sync_from_device();
+        if (aie2_mode_) {
+            aie2_bridge_->vision_mm(mm_o_output_fc1_proj_input.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    mha_qkv_output_mm_o_input.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    o_proj_weight[layer_idx].data(), seq_len,
+                                    (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE, (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    (int)MM_tile_K, (int)MM_tile_N, false);
+        } else {
+            mha_qkv_output_mm_o_input.sync_to_device();
+            o_proj_weight[layer_idx].sync_to_device();
+            o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
+            mm_o_output_fc1_proj_input.sync_from_device();
+        }
 
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -872,11 +923,19 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
 
         // now to fc1
         auto time_start_fc1 = std::chrono::high_resolution_clock::now();
-        mm_o_output_fc1_proj_input.sync_to_device();
-        mlp_fc1_weight[layer_idx].sync_to_device();
-        mlp_fc2_weight[layer_idx].sync_to_device();
-        mlp_fc1_app( mm_o_output_fc1_proj_input,  mlp_fc1_weight[layer_idx],   mm_fc1_output_fc2_input );
-        // mm_fc1_output_fc2_input.sync_from_device();
+        if (aie2_mode_) {
+            aie2_bridge_->vision_mm(mm_fc1_output_fc2_input.data(), (int)Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE,
+                                    mm_o_output_fc1_proj_input.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    mlp_fc1_weight[layer_idx].data(), seq_len,
+                                    (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE, (int)Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE,
+                                    (int)MM_tile_K, (int)MM_tile_N, true);
+        } else {
+            mm_o_output_fc1_proj_input.sync_to_device();
+            mlp_fc1_weight[layer_idx].sync_to_device();
+            mlp_fc2_weight[layer_idx].sync_to_device();
+            mlp_fc1_app( mm_o_output_fc1_proj_input,  mlp_fc1_weight[layer_idx],   mm_fc1_output_fc2_input );
+            // mm_fc1_output_fc2_input.sync_from_device();
+        }
         auto time_end_fc1 = std::chrono::high_resolution_clock::now();
         #ifdef DEBUG_PRINT_ENCODE_TIME_DETAIL
             auto duration_fc1 = std::chrono::duration_cast<std::chrono::milliseconds>(time_end_fc1 - time_start_fc1).count();
@@ -916,8 +975,16 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
 
         // now do the fc2
         auto time_start_mlp_fc2 = std::chrono::high_resolution_clock::now();
-        mlp_fc2_app( mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
-        mm_fc2_output.sync_from_device();
+        if (aie2_mode_) {
+            aie2_bridge_->vision_mm(mm_fc2_output.data(), (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    mm_fc1_output_fc2_input.data(), (int)Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE,
+                                    mlp_fc2_weight[layer_idx].data(), seq_len,
+                                    (int)Padded_QWEN3_5_VISION_MLP_INTERMEDIATE_SIZE, (int)Padded_QWEN3_5_VISION_HIDDEN_SIZE,
+                                    (int)MM_tile_K, (int)MM_tile_N, false);
+        } else {
+            mlp_fc2_app( mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
+            mm_fc2_output.sync_from_device();
+        }
 
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -1013,16 +1080,29 @@ std::vector<std::vector<bf16>> D3VisionEncoder::encode(const d3_image_payload& p
         );
     }
 
-    merger_fc1_input.sync_to_device();
-    merger_fc1_weight.sync_to_device();
-    // merger_fc1_output_fc2_input.sync_to_device();
-    merger_fc2_weight.sync_to_device();
-    merger_fc1_app( merger_fc1_input,  merger_fc1_weight,   merger_fc1_output_fc2_input );
+    if (aie2_mode_) {
+        aie2_bridge_->vision_mm(merger_fc1_output_fc2_input.data(), (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE,
+                                merger_fc1_input.data(), (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE,
+                                merger_fc1_weight.data(), merger_seq_len,
+                                (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE, (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE,
+                                (int)MM_tile_K, (int)MM_tile_N, true);
+        aie2_bridge_->vision_mm(merger_fc2_output.data(), (int)Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE,
+                                merger_fc1_output_fc2_input.data(), (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE,
+                                merger_fc2_weight.data(), merger_seq_len,
+                                (int)Padded_QWEN3_5_MERGER_HIDDEN_SIZE, (int)Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE,
+                                (int)MM_tile_K, (int)MM_tile_N, false);
+    } else {
+        merger_fc1_input.sync_to_device();
+        merger_fc1_weight.sync_to_device();
+        // merger_fc1_output_fc2_input.sync_to_device();
+        merger_fc2_weight.sync_to_device();
+        merger_fc1_app( merger_fc1_input,  merger_fc1_weight,   merger_fc1_output_fc2_input );
 
-    //fc2
+        //fc2
 
-    merger_fc2_app( merger_fc1_output_fc2_input,  merger_fc2_weight,   merger_fc2_output );
-    merger_fc2_output.sync_from_device();
+        merger_fc2_app( merger_fc1_output_fc2_input,  merger_fc2_weight,   merger_fc2_output );
+        merger_fc2_output.sync_from_device();
+    }
 
     memcpy(final_deepstack_hidden_vector.data(), merger_fc2_output.data(), sizeof(bf16) *merger_seq_len * Padded_QWEN3_5_VISION_OUT_HIDDEN_SIZE);
     final_res.push_back(final_deepstack_hidden_vector);

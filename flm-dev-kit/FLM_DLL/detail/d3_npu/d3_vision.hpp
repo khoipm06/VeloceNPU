@@ -22,13 +22,17 @@
 void d3_vision_host_attention(bf16* out, const bf16* q, const bf16* k, const bf16* v, int L, int heads, int DH, int kv_stride,
                               float scale, std::vector<float>& kt_buf);
 
+namespace flm::d3_aie2 {
+class Aie2Bridge;
+}
+
 class D3VisionEncoder{
 
     public:
 
         ~D3VisionEncoder();
         void init_weights(SafeTensors &q4nx);
-        D3VisionEncoder(LM_Config config, npu_xclbin_manager *npu_instance);
+        D3VisionEncoder(LM_Config config, npu_xclbin_manager *npu_instance, flm::d3_aie2::Aie2Bridge *aie2_bridge = nullptr);
 
         /// \brief the merger output of every image, in payload order: back() is [sum of tokens][out hidden]
         std::vector<std::vector<bf16>> encode(const d3_image_payload& payload);
@@ -87,8 +91,10 @@ class D3VisionEncoder{
         // debug ptr for now
         std::string model_path;
 
-        npu_app_manager* fla;
-        npu_app_manager* proj;
+        npu_app_manager* fla = nullptr;
+        npu_app_manager* proj = nullptr;
+        flm::d3_aie2::Aie2Bridge* aie2_bridge_ = nullptr;
+        bool aie2_mode_ = false;
 
         // define the necessary bitstream no
         npu_app flash_attention_app;

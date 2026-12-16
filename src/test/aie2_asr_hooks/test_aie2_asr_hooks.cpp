@@ -13,6 +13,7 @@
 #include "minicpm_v_4_7_bf16_npu_aie2.hpp"
 #include "minicpm_v_4_7_q80_npu_aie2.hpp"
 #include "d1o_npu_aie2.hpp"
+#include "d3_npu_aie2.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -1097,6 +1098,108 @@ void test_d1o_bfp16_and_exact_split_scalar() {
     }
 }
 
+void test_d3_q4k_and_vision_unpack_scalar() {
+    // 1. Q4_K (vblocks=2, streams=1) dequantization parity across block boundaries
+    {
+        constexpr int N = 64;
+        constexpr int K = 512;
+        constexpr int blocks_per_row = K / flm::d3_aie2::kQbCols;
+        std::vector<uint8_t> w(static_cast<size_t>((N / flm::d3_aie2::kQbRows) * blocks_per_row) * flm::d3_aie2::kQ4kChunkBytes, 0);
+        auto bf_to_f = [](uint16_t b) -> float { return std::bit_cast<float>(static_cast<uint32_t>(b) << 16); };
+        auto f_to_bf = [](float f) -> uint16_t {
+            uint32_t u = std::bit_cast<uint32_t>(f);
+            u += 0x7fffU + ((u >> 16) & 1U);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        std::vector<uint16_t> expected(static_cast<size_t>(N) * K, 0);
+        for (int rb = 0; rb < N / flm::d3_aie2::kQbRows; ++rb) {
+            for (int cb = 0; cb < blocks_per_row; ++cb) {
+                uint8_t* blk = w.data() + flm::d3_aie2::block_offset(rb, cb, blocks_per_row, flm::d3_aie2::kQ4kChunkBytes, 2, 1);
+                uint8_t* s8 = blk;
+                uint8_t* m8 = blk + flm::d3_aie2::kQbGroups * flm::d3_aie2::kQbRows;
+                uint8_t* qs = blk + 2 * flm::d3_aie2::kQbGroups * flm::d3_aie2::kQbRows;
+                uint16_t* S = reinterpret_cast<uint16_t*>(qs + flm::d3_aie2::kQbCols * (flm::d3_aie2::kQbRows / 2));
+                uint16_t* negM = S + flm::d3_aie2::kQbRows;
+                for (int r = 0; r < flm::d3_aie2::kQbRows; ++r) {
+                    S[r] = f_to_bf(0.01f * static_cast<float>(rb * 5 + (r % 7) + 1));
+                    negM[r] = f_to_bf(-0.02f * static_cast<float>(cb * 3 + (r % 5) + 1));
+                    for (int g = 0; g < flm::d3_aie2::kQbGroups; ++g) {
+                        s8[g * flm::d3_aie2::kQbRows + r] = static_cast<uint8_t>((rb * 7 + cb * 3 + g + r) % 15 + 1);
+                        m8[g * flm::d3_aie2::kQbRows + r] = static_cast<uint8_t>((rb * 3 + cb * 5 + g * 2 + r) % 11);
+                    }
+                }
+                for (int c = 0; c < flm::d3_aie2::kQbCols; ++c) {
+                    for (int r = 0; r < flm::d3_aie2::kQbRows; ++r) {
+                        const uint8_t q = static_cast<uint8_t>((rb * 13 + cb * 7 + c * 3 + r) & 0x0FU);
+                        const int byte_idx = r >> 1;
+                        if ((r & 1) == 0) {
+                            qs[static_cast<size_t>(c) * (flm::d3_aie2::kQbRows / 2) + byte_idx] = q;
+                        } else {
+                            qs[static_cast<size_t>(c) * (flm::d3_aie2::kQbRows / 2) + byte_idx] |= static_cast<uint8_t>(q << 4);
+                        }
+                        const int g = c >> 5;
+                        const float val = static_cast<float>(q) * bf_to_f(S[r]) * static_cast<float>(s8[g * flm::d3_aie2::kQbRows + r]) +
+                                          bf_to_f(negM[r]) * static_cast<float>(m8[g * flm::d3_aie2::kQbRows + r]);
+                        expected[static_cast<size_t>(rb * flm::d3_aie2::kQbRows + r) * K + cb * flm::d3_aie2::kQbCols + c] = f_to_bf(val);
+                    }
+                }
+            }
+        }
+        constexpr int n0 = 19, k0 = 200, nv = 37, kv = 270, stride = 288;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xCAFEU);
+        flm::d3_aie2::dequant_q4k_submatrix_bf16(w.data(), K, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != expected[static_cast<size_t>(n0 + r) * K + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = kv; c < stride; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != 0xCAFEU) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::d3_aie2::dequant_q4k_submatrix_bf16 parity");
+    }
+
+    // 2. Blocked vision BF16 tile unpack parity
+    {
+        constexpr int N_pad = 128, K_pad = 128, tk = 64, tn = 64;
+        std::vector<uint16_t> raw(N_pad * K_pad), blocked(N_pad * K_pad, 0);
+        for (int n = 0; n < N_pad; ++n) {
+            for (int k = 0; k < K_pad; ++k) {
+                const uint16_t v = static_cast<uint16_t>((n * 313 + k * 29 + 11) & 0xFFFFU);
+                raw[static_cast<size_t>(n) * K_pad + k] = v;
+                const int nb = n / tn, kb = k / tk;
+                blocked[(static_cast<size_t>(nb) * (K_pad / tk) + kb) * (tn * tk) + (n % tn) * tk + (k % tk)] = v;
+            }
+        }
+        constexpr int n0 = 50, k0 = 40, nv = 45, kv = 55, stride = 64;
+        std::vector<uint16_t> dst(static_cast<size_t>(nv) * stride, 0xBEEFU);
+        flm::d3_aie2::unpack_vision_blocked_bf16_tile(blocked.data(), K_pad, tk, tn, dst.data(), stride, n0, k0, nv, kv);
+        bool ok = true;
+        for (int r = 0; r < nv && ok; ++r) {
+            for (int c = 0; c < kv; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != raw[static_cast<size_t>(n0 + r) * K_pad + (k0 + c)]) {
+                    ok = false;
+                    break;
+                }
+            }
+            for (int c = kv; c < stride; ++c) {
+                if (dst[static_cast<size_t>(r) * stride + c] != 0xBEEFU) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        check_true(ok, "flm::d3_aie2::unpack_vision_blocked_bf16_tile parity");
+    }
+}
+
 bool host_has_avx512() {
 #if defined(__GNUC__) || defined(__clang__)
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1161,6 +1264,7 @@ int main() {
     test_minicpm_v_q80_dequant_scalar();
     test_qwen3_5vl_dequant_and_vision_unpack_scalar();
     test_d1o_bfp16_and_exact_split_scalar();
+    test_d3_q4k_and_vision_unpack_scalar();
     if (g_failures != 0) {
         std::cerr << g_failures << " scalar test(s) failed\n";
         return EXIT_FAILURE;

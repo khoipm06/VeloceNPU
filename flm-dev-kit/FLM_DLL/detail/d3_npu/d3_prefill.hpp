@@ -35,6 +35,22 @@
 #include "cpu_functions.hpp"
 #include "d3_prefill_cpu.hpp"
 #include "d3_launch.hpp"
+#include "d3_npu_aie2.hpp"
+
+inline void d3_aie2_gemm_or_cpu(flm::d3_aie2::Aie2Bridge* aie2,
+                                bf16* dst,
+                                int ldy,
+                                const u8* w,
+                                const bf16* x,
+                                int ldx,
+                                int R,
+                                int K,
+                                int N) {
+    if (aie2 && aie2->gemm_q4k(dst, ldy, w, x, ldx, R, K, N)) {
+        return;
+    }
+    d3_cpu::dequant_mm(dst, ldy, w, x, ldx, R, K, N, d3_cpu::BODY_LAYOUT);
+}
 
 // ---------------------------------------------------------------------------
 // Prefill profiling: -DD3_PREFILL_PROFILE (zero cost otherwise). Same macros as the
@@ -341,6 +357,7 @@ struct d3_linear_block{
     d3_mm conv;                  //!< conv1d on the array (control-packet switch in the mm context), an app per segment length
     d3_launch* ll = nullptr;     //!< the context's switches (shared with attention)
     npu_app_manager* gemm_mgr = nullptr;
+    flm::d3_aie2::Aie2Bridge* aie2 = nullptr;
 
     std::vector<bf16> conv_in;   //!< one segment's conv input: KS - 1 zero state rows, then its rows
     std::vector<float> S;        //!< one segment's recurrent state [Hv][DK][DV], zeroed (or copied from a state-once cache) per segment
@@ -359,6 +376,10 @@ struct d3_linear_block{
     }
 
     void reserve(int R_padded) {
+        if (aie2) {
+            R_padded_old = R_padded;
+            return;
+        }
         if (R_padded_old == R_padded) return;
 #if D3_MM_ON_NPU
         if (qkv_proj.select(R_padded)) seq_gen->gen_dequant_mm_512(qkv_proj.seq(), R_padded, desc->D, desc->Linear_DQKV, desc->get_linear_qkv_offset(), (size_t)(desc->conv_kernel_size - 1) * desc->Linear_DQKV, 0);
@@ -384,6 +405,16 @@ struct d3_linear_block{
 
     void _in_proj(const d3_batch& b, buffer<u8>& proj_weights, bool qkv_to_host) {
         buffer<bf16>& qkv = sc->qkv;
+        if (aie2) {
+            const int DQKV = desc->Linear_DQKV;
+            d3_aie2_gemm_or_cpu(aie2, qkv_rows(), DQKV, proj_weights.data() + desc->get_linear_qkv_offset(),
+                                sc->x.data(), desc->D, b.R, desc->D, DQKV);
+            d3_aie2_gemm_or_cpu(aie2, sc->gate.data(), desc->Linear_DV, proj_weights.data() + desc->get_linear_g_offset(),
+                                sc->x.data(), desc->D, b.R, desc->D, desc->Linear_DV);
+            D3_RIG_DUMP(_n("gdn.z"), sc->gate.data(), b.segs[0].len, desc->Linear_DV, desc->Linear_DV);
+            d3_cpu::silu_inplace(sc->gate.data(), (size_t)b.R * desc->Linear_DV);
+            return;
+        }
 #if D3_MM_ON_NPU
         qkv_proj(qkv, sc->x, proj_weights);
         g_proj(sc->gate, sc->x, proj_weights);
@@ -419,7 +450,7 @@ struct d3_linear_block{
         // conv1d on the array: one segment from a zero state (the common prompt); rig builds dump the host copy
         bool conv_npu = false;
 #if D3_MM_ON_NPU && !defined(FLM_USE_HRX) && !defined(D3_RIG)
-        conv_npu = ll && d3_launch_ensure(*ll, gemm_mgr) && ll->has_conv && b.segs.size() == 1 &&
+        conv_npu = !aie2 && ll && d3_launch_ensure(*ll, gemm_mgr) && ll->has_conv && b.segs.size() == 1 &&
                    !b.segs[0].dependent && !b.segs[0].save && b.segs[0].len >= d3_conv_array_min() &&
                    (uint32_t)(b.segs[0].len + KS - 1) <= d3_npu_sequence::CONV_MAX_L_IN &&
                    desc->Linear_DQ % 1024 == 0 && desc->Linear_DQ == desc->Linear_DK;
@@ -497,6 +528,10 @@ struct d3_linear_block{
         D3_RIG_DUMP(_n("gdn.norm"), sc->after_mix.data(), b.segs[0].len, desc->Linear_DV, desc->Linear_DV);
         PREFILL_PROF_TICK("linear:gated_norm");
 
+        if (aie2) {
+            d3_aie2_gemm_or_cpu(aie2, sc->x.data(), desc->D, proj_weights.data() + desc->get_linear_o_offset(),
+                                sc->after_mix.data(), desc->Linear_DV, b.R, desc->Linear_DV, desc->D);
+        } else
 #if D3_MM_ON_NPU
         if (!d3_host_gemm("gdn_o")) {
             d3_round_gemm_input(sc->after_mix.data(), desc->Linear_DV, b.R, desc->Linear_DV);
@@ -538,6 +573,7 @@ struct d3_attn_block{
     npu_app_manager* attn_mgr = nullptr;
     bool attn_unavailable = false;
     npu_app_manager* gemm_mgr = nullptr;   //!< the mm xclbin's context: attention runs here when launchlib switches are on
+    flm::d3_aie2::Aie2Bridge* aie2 = nullptr;
     d3_launch* ll = nullptr;               //!< the context's control-packet switches (d3.switches); ll->ready = attention shares the mm context
     d3_mm attn;                        //!< an app per prompt length (len, or state << 32 | len for prefix_bidir's question run) in the current call (one per attention layer)
     d3_mm attn_state;                  //!< prefix_bidir's state run, an app per state length
@@ -554,6 +590,10 @@ struct d3_attn_block{
     std::string _n(const char* s) const { return "l" + std::to_string(layer_idx) + "." + s; }
 
     void reserve(int R_padded) {
+        if (aie2) {
+            R_padded_old = R_padded;
+            return;
+        }
         if (R_padded_old == R_padded) return;
 #if D3_MM_ON_NPU
         if (q_proj.select(R_padded)) seq_gen->gen_dequant_mm_512(q_proj.seq(), R_padded, desc->D, desc->DQ, desc->get_attn_q_offset(), 0, 0);
@@ -585,6 +625,7 @@ struct d3_attn_block{
 
     /// @brief attn.xclbin registered (now, on first use); false: attention stays on the host
     bool _array_ready() {
+        if (aie2) return false;
         if (attn_mgr) return true;
         if (attn_unavailable) return false;
         try {
@@ -696,6 +737,19 @@ struct d3_attn_block{
     ///        gate. On the array each host stage overlaps the next projection run.
     void _qkvg(d3_batch& b, buffer<u8>& proj_weights, bf16* q_norm_weight, bf16* k_norm_weight) {
         buffer<bf16> &q = sc->q, &k = sc->k, &v = sc->v, &g = sc->g, &g_sigmoid = sc->g_sigmoid;
+        if (aie2) {
+            const u8* w = proj_weights.data();
+            const bf16* x = sc->x.data();
+            const int D = desc->D;
+            d3_aie2_gemm_or_cpu(aie2, q.data(), desc->DQ, w + desc->get_attn_q_offset(), x, D, b.R, D, desc->DQ);
+            d3_aie2_gemm_or_cpu(aie2, g.data(), desc->DQ, w + desc->get_attn_g_offset(), x, D, b.R, D, desc->DQ);
+            d3_aie2_gemm_or_cpu(aie2, k.data(), desc->DK, w + desc->get_attn_k_offset(), x, D, b.R, D, desc->DK);
+            d3_aie2_gemm_or_cpu(aie2, v.data(), desc->DV, w + desc->get_attn_v_offset(), x, D, b.R, D, desc->DV);
+            cpu_func::_rope_rms_batch(q, desc->DQ, b.input_idx, b.R, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
+            cpu_func::_rope_rms_batch(k, desc->DK, b.input_idx, b.R, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
+            cpu_func::_sigmoid(g_sigmoid.data(), g.data(), b.R * desc->DQ);
+            return;
+        }
 #if D3_MM_ON_NPU
         q_proj(q, sc->x, proj_weights);
         q.sync_from_device();
@@ -812,6 +866,10 @@ struct d3_attn_block{
 
         cpu_func::_elementwise_mul(g.data(), g_sigmoid.data(), sc->after_mix.data(), b.R * desc->DQ);
         D3_RIG_DUMP(_n("attn.gated"), g.data(), L0, desc->DQ, desc->DQ);
+        if (aie2) {
+            d3_aie2_gemm_or_cpu(aie2, sc->x.data(), desc->D, proj_weights.data() + desc->get_attn_o_offset(),
+                                g.data(), desc->DQ, b.R, desc->DQ, desc->D);
+        } else
 #if D3_MM_ON_NPU
         if (!d3_host_gemm("attn_o")) {
             d3_round_gemm_input(g.data(), desc->DQ, b.R, desc->DQ);
@@ -841,6 +899,7 @@ struct d3_mlp_block{
 
     d3_mm upgate_proj, down_proj;
     d3_mm upgate_proj_hi;   //!< the second column part of passes whose up/gate result passes d3_bo_limit()
+    flm::d3_aie2::Aie2Bridge* aie2 = nullptr;
 
     d3_mlp_block(d3_desc* desc, d3_npu_sequence* seq_gen, npu_app_manager* gemm)
         : desc(desc), seq_gen(seq_gen) {
@@ -850,6 +909,10 @@ struct d3_mlp_block{
     std::string _n(const char* s) const { return "l" + std::to_string(layer_idx) + "." + s; }
 
     void reserve(int R_padded) {
+        if (aie2) {
+            R_padded_old = R_padded;
+            return;
+        }
         if (R_padded_old == R_padded) return;
 #if D3_MM_ON_NPU
         const auto parts = d3_upgate_pairs(R_padded, desc->intermediate_size);
@@ -871,6 +934,16 @@ struct d3_mlp_block{
         reserve(b.R_padded);
         buffer<bf16> &upgate = sc->upgate, &hid = sc->hid;
         const int IS = desc->intermediate_size;
+        if (aie2) {
+            d3_aie2_gemm_or_cpu(aie2, upgate.data(), IS * 2, proj_weights.data() + desc->get_upgate_offset(),
+                                sc->x.data(), desc->D, b.R, desc->D, IS * 2);
+            cpu_func::_exp_glu(hid.data(), upgate.data(), b.R, IS, 512);
+            D3_RIG_DUMP(_n("mlp.act"), hid.data(), b.segs[0].len, IS, IS);
+            d3_aie2_gemm_or_cpu(aie2, sc->x.data(), desc->D, proj_weights.data() + desc->get_down_offset(),
+                                hid.data(), IS, b.R, IS, desc->D);
+            D3_RIG_DUMP(_n("mlp.out"), sc->x.data(), b.segs[0].len, desc->D, desc->D);
+            return buffer<bf16>(sc->x.data(), (size_t)b.R * desc->D);
+        }
 #if D3_MM_ON_NPU
         const auto parts = d3_upgate_pairs(b.R_padded, IS);
         if (!parts.second) {
@@ -932,6 +1005,7 @@ struct d3_prefill_context{
     uint64_t tick = 0;
 
     npu_app_manager* gemm_app_manager = nullptr;
+    std::unique_ptr<flm::d3_aie2::Aie2Bridge> aie2_bridge;
     d3_launch ll;   //!< control-packet switches shared by the blocks (d3.switches)
     std::unique_ptr<d3_attn_block> attn_block;
     std::unique_ptr<d3_linear_block> linear_block;
@@ -939,17 +1013,27 @@ struct d3_prefill_context{
 
     d3_prefill_context(npu_xclbin_manager* npu, d3_desc* model_desc, d3_npu_sequence* seq_gen, LM_Config& config)
         : desc(model_desc), seq_gen(seq_gen), npu(npu) {
+        const bool is_aie2 = (npu && npu->get_device_gen() == npu_device::device_npu1);
+        if (is_aie2) {
+            const int max_k = std::max({(int)desc->D, (int)desc->intermediate_size, (int)desc->Linear_DV, (int)desc->DQ});
+            const int max_n = std::max({(int)desc->D, (int)desc->intermediate_size * 2, (int)desc->Linear_DQKV, (int)desc->DQ});
+            aie2_bridge = std::make_unique<flm::d3_aie2::Aie2Bridge>(npu, config.exec_path, max_k, max_n);
+            ll.tried = true;
+            ll.ready = false;
+        }
 #if D3_MM_ON_NPU
-        // mm_rtm2_glu.xclbin (FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512): the same Q4_K weights, dequantized in the core, with the
-        // activations converted to bfp16 and a native bfp16 multiply; same dispatch layout as mm.xclbin, 1.3-1.9x faster and closer to the
-        // fp32 result. Used when the model's xclbin folder has it; D3_NO_BFP_MM=1 keeps mm.xclbin.
-        const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-        const std::string bfp_mm = utils::path_join(xdir, "mm_rtm2_glu.xclbin");
-        const char* no_bfp = std::getenv("D3_NO_BFP_MM");
-        const bool use_bfp = std::filesystem::exists(bfp_mm) && !(no_bfp && no_bfp[0] == '1');
-        d3_bfp_kernel_loaded = use_bfp;
-        if (use_bfp) ll.file = utils::path_join(xdir, "d3.switches");   // built against mm_rtm2_glu (FLM_Xclbin/d3_switches)
-        gemm_app_manager = npu->register_xclbin(use_bfp ? bfp_mm : utils::path_join(xdir, "mm.xclbin"));
+        else {
+            // mm_rtm2_glu.xclbin (FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512): the same Q4_K weights, dequantized in the core, with the
+            // activations converted to bfp16 and a native bfp16 multiply; same dispatch layout as mm.xclbin, 1.3-1.9x faster and closer to the
+            // fp32 result. Used when the model's xclbin folder has it; D3_NO_BFP_MM=1 keeps mm.xclbin.
+            const std::string xdir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+            const std::string bfp_mm = utils::path_join(xdir, "mm_rtm2_glu.xclbin");
+            const char* no_bfp = std::getenv("D3_NO_BFP_MM");
+            const bool use_bfp = std::filesystem::exists(bfp_mm) && !(no_bfp && no_bfp[0] == '1');
+            d3_bfp_kernel_loaded = use_bfp;
+            if (use_bfp) ll.file = utils::path_join(xdir, "d3.switches");   // built against mm_rtm2_glu (FLM_Xclbin/d3_switches)
+            gemm_app_manager = npu->register_xclbin(use_bfp ? bfp_mm : utils::path_join(xdir, "mm.xclbin"));
+        }
 #else
         (void)config;
 #endif
@@ -958,6 +1042,14 @@ struct d3_prefill_context{
             utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
         mlp = std::make_unique<d3_mlp_block>(desc, seq_gen, gemm_app_manager);
         linear_block->ll = attn_block->ll = &ll;
+        if (aie2_bridge) {
+            linear_block->aie2 = attn_block->aie2 = mlp->aie2 = aie2_bridge.get();
+            attn_block->attn_unavailable = true;
+        }
+    }
+
+    void flush_profile() {
+        if (aie2_bridge) aie2_bridge->flush_profile();
     }
 
     /// @brief after_mix holds either mixer's output
@@ -1007,36 +1099,43 @@ struct d3_prefill_context{
         const size_t R = (size_t)R_padded;
         s->R_padded = R_padded;
         s->bytes = scratch_bytes(R_padded);
-        s->x = d3_cpu::scratch_alloc<bf16>(npu, R * desc->D);
-        s->gate = d3_cpu::scratch_alloc<bf16>(npu, R * desc->Linear_DV);
-        s->after_mix = d3_cpu::scratch_alloc<bf16>(npu, R * mix_cols());
+        auto alloc_bf16 = [&](size_t n) -> buffer<bf16> {
+            return aie2_bridge ? buffer<bf16>(n) : d3_cpu::scratch_alloc<bf16>(npu, n);
+        };
+        s->x = alloc_bf16(R * desc->D);
+        s->gate = alloc_bf16(R * desc->Linear_DV);
+        s->after_mix = alloc_bf16(R * mix_cols());
         // qkv: KS - 1 zero rows (conv state) ahead of the R projection rows; conv_qkv: the array's conv writes it
         const size_t lead = (size_t)(desc->conv_kernel_size - 1) * desc->Linear_DQKV;
-        s->qkv = d3_cpu::scratch_alloc<bf16>(npu, R * desc->Linear_DQKV + lead);
+        s->qkv = alloc_bf16(R * desc->Linear_DQKV + lead);
         std::fill(s->qkv.data(), s->qkv.data() + lead, bf16(0.0f));
-        s->qkv.sync_to_device();
-        s->conv_qkv = d3_cpu::scratch_alloc<bf16>(npu, R * desc->Linear_DQKV);
+        if (!aie2_bridge) s->qkv.sync_to_device();
+        s->conv_qkv = alloc_bf16(R * desc->Linear_DQKV);
         s->alpha_beta = buffer<float>(R * desc->linear_num_v_heads * 2);
-        s->q = d3_cpu::scratch_alloc<bf16>(npu, R * desc->DQ);
-        s->k = d3_cpu::scratch_alloc<bf16>(npu, R * desc->DK);
-        s->v = d3_cpu::scratch_alloc<bf16>(npu, R * desc->DV);
-        s->g = d3_cpu::scratch_alloc<bf16>(npu, R * desc->DQ);
+        s->q = alloc_bf16(R * desc->DQ);
+        s->k = alloc_bf16(R * desc->DK);
+        s->v = alloc_bf16(R * desc->DV);
+        s->g = alloc_bf16(R * desc->DQ);
         s->g_sigmoid = buffer<bf16>(R * desc->DQ);
+        if (aie2_bridge) {
+            s->upgate = buffer<bf16>(R * desc->intermediate_size * 2);
+        } else {
 #if D3_MM_ON_NPU
-        const auto parts = d3_upgate_pairs(R_padded, desc->intermediate_size);
-        s->upgate = d3_cpu::scratch_alloc<bf16>(npu, R * parts.first * 1024);
-        if (parts.second) s->upgate_hi = d3_cpu::scratch_alloc<bf16>(npu, R * parts.second * 1024);
+            const auto parts = d3_upgate_pairs(R_padded, desc->intermediate_size);
+            s->upgate = d3_cpu::scratch_alloc<bf16>(npu, R * parts.first * 1024);
+            if (parts.second) s->upgate_hi = d3_cpu::scratch_alloc<bf16>(npu, R * parts.second * 1024);
 #else
-        s->upgate = d3_cpu::scratch_alloc<bf16>(npu, R * desc->intermediate_size * 2);
+            s->upgate = d3_cpu::scratch_alloc<bf16>(npu, R * desc->intermediate_size * 2);
 #endif
-        s->hid = d3_cpu::scratch_alloc<bf16>(npu, R * desc->intermediate_size);
+        }
+        s->hid = alloc_bf16(R * desc->intermediate_size);
         // padding rows of every GEMM input stay zero (finite) for the life of the buffers
         for (buffer<bf16>* b : {&s->x, &s->after_mix, &s->gate, &s->hid}) {
             memset(b->data(), 0, b->size() * sizeof(bf16));
             // Flush the memset before the array writes these BOs. Otherwise its dirty cache lines
             // are written back over the array's output by the next sync_from_device(): `gate`
             // (written only by the g projection) came back with random 64-byte runs of zeros.
-            d3_cpu::scratch_push(*b);
+            if (!aie2_bridge) d3_cpu::scratch_push(*b);
         }
         return s;
     }
@@ -1075,8 +1174,10 @@ struct d3_prefill_context{
         const std::string ln = "l" + std::to_string(layer_idx) + ".";
 
         cpu_func::_rms_norm(sc->x, residual, rms_weights.data(), desc->D, b.R, 0, 0);
-        d3_round_gemm_input(sc->x.data(), desc->D, b.R, desc->D);
-        d3_cpu::scratch_push(sc->x);
+        if (!aie2_bridge) {
+            d3_round_gemm_input(sc->x.data(), desc->D, b.R, desc->D);
+            d3_cpu::scratch_push(sc->x);
+        }
         D3_RIG_DUMP(ln + "in_norm", sc->x.data(), b.segs[0].len, desc->D, desc->D);
         PREFILL_PROF_TICK("layer:input_rms_norm");
 
@@ -1091,8 +1192,10 @@ struct d3_prefill_context{
         cpu_func::_residual_add(residual, block_output, residual, (size_t)b.R * desc->D);
 
         cpu_func::_rms_norm(sc->x, residual, rms_weights.data() + desc->D, desc->D, b.R, 0, 0);
-        d3_round_gemm_input(sc->x.data(), desc->D, b.R, desc->D);
-        d3_cpu::scratch_push(sc->x);
+        if (!aie2_bridge) {
+            d3_round_gemm_input(sc->x.data(), desc->D, b.R, desc->D);
+            d3_cpu::scratch_push(sc->x);
+        }
         D3_RIG_DUMP(ln + "post_norm", sc->x.data(), b.segs[0].len, desc->D, desc->D);
         PREFILL_PROF_TICK("layer:post_attn_rms_norm");
 

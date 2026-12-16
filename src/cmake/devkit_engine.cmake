@@ -178,6 +178,24 @@ function(flm_add_devkit_engine target_name)
             endif()
         endif()
         target_sources("${target_name}" PRIVATE ${_qwen3_5vl_extra} ${_qwen3_5vl_dequant})
+    elseif(target_name STREQUAL "d3_npu")
+        target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
+        if(NOT MSVC)
+            target_compile_options("${target_name}" PRIVATE -mavx512bf16)
+        endif()
+        file(GLOB _d3_extra CONFIGURE_DEPENDS
+            "${_devkit_root}/detail/gemm/*.cpp"
+            "${_devkit_root}/detail/vision_common/*.cpp"
+        )
+        list(APPEND _d3_extra
+            "${_devkit_root}/detail/qwen3_5vl_npu/rot_pos_emb.cpp"
+            "${_devkit_root}/detail/qwen3_5vl_npu/qwen3_5vision_prefill_helper.cpp"
+        )
+        file(GLOB _d3_dequant CONFIGURE_DEPENDS "${_devkit_root}/detail/dequant/*.cpp")
+        if(NOT MSVC AND _d3_dequant)
+            set_source_files_properties(${_d3_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+        target_sources("${target_name}" PRIVATE ${_d3_extra} ${_d3_dequant})
     endif()
 
     find_package(OpenMP REQUIRED)
