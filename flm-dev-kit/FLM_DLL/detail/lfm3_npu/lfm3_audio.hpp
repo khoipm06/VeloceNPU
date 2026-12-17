@@ -296,12 +296,34 @@ public:
 
         // Stage 1: conv_in(1 -> C, k=3, s=2, p=1) + SiLU -> layout [M1, T1, C] BF16
         // Convert input mel to BF16 first (matching HF `input_features.to(conv_in.weight.dtype)`).
-        std::vector<float> mel_bf(static_cast<size_t>(M0) * T0);
-        for (size_t i = 0; i < mel_bf.size(); ++i) mel_bf[i] = bf2f(f2bf(mel[i]));
+        const size_t mel_cnt = static_cast<size_t>(M0) * static_cast<size_t>(T0);
+        std::vector<float> mel_bf(mel_cnt);
+        {
+            size_t i = 0;
+#if FLM_Q4NX_HAS_AVX512
+            for (; i + 16 <= mel_cnt; i += 16) {
+                const __m512 v = _mm512_loadu_ps(mel + i);
+                _mm512_storeu_ps(mel_bf.data() + i, bf16_to_f32_512(f2bf_512(v)));
+            }
+#endif
+            for (; i < mel_cnt; ++i) mel_bf[i] = bf2f(f2bf(mel[i]));
+        }
+
+        // Transpose [C, 9] -> [9, C] once (only 9*C*2 bytes = 4.5 KB for C=256) for 16-wide AVX-512 over C.
+        auto transpose_c9_to_9c = [C](const std::vector<uint16_t>& w_c9) {
+            std::vector<uint16_t> w_9c(static_cast<size_t>(9) * static_cast<size_t>(C));
+            for (int c = 0; c < C; ++c) {
+                for (int k = 0; k < 9; ++k) {
+                    w_9c[static_cast<size_t>(k) * C + c] = w_c9[static_cast<size_t>(c) * 9 + k];
+                }
+            }
+            return w_9c;
+        };
 
         if (static_cast<int64_t>(M1) * static_cast<int64_t>(T1) > std::numeric_limits<int>::max()) {
             throw std::runtime_error("lfm3_audio: downsampler spatial-temporal dimensions overflow");
         }
+        const std::vector<uint16_t> conv_in_9c = transpose_c9_to_9c(ds_conv_in_w);
         std::vector<uint16_t> s1(static_cast<size_t>(M1) * T1 * C);
         #pragma omp parallel for collapse(2) if (static_cast<int64_t>(M1) * T1 >= 32) num_threads(host_threads()) schedule(static)
         for (int m = 0; m < M1; ++m) {
@@ -317,7 +339,20 @@ public:
                                                  : 0.0f;
                     }
                 }
-                for (int c = 0; c < C; ++c) {
+                int c = 0;
+#if FLM_Q4NX_HAS_AVX512
+                for (; c + 16 <= C; c += 16) {
+                    __m512 acc = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ds_conv_in_b.data() + c)));
+                    for (int k = 0; k < 9; ++k) {
+                        const __m512 wv = bf16_to_f32_512(_mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(conv_in_9c.data() + static_cast<size_t>(k) * C + c)));
+                        acc = _mm512_fmadd_ps(wv, _mm512_set1_ps(patch[k]), acc);
+                    }
+                    const __m512 rounded = bf16_to_f32_512(f2bf_512(acc));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), f2bf_512(silu_ps_avx512(rounded)));
+                }
+#endif
+                for (; c < C; ++c) {
                     const uint16_t* wc = ds_conv_in_w.data() + static_cast<size_t>(c) * 9;
                     float acc = bf2f(ds_conv_in_b[static_cast<size_t>(c)]);
                     for (int k = 0; k < 9; ++k) acc += bf2f(wc[k]) * patch[k];
@@ -335,12 +370,34 @@ public:
             if (N_pos64 <= 0 || N_pos64 > std::numeric_limits<int>::max()) {
                 throw std::runtime_error("lfm3_audio: downsampler stage position count overflow");
             }
+            const std::vector<uint16_t> dw_w_9c = transpose_c9_to_9c(dw_w);
             std::vector<uint16_t> dw_out(static_cast<size_t>(N_pos64) * C);
             #pragma omp parallel for collapse(2) if (N_pos64 >= 16) num_threads(host_threads()) schedule(static)
             for (int m = 0; m < Mo; ++m) {
                 for (int t = 0; t < To; ++t) {
                     uint16_t* dst = &dw_out[(static_cast<size_t>(m) * To + t) * C];
-                    for (int c = 0; c < C; ++c) {
+                    int c = 0;
+#if FLM_Q4NX_HAS_AVX512
+                    for (; c + 16 <= C; c += 16) {
+                        __m512 acc = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(dw_b.data() + c)));
+                        for (int km = 0; km < 3; ++km) {
+                            const int mi = m * 2 + km - 1;
+                            if (mi < 0 || mi >= Mi) continue;
+                            for (int kt = 0; kt < 3; ++kt) {
+                                const int ti = t * 2 + kt - 1;
+                                if (ti < 0 || ti >= Ti) continue;
+                                const uint16_t* wp = dw_w_9c.data() + static_cast<size_t>(km * 3 + kt) * C + c;
+                                const uint16_t* ip = &in[(static_cast<size_t>(mi) * Ti + ti) * C + c];
+                                acc = _mm512_fmadd_ps(
+                                    bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp))),
+                                    bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ip))),
+                                    acc);
+                            }
+                        }
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), f2bf_512(acc));
+                    }
+#endif
+                    for (; c < C; ++c) {
                         const uint16_t* wc = dw_w.data() + static_cast<size_t>(c) * 9;
                         float acc = bf2f(dw_b[static_cast<size_t>(c)]);
                         for (int km = 0; km < 3; ++km) {
@@ -475,15 +532,8 @@ public:
             inv_freq[static_cast<size_t>(i)] = static_cast<float>(
                 1.0 / std::pow(cfg.rope_theta, static_cast<double>(2 * i) / static_cast<double>(DH)));
         }
-        std::vector<float> cos_tbl(static_cast<size_t>(T) * half_dh);
-        std::vector<float> sin_tbl(static_cast<size_t>(T) * half_dh);
-        for (int t = 0; t < T; ++t) {
-            for (int i = 0; i < half_dh; ++i) {
-                const float a = static_cast<float>(t) * inv_freq[static_cast<size_t>(i)];
-                cos_tbl[static_cast<size_t>(t) * half_dh + i] = std::cos(a);
-                sin_tbl[static_cast<size_t>(t) * half_dh + i] = std::sin(a);
-            }
-        }
+        std::vector<float> cos_tbl, sin_tbl;
+        fill_rope_tables(cos_tbl, sin_tbl, inv_freq.data(), half_dh, 0, T);
 
         // Scratch buffers
         std::vector<uint16_t> h(static_cast<size_t>(T) * D);

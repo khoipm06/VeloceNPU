@@ -165,7 +165,10 @@ jobs:
             http_guard
             d1_contract
             d3_contract
+            d3_compose
+            d3_video
             chat_continue
+            chat_gemma4_args
             message_roles
             chat_protocols
             chat_tools
@@ -173,6 +176,7 @@ jobs:
             special_token_ids
             ignore_eos
             gemma4_12b_thought
+            inkling2_vision
             prompt_reuse
             error_model
             device_load
@@ -181,6 +185,7 @@ jobs:
             log_privacy
             local_model_npu
             model_config_tolerance
+            model_frontend
             model_list_path
             oga_hipep_linux
             prefix_slot_cache

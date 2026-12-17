@@ -171,15 +171,8 @@ inline float lfm3_silu_f32(float x) {
 }
 
 inline void add_bias_bf16(uint16_t* y, int n, int cols, const uint16_t* bias) {
-    if (!bias) return;
-    using namespace flm::q4nx;
-    #pragma omp parallel for if (n >= 16) num_threads(host_threads()) schedule(static)
-    for (int r = 0; r < n; ++r) {
-        uint16_t* row = y + static_cast<size_t>(r) * cols;
-        for (int c = 0; c < cols; ++c) {
-            row[c] = f2bf(bf2f(row[c]) + bf2f(bias[c]));
-        }
-    }
+    if (!bias || !y || n <= 0 || cols <= 0) return;
+    flm::q4nx::add_bias_rows_bf16(y, cols, bias, n, cols);
 }
 
 struct VisionConfig {
