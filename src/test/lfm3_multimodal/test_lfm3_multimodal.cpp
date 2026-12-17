@@ -3,6 +3,7 @@
 ///        quantization round-trip fidelity, and atomic packaging.
 
 #include "models/lfm3/lfm3_q4nx_convert.hpp"
+#include "chat/tool_images.hpp"
 #include "input_audio_extract.hpp"
 #include "models/lfm3/lfm3_media_preprocess.hpp"
 #include "modules/aie2_q4nx_host.hpp"
@@ -1818,6 +1819,64 @@ void test_input_audio_extract() {
     std::cout << "  input_audio_extract schema validation ok\n";
 }
 
+void test_tool_image_cache_key_binding() {
+    using ojson = nlohmann::ordered_json;
+    const std::vector<uint16_t> pixels(64, 0x3F80u);
+    const uint64_t raw_hash = flm::lfm3::lfm3_media_content_hash(
+        0xcbf29ce484222325ull, 4, 4, pixels.data(), pixels.size() * sizeof(uint16_t));
+    REQUIRE(raw_hash != 0);
+
+    // User image at index 0 stays unbound; tool images at index 1..2 bind to call ID and ordered content.
+    flm::chat::ToolImageCacheKeys keys_a;
+    const ojson tool_a = {
+        {"role", "tool"},
+        {"tool_call_id", "call_1"},
+        {"content", ojson::array({
+            {{"type", "text"}, {"text", "Before"}},
+            {{"type", "image"}},
+            {{"type", "text"}, {"text", "After"}}
+        })},
+        {"images", ojson::array({"data:image/png;base64,AAA"})}
+    };
+    keys_a.record(tool_a, 1, 2);
+    REQUIRE(keys_a.bind(0, raw_hash) == raw_hash);
+    const uint64_t bound_a = keys_a.bind(1, raw_hash);
+    REQUIRE(bound_a != 0);
+    REQUIRE(bound_a != raw_hash);
+
+    // Distinct tool_call_id with identical image pixels produces a distinct cache key.
+    flm::chat::ToolImageCacheKeys keys_b;
+    ojson tool_b = tool_a;
+    tool_b["tool_call_id"] = "call_2";
+    keys_b.record(tool_b, 1, 2);
+    REQUIRE(keys_b.bind(1, raw_hash) != bound_a);
+
+    // Distinct trailing text with identical call_id and pixels also produces a distinct cache key.
+    flm::chat::ToolImageCacheKeys keys_c;
+    ojson tool_c = tool_a;
+    tool_c["content"][2]["text"] = "After2";
+    keys_c.record(tool_c, 1, 2);
+    REQUIRE(keys_c.bind(1, raw_hash) != bound_a);
+
+    // Verify Lfm3AudioEncoder::transpose_c9_to_9c exact indexing.
+    const int C = 32;
+    std::vector<uint16_t> w_c9(static_cast<size_t>(C) * 9);
+    for (int c = 0; c < C; ++c) {
+        for (int k = 0; k < 9; ++k) {
+            w_c9[static_cast<size_t>(c) * 9 + k] = static_cast<uint16_t>(c * 16 + k);
+        }
+    }
+    const auto w_9c = flm::lfm3::Lfm3AudioEncoder::transpose_c9_to_9c(w_c9, C);
+    REQUIRE(w_9c.size() == w_c9.size());
+    for (int k = 0; k < 9; ++k) {
+        for (int c = 0; c < C; ++c) {
+            REQUIRE(w_9c[static_cast<size_t>(k) * C + c] == static_cast<uint16_t>(c * 16 + k));
+        }
+    }
+
+    std::cout << "  tool_image_cache_key_binding & audio 9xC transpose ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1831,6 +1890,7 @@ int main() {
     test_converter_and_media_hardening();
     test_media_preprocessing();
     test_input_audio_extract();
+    test_tool_image_cache_key_binding();
     std::cout << "All LFM3 multimodal tests passed!\n";
     return 0;
 }
