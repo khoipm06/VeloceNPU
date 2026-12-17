@@ -591,16 +591,21 @@ public:
         return gemm_bf16_tiled(
             M, K, N, X, ldx, Y, ldy,
             TileBFillerStrided([B, ldb](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
-                for (int r = 0; r < n_valid; ++r) {
-                    std::memcpy(dst + static_cast<size_t>(r) * dst_stride,
-                                B + static_cast<size_t>(n0 + r) * ldb + k0,
-                                static_cast<size_t>(k_valid) * sizeof(uint16_t));
+                const size_t row_bytes = static_cast<size_t>(k_valid) * sizeof(uint16_t);
+                if (dst_stride == k_valid && ldb == k_valid && k0 == 0) {
+                    std::memcpy(dst, B + static_cast<size_t>(n0) * ldb, static_cast<size_t>(n_valid) * row_bytes);
+                } else {
+                    for (int r = 0; r < n_valid; ++r) {
+                        std::memcpy(dst + static_cast<size_t>(r) * dst_stride,
+                                    B + static_cast<size_t>(n0 + r) * ldb + k0,
+                                    row_bytes);
+                    }
                 }
             }));
     }
 
 private:
-    static constexpr int kAPoolSlots = 8;
+    static constexpr int kMaxAPoolSlots = 16;
 
     struct OverlayRuntime {
         OverlayShape shape;
@@ -608,10 +613,11 @@ private:
         xrt::kernel kernel;
         xrt::bo instr_bo;
         uint32_t ninstr = 0;
-        xrt::bo a_bo[kAPoolSlots];
+        int a_pool_slots = 8;
+        xrt::bo a_bo[kMaxAPoolSlots];
         xrt::bo b_bo[2];
         xrt::bo c_bo[2];
-        uint16_t* a_map[kAPoolSlots] = {};
+        uint16_t* a_map[kMaxAPoolSlots] = {};
         uint16_t* b_map[2] = {nullptr, nullptr};
         float* c_map[2] = {nullptr, nullptr};
         xrt::run run[2];
@@ -651,7 +657,11 @@ private:
         const size_t b_bytes = static_cast<size_t>(rt.shape.N) * rt.shape.K * sizeof(uint16_t);
         const size_t c_bytes = static_cast<size_t>(rt.shape.M) * rt.shape.N * sizeof(float);
 
-        for (int as = 0; as < kAPoolSlots; ++as) {
+        // Use 16 A-pool slots for small-A overlays (<= 256 KiB/slot, e.g. 128x512, 256x512)
+        // so 9..16 M-strip GEMMs (Whisper M=1500, EmbedGemma M=2048) retain 100% A-tile reuse
+        // across N tiles instead of FIFO-thrashing an 8-slot pool.
+        rt.a_pool_slots = (a_bytes <= 256u * 1024u) ? kMaxAPoolSlots : 8;
+        for (int as = 0; as < rt.a_pool_slots; ++as) {
             rt.a_bo[as] = xrt::bo(*device_, a_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(3));
             rt.a_map[as] = rt.a_bo[as].map<uint16_t*>();
             std::memset(rt.a_map[as], 0, a_bytes);
@@ -682,15 +692,23 @@ private:
     }
 
     struct SlotCache {
-        int a_m0[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
-        int a_mv[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
-        int a_k0[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
-        int a_kv[kAPoolSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        int a_m0[kMaxAPoolSlots];
+        int a_mv[kMaxAPoolSlots];
+        int a_k0[kMaxAPoolSlots];
+        int a_kv[kMaxAPoolSlots];
         int a_next_evict = 0;
         int b_k0[2] = {-1, -1};
         int b_kv[2] = {-1, -1};
         int b_n0[2] = {-1, -1};
         int b_nv[2] = {-1, -1};
+        SlotCache() {
+            for (int i = 0; i < kMaxAPoolSlots; ++i) {
+                a_m0[i] = -1;
+                a_mv[i] = -1;
+                a_k0[i] = -1;
+                a_kv[i] = -1;
+            }
+        }
     };
 
     std::pair<int, int> prepare_slot(OverlayRuntime& rt,
@@ -704,8 +722,9 @@ private:
                                      const TileBFillerStrided& fill_b) {
         const auto t0 = std::chrono::steady_clock::now();
 
+        const int a_slots = rt.a_pool_slots;
         int target_a = -1;
-        for (int as = 0; as < kAPoolSlots; ++as) {
+        for (int as = 0; as < a_slots; ++as) {
             if (cache.a_m0[as] == job.m0 && cache.a_mv[as] == job.m_valid &&
                 cache.a_k0[as] == job.k0 && cache.a_kv[as] == job.k_valid) {
                 target_a = as;
@@ -715,26 +734,29 @@ private:
         if (target_a < 0) {
             target_a = cache.a_next_evict;
             if (target_a == in_flight_a) {
-                target_a = (target_a + 1) % kAPoolSlots;
+                target_a = (target_a + 1) % a_slots;
             }
-            cache.a_next_evict = (target_a + 1) % kAPoolSlots;
+            cache.a_next_evict = (target_a + 1) % a_slots;
             uint16_t* a_dst = rt.a_map[target_a];
-            for (int r = 0; r < job.m_valid; ++r) {
-                uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
-                std::memcpy(row_dst,
-                            X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
-                            static_cast<size_t>(job.k_valid) * sizeof(uint16_t));
-                if (job.k_valid < job.k_len) {
-                    std::memset(row_dst + job.k_valid, 0,
-                                static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t));
+            const size_t valid_a_bytes =
+                static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
+            if (job.k_valid == job.k_len && ldx == job.k_len && job.k0 == 0) {
+                std::memcpy(a_dst, X + static_cast<size_t>(job.m0) * ldx, valid_a_bytes);
+            } else {
+                const size_t copy_bytes = static_cast<size_t>(job.k_valid) * sizeof(uint16_t);
+                const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
+                for (int r = 0; r < job.m_valid; ++r) {
+                    uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
+                    std::memcpy(row_dst,
+                                X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
+                                copy_bytes);
+                    if (pad_bytes > 0) {
+                        std::memset(row_dst + job.k_valid, 0, pad_bytes);
+                    }
                 }
             }
-            if (job.m_valid < rt.shape.M) {
-                std::memset(a_dst + static_cast<size_t>(job.m_valid) * job.k_len,
-                            0,
-                            static_cast<size_t>(rt.shape.M - job.m_valid) * job.k_len * sizeof(uint16_t));
-            }
-            rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            // Rows [m_valid, rt.shape.M) only affect output rows >= m_valid, which are never synced or read.
+            rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_a_bytes, 0);
             cache.a_m0[target_a] = job.m0;
             cache.a_mv[target_a] = job.m_valid;
             cache.a_k0[target_a] = job.k0;
@@ -763,12 +785,10 @@ private:
                     std::memset(b_dst + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
                 }
             }
-            if (job.n_valid < job.n_len) {
-                std::memset(b_dst + static_cast<size_t>(job.n_valid) * job.k_len,
-                            0,
-                            static_cast<size_t>(job.n_len - job.n_valid) * job.k_len * sizeof(uint16_t));
-            }
-            rt.b_bo[target_b].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            // Rows [n_valid, job.n_len) only affect output columns >= n_valid, which are never read.
+            const size_t valid_b_bytes =
+                static_cast<size_t>(job.n_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
+            rt.b_bo[target_b].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes, 0);
             cache.b_k0[target_b] = job.k0;
             cache.b_kv[target_b] = job.k_valid;
             cache.b_n0[target_b] = job.n0;

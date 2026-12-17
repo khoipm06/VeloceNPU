@@ -334,10 +334,11 @@ inline int q4nx_clamp_round_int(float v, int lo, int hi) noexcept {
     return std::clamp(static_cast<int>(std::nearbyint(v)), lo, hi);
 }
 
-/// \brief Quantize a row-major FP32 matrix `[rows, cols]` into plain-block-order Q4NX
-///        (Q4_0 signed when `is_signed == true`, Q4_1 unsigned when `is_signed == false`).
-/// \note `rows` must be a positive multiple of 32 and `cols` a positive multiple of 256.
-inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_signed, std::vector<uint8_t>& dst) {
+namespace detail {
+
+template <typename SrcT, typename ToFloat>
+inline void quantize_matrix_q4nx_impl(const SrcT* src, int rows, int cols, bool is_signed,
+                                      std::vector<uint8_t>& dst, ToFloat to_f32) {
     if (!src || rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
         throw std::runtime_error("lfm3_q4nx_convert: matrix shape not aligned to 32x256");
     }
@@ -358,12 +359,12 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
                 uint8_t qbuf[kQ4nxRowChunk][kQ4nxGroupSize];
 
                 for (int r = 0; r < kQ4nxRowChunk; ++r) {
-                    const float* row = src + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
+                    const SrcT* row = src + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
                     // Bound finite inputs so Q4_1 span (<= 2*kMaxQ4Input) keeps 15*d_eff + min_eff finite in FP32/BF16.
                     constexpr float kMaxQ4Input = 1.6e38f;
                     float vals[kQ4nxGroupSize];
                     for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                        const float v = row[k];
+                        const float v = to_f32(row[k]);
                         vals[k] = q4nx_is_finite_f32(v) ? std::clamp(v, -kMaxQ4Input, kMaxQ4Input) : 0.0f;
                     }
                     if (is_signed) {
@@ -429,94 +430,18 @@ inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_s
     }
 }
 
+} // namespace detail
+
+/// \brief Quantize a row-major FP32 matrix `[rows, cols]` into plain-block-order Q4NX
+///        (Q4_0 signed when `is_signed == true`, Q4_1 unsigned when `is_signed == false`).
+/// \note `rows` must be a positive multiple of 32 and `cols` a positive multiple of 256.
+inline void quantize_matrix_q4nx(const float* src, int rows, int cols, bool is_signed, std::vector<uint8_t>& dst) {
+    detail::quantize_matrix_q4nx_impl(src, rows, cols, is_signed, dst, [](float v) noexcept { return v; });
+}
+
 /// \brief Quantize a row-major BF16 matrix `[rows, cols]` into plain-block-order Q4NX.
 inline void quantize_bf16_matrix_q4nx(const uint16_t* src_bf16, int rows, int cols, bool is_signed, std::vector<uint8_t>& dst) {
-    if (!src_bf16 || rows <= 0 || cols <= 0 || (rows % kQ4nxRowChunk) != 0 || (cols % kQ4nxColChunk) != 0) {
-        throw std::runtime_error("lfm3_q4nx_convert: matrix shape not aligned to 32x256");
-    }
-    const int rbs = rows / kQ4nxRowChunk;
-    const int cbs = cols / kQ4nxColChunk;
-    dst.assign(static_cast<size_t>(rbs) * static_cast<size_t>(cbs) * kQ4nxBlockBytes, 0);
-
-    #pragma omp parallel for schedule(static) if (static_cast<size_t>(rbs) * static_cast<size_t>(cbs) >= 16)
-    for (int rb = 0; rb < rbs; ++rb) {
-        for (int cb = 0; cb < cbs; ++cb) {
-            uint8_t* blk = dst.data() + (static_cast<size_t>(rb) * cbs + cb) * kQ4nxBlockBytes;
-            uint16_t* scales = reinterpret_cast<uint16_t*>(blk);
-            uint16_t* mins = scales + kQ4nxGroupsPerRow * kQ4nxRowChunk;
-            uint8_t* qs = blk + 1024;
-
-            for (int g = 0; g < kQ4nxGroupsPerRow; ++g) {
-                const int col0 = cb * kQ4nxColChunk + g * kQ4nxGroupSize;
-                uint8_t qbuf[kQ4nxRowChunk][kQ4nxGroupSize];
-
-                for (int r = 0; r < kQ4nxRowChunk; ++r) {
-                    const uint16_t* row = src_bf16 + static_cast<size_t>(rb * kQ4nxRowChunk + r) * cols + col0;
-                    constexpr float kMaxQ4Input = 1.6e38f;
-                    float vals[kQ4nxGroupSize];
-                    for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                        const float v = q4nx_bf2f(row[k]);
-                        vals[k] = q4nx_is_finite_f32(v) ? std::clamp(v, -kMaxQ4Input, kMaxQ4Input) : 0.0f;
-                    }
-
-                    if (is_signed) {
-                        float max_abs = 0.0f;
-                        float signed_max = 0.0f;
-                        for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            const float a = std::fabs(vals[k]);
-                            if (a > max_abs) {
-                                max_abs = a;
-                                signed_max = vals[k];
-                            }
-                        }
-                        const float d = signed_max / -8.0f;
-                        const uint16_t d_bf = q4nx_f2bf(d);
-                        const float d_eff = q4nx_bf2f(d_bf);
-                        scales[g * kQ4nxRowChunk + r] = d_bf;
-                        mins[g * kQ4nxRowChunk + r] = 0;
-                        const float inv_d = (d_eff != 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0f / d_eff) : 0.0f;
-                        for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            const int q = q4nx_clamp_round_int(vals[k] * inv_d, -8, 7);
-                            qbuf[r][k] = static_cast<uint8_t>(q & 0x0F);
-                        }
-                    } else {
-                        float vmin = vals[0];
-                        float vmax = vals[0];
-                        for (int k = 1; k < kQ4nxGroupSize; ++k) {
-                            if (vals[k] < vmin) vmin = vals[k];
-                            if (vals[k] > vmax) vmax = vals[k];
-                        }
-                        const uint16_t min_bf = q4nx_f2bf(vmin);
-                        const float min_eff = q4nx_bf2f(min_bf);
-                        const double span = static_cast<double>(vmax) - static_cast<double>(min_eff);
-                        const float d = static_cast<float>(span / 15.0);
-                        const uint16_t d_bf = q4nx_f2bf(q4nx_is_finite_f32(d) ? d : 0.0f);
-                        const float d_eff = q4nx_bf2f(d_bf);
-                        scales[g * kQ4nxRowChunk + r] = d_bf;
-                        mins[g * kQ4nxRowChunk + r] = min_bf;
-                        const double inv_d = (d_eff > 0.0f && q4nx_is_finite_f32(d_eff)) ? (1.0 / static_cast<double>(d_eff)) : 0.0;
-                        for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                            const double qf = (static_cast<double>(vals[k]) - static_cast<double>(min_eff)) * inv_d;
-                            const int q = q4nx_clamp_round_int(static_cast<float>(qf), 0, 15);
-                            qbuf[r][k] = static_cast<uint8_t>(q);
-                        }
-                    }
-                }
-
-                for (int k = 0; k < kQ4nxGroupSize; ++k) {
-                    const int c = g * kQ4nxGroupSize + k;
-                    for (int p = 0; p < 2; ++p) {
-                        uint8_t* dst8 = qs + (static_cast<size_t>(p) * kQ4nxColChunk + c) * 8;
-                        for (int j = 0; j < 8; ++j) {
-                            const int r0 = p * 16 + 2 * j;
-                            const int r1 = r0 + 1;
-                            dst8[j] = static_cast<uint8_t>((qbuf[r0][k] & 0x0F) | ((qbuf[r1][k] & 0x0F) << 4));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    detail::quantize_matrix_q4nx_impl(src_bf16, rows, cols, is_signed, dst, q4nx_bf2f);
 }
 
 /// \brief Convert a HuggingFace LFM3 (text / VL / Audio / Omni) safetensors file into a

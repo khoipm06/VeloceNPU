@@ -92,6 +92,8 @@ void LFM3::configure_multimodal(const json& model_info) {
     this->audio_encoder_stride = 8;
     this->audio_window_.clear();
     this->audio_mel_filters_.clear();
+    this->vision_b64_cache_.clear();
+    this->audio_b64_cache_.clear();
 
     if (!this->lm_config) return;
     const auto& jc = this->lm_config->_json_config;

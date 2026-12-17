@@ -5,6 +5,7 @@
 #include "audio_process_utils/audioproc.hpp"
 #include "image_process_utils/imageproc.hpp"
 #include "models/lfm3/lfm3_media_preprocess.hpp"
+#include "prefix_slot_cache.hpp"
 #include "base64.hpp"
 
 #include <algorithm>
@@ -95,11 +96,43 @@ flm::lfm3::VisionImageInput LFM3::preprocess_image_file(const std::string& filen
 }
 
 flm::lfm3::VisionImageInput LFM3::preprocess_image_base64(const std::string& base64_str) {
+    constexpr size_t kMaxVisionCacheEntries = 4;
+    constexpr size_t kMaxVisionCacheBytes = 64ull * 1024ull * 1024ull;
+    const uint64_t key_hash = prefix_hash_bytes(base64_str.data(), base64_str.size(), 0xcbf29ce484222325ull);
+    for (size_t i = 0; i < this->vision_b64_cache_.size(); ++i) {
+        if (this->vision_b64_cache_[i].key_hash == key_hash &&
+            this->vision_b64_cache_[i].key_b64 == base64_str) {
+            if (i + 1 < this->vision_b64_cache_.size()) {
+                CachedVisionEntry hit = std::move(this->vision_b64_cache_[i]);
+                this->vision_b64_cache_.erase(this->vision_b64_cache_.begin() + static_cast<std::ptrdiff_t>(i));
+                this->vision_b64_cache_.push_back(std::move(hit));
+            }
+            return this->vision_b64_cache_.back().value;
+        }
+    }
+
     image_data_t decoded;
     if (!image_reader_.load_image_base64(base64_str, decoded)) {
         throw ModelRequestError(400, false, "Failed to decode base64 image payload", "invalid_request_error");
     }
-    return preprocess_image_decoded(decoded);
+    auto out = preprocess_image_decoded(decoded);
+
+    const size_t entry_bytes = base64_str.size() + out.patches.size() * sizeof(uint16_t);
+    if (entry_bytes <= kMaxVisionCacheBytes / 2) {
+        auto total_bytes = [&]() {
+            size_t sum = entry_bytes;
+            for (const auto& e : this->vision_b64_cache_) {
+                sum += e.key_b64.size() + e.value.patches.size() * sizeof(uint16_t);
+            }
+            return sum;
+        };
+        while (!this->vision_b64_cache_.empty() &&
+               (this->vision_b64_cache_.size() >= kMaxVisionCacheEntries || total_bytes() > kMaxVisionCacheBytes)) {
+            this->vision_b64_cache_.erase(this->vision_b64_cache_.begin());
+        }
+        this->vision_b64_cache_.push_back(CachedVisionEntry{key_hash, base64_str, out});
+    }
+    return out;
 }
 
 flm::lfm3::AudioClipInput LFM3::preprocess_audio_pcm(const audio_data_t& audio) {
@@ -170,6 +203,21 @@ flm::lfm3::AudioClipInput LFM3::preprocess_audio_file(const std::string& filenam
 }
 
 flm::lfm3::AudioClipInput LFM3::preprocess_audio_base64(const std::string& base64_str) {
+    constexpr size_t kMaxAudioCacheEntries = 8;
+    constexpr size_t kMaxAudioCacheBytes = 16ull * 1024ull * 1024ull;
+    const uint64_t key_hash = prefix_hash_bytes(base64_str.data(), base64_str.size(), 0x84222325cbf29ce4ull);
+    for (size_t i = 0; i < this->audio_b64_cache_.size(); ++i) {
+        if (this->audio_b64_cache_[i].key_hash == key_hash &&
+            this->audio_b64_cache_[i].key_b64 == base64_str) {
+            if (i + 1 < this->audio_b64_cache_.size()) {
+                CachedAudioEntry hit = std::move(this->audio_b64_cache_[i]);
+                this->audio_b64_cache_.erase(this->audio_b64_cache_.begin() + static_cast<std::ptrdiff_t>(i));
+                this->audio_b64_cache_.push_back(std::move(hit));
+            }
+            return this->audio_b64_cache_.back().value;
+        }
+    }
+
     std::string payload = base64_str;
     if (payload.size() >= 5 &&
         (payload[0] == 'd' || payload[0] == 'D') &&
@@ -213,5 +261,21 @@ flm::lfm3::AudioClipInput LFM3::preprocess_audio_base64(const std::string& base6
             audio, this->audio_sample_rate, MonoDownmixMode::MEAN)) {
         throw ModelRequestError(400, false, "Failed to decode base64 audio payload", "invalid_request_error");
     }
-    return preprocess_audio_pcm(audio);
+    auto out = preprocess_audio_pcm(audio);
+    const size_t entry_bytes = base64_str.size() + out.mel_features.size() * sizeof(float);
+    if (entry_bytes <= kMaxAudioCacheBytes / 2) {
+        auto total_bytes = [&]() {
+            size_t sum = entry_bytes;
+            for (const auto& e : this->audio_b64_cache_) {
+                sum += e.key_b64.size() + e.value.mel_features.size() * sizeof(float);
+            }
+            return sum;
+        };
+        while (!this->audio_b64_cache_.empty() &&
+               (this->audio_b64_cache_.size() >= kMaxAudioCacheEntries || total_bytes() > kMaxAudioCacheBytes)) {
+            this->audio_b64_cache_.erase(this->audio_b64_cache_.begin());
+        }
+        this->audio_b64_cache_.push_back(CachedAudioEntry{key_hash, base64_str, out});
+    }
+    return out;
 }

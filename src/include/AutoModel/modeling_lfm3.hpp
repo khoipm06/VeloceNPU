@@ -52,6 +52,19 @@ private:
     ImageReader image_reader_;
     AudioReader audio_reader_;
 
+    struct CachedVisionEntry {
+        uint64_t key_hash = 0;
+        std::string key_b64;
+        flm::lfm3::VisionImageInput value;
+    };
+    struct CachedAudioEntry {
+        uint64_t key_hash = 0;
+        std::string key_b64;
+        flm::lfm3::AudioClipInput value;
+    };
+    std::vector<CachedVisionEntry> vision_b64_cache_;
+    std::vector<CachedAudioEntry> audio_b64_cache_;
+
     void setup_tokenizer(std::string model_path);
     void configure_multimodal(const json& model_info);
 
@@ -109,7 +122,11 @@ public:
         }
         else if (parameter_name == "img_pre_resize") {
             try {
-                this->image_pre_resize = std::any_cast<int>(value);
+                const int next_resize = std::any_cast<int>(value);
+                if (next_resize != this->image_pre_resize) {
+                    this->image_pre_resize = next_resize;
+                    this->vision_b64_cache_.clear();
+                }
                 return true;
             } catch (const std::bad_any_cast&) {
                 return false;
