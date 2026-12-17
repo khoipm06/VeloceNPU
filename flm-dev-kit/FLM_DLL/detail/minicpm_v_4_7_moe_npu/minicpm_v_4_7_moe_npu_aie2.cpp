@@ -229,7 +229,16 @@ void exp_glu_bf16(uint16_t* dst, const uint16_t* up_gate, int L, int W, int slic
             const uint16_t* up   = ugr + static_cast<size_t>(s) * slice_stride;
             const uint16_t* gate = up + slice_size;
             uint16_t* out        = dr + static_cast<size_t>(s) * slice_size;
-            for (int i = 0; i < slice_size; ++i) {
+            int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+            for (; i + 16 <= slice_size; i += 16) {
+                const __m512 uv = load_bf16_as_f32_512(up + i);
+                const __m512 gv = load_bf16_as_f32_512(gate + i);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
+                                    f32_to_bf16_rne_512(_mm512_mul_ps(uv, flm::q4nx::silu_ps_avx512(gv))));
+            }
+#endif
+            for (; i < slice_size; ++i) {
                 const float u = flm::q4nx::bf2f(up[i]);
                 const float g = flm::q4nx::bf2f(gate[i]);
                 out[i] = flm::q4nx::f2bf(u * silu_f32(g));
@@ -251,17 +260,13 @@ std::vector<MoeTask> route_moe_tasks(const float* scores, int L, int num_experts
     std::vector<float> sel_w(topk);
     for (int l = 0; l < L; ++l) {
         const float* row = scores + static_cast<size_t>(l) * num_experts;
-        float smax = row[0];
-        for (int e = 1; e < num_experts; ++e) smax = std::max(smax, row[e]);
-        float denom = 0.0f;
-        for (int e = 0; e < num_experts; ++e) denom += std::exp(row[e] - smax);
-        const float inv_d = 1.0f / denom;
         for (int e = 0; e < num_experts; ++e) idx[e] = e;
         std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
                           [&](int a, int b) { return row[a] > row[b]; });
+        const float smax = row[idx[0]];
         float sum = 0.0f;
         for (int k = 0; k < topk; ++k) {
-            sel_w[k] = std::exp(row[idx[k]] - smax) * inv_d;
+            sel_w[k] = std::exp(row[idx[k]] - smax);
             sum += sel_w[k];
         }
         const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;

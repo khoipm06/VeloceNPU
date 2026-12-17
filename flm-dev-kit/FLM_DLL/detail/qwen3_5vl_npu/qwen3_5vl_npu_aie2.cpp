@@ -326,12 +326,8 @@ void conv1d_silu_l2norm(uint16_t* y,
                 const __m512 wv = load_bf16_as_f32_512(w + static_cast<size_t>(t) * C + c);
                 acc = _mm512_fmadd_ps(xv, wv, acc);
             }
-            alignas(64) float tmp[16];
-            _mm512_store_ps(tmp, acc);
-            for (int j = 0; j < 16; ++j) {
-                const float v = tmp[j];
-                yr[c + j] = flm::q4nx::f2bf(v / (1.0f + std::exp(-v)));
-            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + c),
+                                f32_to_bf16_rne_512(flm::q4nx::silu_ps_avx512(acc)));
         }
 #endif
         for (; c < C; ++c) {
