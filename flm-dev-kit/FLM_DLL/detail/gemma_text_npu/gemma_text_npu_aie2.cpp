@@ -463,7 +463,8 @@ buffer<bf16> gemma_text_npu::Impl::_aie2_run(const int* ids, int n, bool want_lo
                 gqa_attention_sliding_prefill_host(sc.attn_o.data(), sc.q.data(), rk, rv,
                                                    sc.k.data(), sc.v.data(), n, pos0, nh, nkv, DH,
                                                    s.attn_scale, SLIDING_WINDOW);
-                for (int t = 0; t < n; t++) {
+                const int t_ring0 = std::max(0, n - SLIDING_WINDOW);
+                for (int t = t_ring0; t < n; t++) {
                     const int slot = (pos0 + t) % SLIDING_WINDOW;
                     std::memcpy(rk + static_cast<size_t>(slot) * dk, &sc.k[static_cast<size_t>(t) * dk], static_cast<size_t>(dk) * sizeof(uint16_t));
                     std::memcpy(rv + static_cast<size_t>(slot) * dk, &sc.v[static_cast<size_t>(t) * dk], static_cast<size_t>(dk) * sizeof(uint16_t));

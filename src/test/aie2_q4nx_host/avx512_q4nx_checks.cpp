@@ -884,6 +884,91 @@ int run_aie2_q4nx_avx512_tests() {
             check_true(finite_ok && cos >= 0.9999,
                        "avx512 packed gqa_attention_linear_host global cos=" + std::to_string(cos));
         }
+
+        // 4. Wrap-safe sliding-window prefill fast path across DH={64,128,256,512}, pos0=0 & wrapped pos0>W, W=2 & W=11
+        for (const auto& swcfg : std::vector<std::array<int, 6>>{
+                 {0, 23, 4, 1, 256, 11}, {13, 21, 4, 1, 256, 11}, {9, 19, 8, 2, 64, 2},
+                 {15, 20, 4, 2, 128, 9}, {7, 17, 4, 1, 512, 8}}) {
+            const int pos0 = swcfg[0], n = swcfg[1], W = swcfg[5];
+            const uint32_t nh = static_cast<uint32_t>(swcfg[2]);
+            const uint32_t nkv = static_cast<uint32_t>(swcfg[3]);
+            const uint32_t dh = static_cast<uint32_t>(swcfg[4]);
+            const uint32_t dq = nh * dh, dk = nkv * dh;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            const int total = pos0 + n;
+            std::vector<uint16_t> full_k(static_cast<size_t>(total) * dk);
+            std::vector<uint16_t> full_v(static_cast<size_t>(total) * dk);
+            for (auto& e : full_k) e = f2bf(dist(rng));
+            for (auto& e : full_v) e = f2bf(dist(rng));
+            // Populate circular ring with history [0, pos0) and poison unused ring slots with NaN.
+            std::vector<uint16_t> rk(static_cast<size_t>(W) * dk, 0x7FC0u);
+            std::vector<uint16_t> rv(static_cast<size_t>(W) * dk, 0x7FC0u);
+            for (int j = std::max(0, pos0 - W); j < pos0; ++j) {
+                const int slot = j % W;
+                std::memcpy(rk.data() + static_cast<size_t>(slot) * dk,
+                            full_k.data() + static_cast<size_t>(j) * dk, dk * sizeof(uint16_t));
+                std::memcpy(rv.data() + static_cast<size_t>(slot) * dk,
+                            full_v.data() + static_cast<size_t>(j) * dk, dk * sizeof(uint16_t));
+            }
+            std::vector<uint16_t> nk(full_k.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(pos0) * dk), full_k.end());
+            std::vector<uint16_t> nv(full_v.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(pos0) * dk), full_v.end());
+            std::vector<uint16_t> q(static_cast<size_t>(n) * dq), out(static_cast<size_t>(n) * dq, 0);
+            for (auto& e : q) e = f2bf(dist(rng));
+
+            gqa_attention_sliding_prefill_host(out.data(), q.data(), rk.data(), rv.data(),
+                                               nk.data(), nv.data(), n, pos0, nh, nkv, dh, scale, W);
+
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true;
+            for (int t = 0; t < n; ++t) {
+                const int pos = pos0 + t;
+                const int j_lo = std::max(0, pos - W + 1);
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    const uint32_t kh = hd / (nh / nkv);
+                    std::vector<double> sc(static_cast<size_t>(pos - j_lo + 1));
+                    double mx = -1e300;
+                    for (int j = j_lo; j <= pos; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            s += static_cast<double>(bf2f(q[static_cast<size_t>(t) * dq + hd * dh + d])) *
+                                 static_cast<double>(bf2f(full_k[static_cast<size_t>(j) * dk + kh * dh + d]));
+                        }
+                        sc[static_cast<size_t>(j - j_lo)] = s * scale;
+                        mx = std::max(mx, sc[static_cast<size_t>(j - j_lo)]);
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = j_lo; j <= pos; ++j) {
+                            acc += (sc[static_cast<size_t>(j - j_lo)] / sum) *
+                                   static_cast<double>(bf2f(full_v[static_cast<size_t>(j) * dk + kh * dh + d]));
+                        }
+                        const uint16_t raw = out[static_cast<size_t>(t) * dq + hd * dh + d];
+                        if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                        const double got = static_cast<double>(bf2f(raw));
+                        dot += got * acc; na += got * got; nb += acc * acc;
+                    }
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && cos >= 0.9999,
+                       "avx512 packed gqa_attention_sliding_prefill_host pos0=" + std::to_string(pos0) +
+                       " W=" + std::to_string(W) + " dh=" + std::to_string(dh) + " cos=" + std::to_string(cos));
+
+            // Out-of-window NaN poisoning on last new token must not affect rows 0..1 (2q sliding window).
+            auto nk_p = nk, nv_p = nv;
+            std::fill_n(nk_p.data() + static_cast<size_t>(n - 1) * dk, dk, 0x7FC0u);
+            std::fill_n(nv_p.data() + static_cast<size_t>(n - 1) * dk, dk, 0x7FC0u);
+            std::vector<uint16_t> out_p(out.size(), 0);
+            gqa_attention_sliding_prefill_host(out_p.data(), q.data(), rk.data(), rv.data(),
+                                               nk_p.data(), nv_p.data(), n, pos0, nh, nkv, dh, scale, W);
+            bool rows01_ok = true;
+            for (size_t c = 0; c < static_cast<size_t>(2) * dq; ++c) {
+                if (out_p[c] != out[c]) { rows01_ok = false; break; }
+            }
+            check_true(rows01_ok, "avx512 packed sliding prefill rows 0..1 immune to future out-of-window NaN");
+        }
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
