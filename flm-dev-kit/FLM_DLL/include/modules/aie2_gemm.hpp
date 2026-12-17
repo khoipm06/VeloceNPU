@@ -34,6 +34,19 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define FLM_AIE2_GEMM_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define FLM_AIE2_GEMM_HIDDEN
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && \
+    (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
+#define FLM_AIE2_GEMM_HAS_RUNTIME_BF16 1
+#else
+#define FLM_AIE2_GEMM_HAS_RUNTIME_BF16 0
+#endif
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -209,7 +222,76 @@ inline float bf16_to_float_scalar(uint16_t b) {
     return f;
 }
 
+FLM_AIE2_GEMM_HIDDEN inline bool gemm_has_avx512_bf16() {
+    static const bool has = []() -> bool {
+#if FLM_AIE2_GEMM_HAS_RUNTIME_BF16
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512bf16") != 0;
+#else
+        return false;
+#endif
+    }();
+    return has;
+}
+
+#if FLM_AIE2_GEMM_HAS_RUNTIME_BF16
+FLM_AIE2_GEMM_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void convert_fp32_to_bf16_row_avx512bf16(uint16_t* dst, const float* src, int count) {
+    int i = 0;
+    for (; i + 32 <= count; i += 32) {
+        const __m512 f0 = _mm512_loadu_ps(src + i);
+        const __m512 f1 = _mm512_loadu_ps(src + i + 16);
+        const __m512bh b = _mm512_cvtne2ps_pbh(f1, f0);
+        __m512i bi;
+        std::memcpy(&bi, &b, sizeof(bi));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), bi);
+    }
+    for (; i + 16 <= count; i += 16) {
+        const __m512 f0 = _mm512_loadu_ps(src + i);
+        const __m256bh b = _mm512_cvtneps_pbh(f0);
+        __m256i bi;
+        std::memcpy(&bi, &b, sizeof(bi));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), bi);
+    }
+    for (; i < count; ++i) {
+        dst[i] = float_to_bf16_rne_scalar(src[i]);
+    }
+}
+
+FLM_AIE2_GEMM_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void accum_and_convert_fp32_to_bf16_row_avx512bf16(uint16_t* dst,
+                                                          const float* acc,
+                                                          const float* src,
+                                                          int count) {
+    int i = 0;
+    for (; i + 32 <= count; i += 32) {
+        const __m512 s0 = _mm512_add_ps(_mm512_loadu_ps(acc + i), _mm512_loadu_ps(src + i));
+        const __m512 s1 = _mm512_add_ps(_mm512_loadu_ps(acc + i + 16), _mm512_loadu_ps(src + i + 16));
+        const __m512bh b = _mm512_cvtne2ps_pbh(s1, s0);
+        __m512i bi;
+        std::memcpy(&bi, &b, sizeof(bi));
+        _mm512_storeu_si512(reinterpret_cast<void*>(dst + i), bi);
+    }
+    for (; i + 16 <= count; i += 16) {
+        const __m512 s0 = _mm512_add_ps(_mm512_loadu_ps(acc + i), _mm512_loadu_ps(src + i));
+        const __m256bh b = _mm512_cvtneps_pbh(s0);
+        __m256i bi;
+        std::memcpy(&bi, &b, sizeof(bi));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), bi);
+    }
+    for (; i < count; ++i) {
+        dst[i] = float_to_bf16_rne_scalar(acc[i] + src[i]);
+    }
+}
+#endif
+
 inline void convert_fp32_to_bf16_row(uint16_t* dst, const float* src, int count) {
+#if FLM_AIE2_GEMM_HAS_RUNTIME_BF16
+    if (gemm_has_avx512_bf16()) {
+        convert_fp32_to_bf16_row_avx512bf16(dst, src, count);
+        return;
+    }
+#endif
     int i = 0;
 #if defined(__AVX512F__)
     const __m512i bias_base = _mm512_set1_epi32(0x7FFF);
@@ -230,6 +312,108 @@ inline void convert_fp32_to_bf16_row(uint16_t* dst, const float* src, int count)
     for (; i < count; ++i) {
         dst[i] = float_to_bf16_rne_scalar(src[i]);
     }
+}
+
+inline void accum_and_convert_fp32_to_bf16_row(uint16_t* dst, const float* acc, const float* src, int count) {
+#if FLM_AIE2_GEMM_HAS_RUNTIME_BF16
+    if (gemm_has_avx512_bf16()) {
+        accum_and_convert_fp32_to_bf16_row_avx512bf16(dst, acc, src, count);
+        return;
+    }
+#endif
+    int i = 0;
+#if defined(__AVX512F__)
+    const __m512i bias_base = _mm512_set1_epi32(0x7FFF);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512i inf_bits = _mm512_set1_epi32(0x7F800000);
+    const __m512i qnan_bit = _mm512_set1_epi32(0x0040);
+    for (; i + 16 <= count; i += 16) {
+        const __m512 sum = _mm512_add_ps(_mm512_loadu_ps(acc + i), _mm512_loadu_ps(src + i));
+        __m512i u = _mm512_castps_si512(sum);
+        __mmask16 is_nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, abs_mask), inf_bits);
+        __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), one);
+        __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(bias_base, lsb)), 16);
+        __m512i nan_val = _mm512_or_si512(_mm512_srli_epi32(u, 16), qnan_bit);
+        __m512i res = _mm512_mask_blend_epi32(is_nan, rounded, nan_val);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi32_epi16(res));
+    }
+#endif
+    for (; i < count; ++i) {
+        dst[i] = float_to_bf16_rne_scalar(acc[i] + src[i]);
+    }
+}
+
+/// \brief Per-job K-reduction role for zero-memset / fused final-K BF16 conversion.
+enum class KTileRole : uint8_t {
+    Direct,      ///< Single K-tile covering all K: convert FP32 -> BF16 directly into Y.
+    First,       ///< First K-tile of a non-overlapping (m,n) rectangle: memcpy into accum_buf_.
+    Middle,      ///< Intermediate K-tile: accumulate into accum_buf_.
+    Last,        ///< Final K-tile of a non-overlapping (m,n) rectangle: fused add + BF16 store into Y.
+    AccumLegacy, ///< Fallback when mixed overlays split (m,n) rectangles across K: needs memset + final pass.
+};
+
+/// \brief Assign per-job K-reduction roles. Returns true when fused zero-memset mode is active
+/// (no memset of accum_buf_ and no post-loop FP32->BF16 pass required).
+inline bool plan_k_tile_roles(const std::vector<TileJob>& jobs, int K, std::vector<KTileRole>& roles) {
+    roles.assign(jobs.size(), KTileRole::Direct);
+    if (jobs.empty()) return true;
+    bool needs_k_accum = false;
+    for (const auto& j : jobs) {
+        if (j.k_valid < K) {
+            needs_k_accum = true;
+            break;
+        }
+    }
+    if (!needs_k_accum) {
+        return true;
+    }
+
+    // Group jobs by exact output rectangle (m0, m_valid, n0, n_valid).
+    // By plan_gemm_tiles' exact-cover invariant, if every rectangle group sums k_valid == K,
+    // no two distinct rectangles can overlap on any (m, n) coordinate.
+    struct RectKey {
+        int m0, mv, n0, nv;
+        size_t job_idx;
+        bool operator<(const RectKey& o) const {
+            return std::tie(m0, mv, n0, nv, job_idx) < std::tie(o.m0, o.mv, o.n0, o.nv, o.job_idx);
+        }
+        bool same_rect(const RectKey& o) const {
+            return m0 == o.m0 && mv == o.mv && n0 == o.n0 && nv == o.nv;
+        }
+    };
+    std::vector<RectKey> keys;
+    keys.reserve(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        keys.push_back(RectKey{jobs[i].m0, jobs[i].m_valid, jobs[i].n0, jobs[i].n_valid, i});
+    }
+    std::sort(keys.begin(), keys.end());
+
+    size_t g0 = 0;
+    while (g0 < keys.size()) {
+        size_t g1 = g0 + 1;
+        int64_t k_sum = jobs[keys[g0].job_idx].k_valid;
+        while (g1 < keys.size() && keys[g0].same_rect(keys[g1])) {
+            k_sum += jobs[keys[g1].job_idx].k_valid;
+            ++g1;
+        }
+        if (k_sum != static_cast<int64_t>(K)) {
+            roles.assign(jobs.size(), KTileRole::AccumLegacy);
+            return false;
+        }
+        const size_t cnt = g1 - g0;
+        if (cnt == 1) {
+            roles[keys[g0].job_idx] = KTileRole::Direct;
+        } else {
+            roles[keys[g0].job_idx] = KTileRole::First;
+            for (size_t k = g0 + 1; k + 1 < g1; ++k) {
+                roles[keys[k].job_idx] = KTileRole::Middle;
+            }
+            roles[keys[g1 - 1].job_idx] = KTileRole::Last;
+        }
+        g0 = g1;
+    }
+    return true;
 }
 
 inline void accum_fp32_row(float* dst, const float* src, int count) {
@@ -496,21 +680,25 @@ public:
             return false;
         }
 
-        // Check whether any output coordinate receives contributions from >1 K-tile.
-        bool needs_k_accum = false;
-        for (const auto& j : jobs) {
-            if (j.k_valid < K) {
-                needs_k_accum = true;
+        std::vector<KTileRole> k_roles;
+        const bool fused_k_ok = plan_k_tile_roles(jobs, K, k_roles);
+        bool needs_accum_buf = false;
+        for (KTileRole r : k_roles) {
+            if (r != KTileRole::Direct) {
+                needs_accum_buf = true;
                 break;
             }
         }
+        const bool legacy_k_accum = !fused_k_ok;
 
-        if (needs_k_accum) {
+        if (needs_accum_buf) {
             const size_t total_out = static_cast<size_t>(M) * static_cast<size_t>(N);
             if (accum_buf_.size() < total_out) {
                 accum_buf_.resize(total_out);
             }
-            std::memset(accum_buf_.data(), 0, total_out * sizeof(float));
+            if (legacy_k_accum) {
+                std::memset(accum_buf_.data(), 0, total_out * sizeof(float));
+            }
         }
 
         // Execute contiguous runs of jobs that share the same overlay with double-buffered overlap.
@@ -521,13 +709,13 @@ public:
             while (j < jobs.size() && jobs[j].overlay_idx == oi) {
                 ++j;
             }
-            if (!run_overlay_batch(*overlays_[oi], jobs, i, j, X, ldx, Y, ldy, N, needs_k_accum, fill_b)) {
+            if (!run_overlay_batch(*overlays_[oi], jobs, k_roles, i, j, X, ldx, Y, ldy, N, fill_b)) {
                 return false;
             }
             i = j;
         }
 
-        if (needs_k_accum) {
+        if (legacy_k_accum) {
 #if defined(_OPENMP)
             const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
             #pragma omp parallel for if(static_cast<size_t>(M) * static_cast<size_t>(N) >= 65536) num_threads(nthr) schedule(static)
@@ -807,6 +995,7 @@ private:
 
     bool run_overlay_batch(OverlayRuntime& rt,
                            const std::vector<TileJob>& jobs,
+                           const std::vector<KTileRole>& k_roles,
                            size_t begin,
                            size_t end,
                            const uint16_t* X,
@@ -814,7 +1003,6 @@ private:
                            uint16_t* Y,
                            int ldy,
                            int N_total,
-                           bool needs_k_accum,
                            const TileBFillerStrided& fill_b) {
         SlotCache cache;
 
@@ -874,17 +1062,8 @@ private:
             rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE, valid_c_bytes, 0);
             const float* c_src = rt.c_map[cur];
 
-            if (needs_k_accum) {
-#if defined(_OPENMP)
-                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
-                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
-#endif
-                for (int r = 0; r < job.m_valid; ++r) {
-                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
-                                   c_src + static_cast<size_t>(r) * job.n_len,
-                                   job.n_valid);
-                }
-            } else {
+            const KTileRole role = k_roles[idx];
+            if (role == KTileRole::Direct) {
 #if defined(_OPENMP)
                 const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
@@ -893,6 +1072,39 @@ private:
                     convert_fp32_to_bf16_row(Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
                                              c_src + static_cast<size_t>(r) * job.n_len,
                                              job.n_valid);
+                }
+            } else if (role == KTileRole::First) {
+                const size_t row_bytes = static_cast<size_t>(job.n_valid) * sizeof(float);
+#if defined(_OPENMP)
+                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
+#endif
+                for (int r = 0; r < job.m_valid; ++r) {
+                    std::memcpy(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                c_src + static_cast<size_t>(r) * job.n_len,
+                                row_bytes);
+                }
+            } else if (role == KTileRole::Last) {
+#if defined(_OPENMP)
+                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
+#endif
+                for (int r = 0; r < job.m_valid; ++r) {
+                    accum_and_convert_fp32_to_bf16_row(
+                        Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
+                        accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                        c_src + static_cast<size_t>(r) * job.n_len,
+                        job.n_valid);
+                }
+            } else {
+#if defined(_OPENMP)
+                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
+#endif
+                for (int r = 0; r < job.m_valid; ++r) {
+                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                   c_src + static_cast<size_t>(r) * job.n_len,
+                                   job.n_valid);
                 }
             }
         }

@@ -248,6 +248,70 @@ void test_bf16_conversion_and_accum() {
         if (std::fabs(v - 0.75f) > 1e-6f) acc_ok = false;
     }
     check_true(acc_ok, "accum_fp32_row count=37");
+
+    // Verify fused accum_and_convert_fp32_to_bf16_row exact bit parity across 32-wide, 16-wide, and tail.
+    std::vector<float> acc_in(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        acc_in[i] = std::isfinite(vals[i]) ? (0.375f * static_cast<float>((static_cast<int>(i) % 7) - 3)) : 0.0f;
+    }
+    for (int count : {0, 1, 7, 15, 16, 17, 31, 32, 33, 53, static_cast<int>(vals.size())}) {
+        std::vector<uint16_t> got(static_cast<size_t>(count), 0);
+        accum_and_convert_fp32_to_bf16_row(got.data(), acc_in.data(), vals.data(), count);
+        bool ok = true;
+        for (int i = 0; i < count; ++i) {
+            const float sum = acc_in[static_cast<size_t>(i)] + vals[static_cast<size_t>(i)];
+            const uint16_t ref = float_to_bf16_rne_scalar(sum);
+            if (std::isnan(sum)) {
+                if ((got[static_cast<size_t>(i)] & 0x7FFFu) <= 0x7F80u) ok = false;
+            } else if (got[static_cast<size_t>(i)] != ref) {
+                ok = false;
+            }
+        }
+        check_true(ok, "accum_and_convert_fp32_to_bf16_row count=" + std::to_string(count));
+    }
+
+    // Verify plan_k_tile_roles across single-K, multi-K (LFM3 w2 2856x7680x2048), arbitrary tail, and mixed-rect fallback.
+    {
+        const auto full_catalog = default_overlay_catalog();
+        std::vector<KTileRole> roles;
+
+        const auto single_k = plan_gemm_tiles(256, 2048, 2048, full_catalog);
+        check_true(plan_k_tile_roles(single_k, 2048, roles), "plan_k_tile_roles single-K fused");
+        bool all_direct = !roles.empty();
+        for (KTileRole r : roles) {
+            if (r != KTileRole::Direct) all_direct = false;
+        }
+        check_true(all_direct, "plan_k_tile_roles single-K all Direct");
+
+        const auto w2_jobs = plan_gemm_tiles(2856, 7680, 2048, full_catalog);
+        const bool w2_fused = plan_k_tile_roles(w2_jobs, 7680, roles);
+        check_true(w2_fused && roles.size() == w2_jobs.size(), "plan_k_tile_roles LFM3 w2 2856x7680x2048 fused");
+        int n_first = 0, n_mid = 0, n_last = 0;
+        for (KTileRole r : roles) {
+            if (r == KTileRole::First) ++n_first;
+            else if (r == KTileRole::Middle) ++n_mid;
+            else if (r == KTileRole::Last) ++n_last;
+        }
+        check_true(n_first > 0 && n_first == n_last && n_mid > 0,
+                   "plan_k_tile_roles LFM3 w2 emits matched First/Middle/Last roles");
+
+        const auto odd_same_n = plan_gemm_tiles(73, 5000, 512, full_catalog);
+        check_true(plan_k_tile_roles(odd_same_n, 5000, roles), "plan_k_tile_roles odd 73x5000x512 fused");
+
+        // 73x5000x700 splits N=700 as [0,700) on 128x2048x2048 vs [0,512)+[512,700) on 128x512x512,
+        // so plan_k_tile_roles must detect the mismatched rectangles and safely fall back to AccumLegacy.
+        const auto odd_mixed_n = plan_gemm_tiles(73, 5000, 700, full_catalog);
+        check_true(!plan_k_tile_roles(odd_mixed_n, 5000, roles), "plan_k_tile_roles odd 73x5000x700 mixed-N legacy fallback");
+
+        // Synthetic mismatched rectangle split across K must safely fall back to AccumLegacy.
+        std::vector<TileJob> mixed = {
+            {1, 0, 256, 0, 2048, 0, 2048, 2048, 2048},
+            {0, 0, 128, 2048, 512, 0, 512, 512, 512},
+        };
+        check_true(!plan_k_tile_roles(mixed, 2560, roles), "plan_k_tile_roles mixed-rect falls back to legacy");
+        check_true(roles.size() == 2 && roles[0] == KTileRole::AccumLegacy && roles[1] == KTileRole::AccumLegacy,
+                   "plan_k_tile_roles mixed-rect marks all AccumLegacy");
+    }
 }
 
 void test_shipped_overlays_present() {
