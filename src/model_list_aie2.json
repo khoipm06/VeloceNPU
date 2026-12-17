@@ -110,6 +110,7 @@
                 },
                 "flm_min_version": "1.0.14",
                 "vlm": true,
+                "tool_image_layout": "ordered",
                 "asr": false,
                 "files": [
                     "config.json",
@@ -238,6 +239,7 @@
                 },
                 "flm_min_version": "1.0.14",
                 "vlm": true,
+                "tool_image_layout": "ordered",
                 "asr": true,
                 "files": [
                     "config.json",

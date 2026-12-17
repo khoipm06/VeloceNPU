@@ -1151,6 +1151,11 @@ void test_aie2_overlay_manifests_and_edge_cases() {
     TEST_REQUIRE(reserved.count("lfm3-audio:2b") == 1);
     TEST_REQUIRE(reserved.count("lfm3-omni:2b") == 1);
 
+    // LFM3 vision models expose ordered tool-result image support via the AIE2 overlay.
+    auto aie2_cat = open_catalog("aie2", {"flm"});
+    TEST_REQUIRE(aie2_cat.get_model_info("lfm3-vl:2b").second.value("tool_image_layout", std::string()) == "ordered");
+    TEST_REQUIRE(aie2_cat.get_model_info("lfm3-omni:2b").second.value("tool_image_layout", std::string()) == "ordered");
+
     // Edge cases: idempotency, missing upstream targets skipped, upstream wins on collision, missing sibling no-op.
     nlohmann::json synthetic = {
         {"model_path", "models"},

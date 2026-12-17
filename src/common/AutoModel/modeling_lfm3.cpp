@@ -4,6 +4,7 @@
 ///       plus native vision and audio encoders with content-hashed prompt reuse.
 
 #include "AutoModel/modeling_lfm3.hpp"
+#include "chat/tool_images.hpp"
 #include "prompt_reuse.hpp"
 #include "models/lfm3/flm/aie2p/lfm3_npu.hpp"
 #include "models/lfm3/lfm3_media_preprocess.hpp"
@@ -373,6 +374,7 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
     std::vector<int> aud_counts;
     std::vector<uint64_t> img_hashes;
     std::vector<uint64_t> aud_hashes;
+    flm::chat::ToolImageCacheKeys tool_keys;
 
     std::string templated_text;
     if (!input.messages.empty()) {
@@ -389,41 +391,81 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
                 formatted.push_back(message);
                 continue;
             }
+            const bool tool_result = message.value("role", "") == "tool";
+            const size_t first_img = payload.images.size();
             nlohmann::ordered_json parts = nlohmann::ordered_json::array();
-            if (msg_imgs) {
-                for (const auto& img_val : message["images"]) {
-                    if (!img_val.is_string()) {
-                        throw ModelRequestError(400, false, "Unsupported non-string image entry", "invalid_request_error");
+            auto push_image = [&](const nlohmann::ordered_json& img_val) {
+                if (!img_val.is_string()) {
+                    throw ModelRequestError(400, false, "Unsupported non-string image entry", "invalid_request_error");
+                }
+                auto processed = this->preprocess_image_base64(img_val.get<std::string>());
+                img_counts.push_back(processed.num_soft_tokens);
+                img_hashes.push_back(hash_vision_image(processed));
+                payload.images.push_back(std::move(processed));
+                parts.push_back({{"type", "image"}});
+            };
+            auto push_audio = [&](const nlohmann::ordered_json& aud_val) {
+                if (!aud_val.is_string()) {
+                    throw ModelRequestError(400, false, "Unsupported non-string audio entry", "invalid_request_error");
+                }
+                auto processed = this->preprocess_audio_base64(aud_val.get<std::string>());
+                aud_counts.push_back(processed.num_soft_tokens);
+                aud_hashes.push_back(hash_audio_clip(processed));
+                payload.audios.push_back(std::move(processed));
+                parts.push_back({{"type", "audio"}});
+            };
+            if (tool_result && msg_imgs && message.contains("content") && message["content"].is_array()) {
+                size_t img_idx = 0;
+                const auto& imgs = message["images"];
+                for (const auto& part : message["content"]) {
+                    if (part.is_object() && part.value("type", "") == "image") {
+                        if (img_idx >= imgs.size()) {
+                            throw ModelRequestError(400, false, "Tool image placeholder count exceeds supplied images", "invalid_request_error");
+                        }
+                        push_image(imgs[img_idx++]);
+                    } else {
+                        parts.push_back(part);
                     }
-                    auto processed = this->preprocess_image_base64(img_val.get<std::string>());
-                    img_counts.push_back(processed.num_soft_tokens);
-                    img_hashes.push_back(hash_vision_image(processed));
-                    payload.images.push_back(std::move(processed));
-                    parts.push_back({{"type", "image"}});
+                }
+                while (img_idx < imgs.size()) {
+                    push_image(imgs[img_idx++]);
+                }
+                if (msg_auds) {
+                    for (const auto& aud_val : message["audios"]) {
+                        push_audio(aud_val);
+                    }
+                }
+            } else {
+                if (msg_imgs) {
+                    for (const auto& img_val : message["images"]) {
+                        push_image(img_val);
+                    }
+                }
+                if (msg_auds) {
+                    for (const auto& aud_val : message["audios"]) {
+                        push_audio(aud_val);
+                    }
+                }
+                if (message.contains("content") && message["content"].is_string()) {
+                    const std::string text = message["content"].get<std::string>();
+                    if (!text.empty()) {
+                        parts.push_back({{"type", "text"}, {"text", text}});
+                    }
                 }
             }
-            if (msg_auds) {
-                for (const auto& aud_val : message["audios"]) {
-                    if (!aud_val.is_string()) {
-                        throw ModelRequestError(400, false, "Unsupported non-string audio entry", "invalid_request_error");
-                    }
-                    auto processed = this->preprocess_audio_base64(aud_val.get<std::string>());
-                    aud_counts.push_back(processed.num_soft_tokens);
-                    aud_hashes.push_back(hash_audio_clip(processed));
-                    payload.audios.push_back(std::move(processed));
-                    parts.push_back({{"type", "audio"}});
-                }
-            }
-            if (message.contains("content") && message["content"].is_string()) {
-                const std::string text = message["content"].get<std::string>();
-                if (!text.empty()) {
-                    parts.push_back({{"type", "text"}, {"text", text}});
-                }
+            if (tool_result) {
+                tool_keys.record(message, first_img, payload.images.size());
             }
             nlohmann::ordered_json item = {
                 {"role", message.value("role", "user")},
-                {"content", parts}
+                {"content", std::move(parts)}
             };
+            if (tool_result && message.contains("tool_call_id")) {
+                item["tool_call_id"] = message["tool_call_id"];
+            }
+            if (message.contains("name")) {
+                item["name"] = message["name"];
+            }
             formatted.push_back(std::move(item));
         }
         templated_text = this->apply_chat_template(formatted, input.tools, meta_info.continue_final_message);
@@ -462,6 +504,9 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // Content-hashed media spans for prefix reuse across multi-turn multimodal conversations.
+    for (size_t i = 0; i < img_hashes.size(); ++i) {
+        img_hashes[i] = tool_keys.bind(i, img_hashes[i]);
+    }
     std::vector<prompt_media_t> media;
     if (!img_counts.empty()) {
         std::vector<size_t> img_counts_sz(img_counts.begin(), img_counts.end());
