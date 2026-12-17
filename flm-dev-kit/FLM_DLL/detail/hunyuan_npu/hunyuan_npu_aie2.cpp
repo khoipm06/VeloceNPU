@@ -104,21 +104,15 @@ void hunyuan_rms_norm_rows(bf16* y, const bf16* x, const bf16* w, int L, int D, 
 }
 
 /// HunYuanAttention: full-head RoPE first, then per-head HunYuanRMSNorm.
-void rope_then_qk_rms_rows(bf16* tensor, int L, int pos0, int num_heads, int DH,
-                           const bf16* norm_w, const float* inv_freq, float eps) {
+void rope_then_qk_rms_rows(bf16* tensor, int L, int num_heads, int DH,
+                           const bf16* norm_w, const float* rope_cos_ptr, const float* rope_sin_ptr, float eps) {
     const int D = num_heads * DH;
     const int half = DH / 2;
     const int nt = host_threads();
 #pragma omp parallel for num_threads(nt) schedule(static) if (L >= 2)
     for (int l = 0; l < L; ++l) {
-        std::vector<float> cos_t(static_cast<size_t>(half));
-        std::vector<float> sin_t(static_cast<size_t>(half));
-        const float pf = static_cast<float>(pos0 + l);
-        for (int j = 0; j < half; ++j) {
-            const float ang = inv_freq[j] * pf;
-            cos_t[j] = std::cos(ang);
-            sin_t[j] = std::sin(ang);
-        }
+        const float* cos_t = rope_cos_ptr + static_cast<size_t>(l) * half;
+        const float* sin_t = rope_sin_ptr + static_cast<size_t>(l) * half;
         bf16* row = tensor + static_cast<size_t>(l) * D;
         for (int h = 0; h < num_heads; ++h) {
             bf16* head = row + static_cast<size_t>(h) * DH;
@@ -128,8 +122,8 @@ void rope_then_qk_rms_rows(bf16* tensor, int L, int pos0, int num_heads, int DH,
             for (; i + 16 <= half; i += 16) {
                 const __m512 lv = load_bf16x16(left + i);
                 const __m512 rv = load_bf16x16(right + i);
-                const __m512 cv = _mm512_loadu_ps(cos_t.data() + i);
-                const __m512 sv = _mm512_loadu_ps(sin_t.data() + i);
+                const __m512 cv = _mm512_loadu_ps(cos_t + i);
+                const __m512 sv = _mm512_loadu_ps(sin_t + i);
                 const __m512 nl = _mm512_fmsub_ps(lv, cv, _mm512_mul_ps(rv, sv));
                 const __m512 nr = _mm512_fmadd_ps(lv, sv, _mm512_mul_ps(rv, cv));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(left + i), store_bf16x16(nl));
@@ -606,6 +600,9 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
         }
     }
 
+    static thread_local std::vector<float> rope_cos, rope_sin;
+    flm::q4nx::fill_rope_tables(rope_cos, rope_sin, desc.inv_freq.data(), DH / 2, pos0, L);
+
     for (uint32_t li = 0; li < desc.num_hidden_layers; ++li) {
         const auto& layer = s.layers[li];
 
@@ -616,10 +613,10 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
         this->_aie2_linear_q4k(s.v_buf.data(), s.x_norm.data(), layer.v.raw.data(), layer.v.K, layer.v.N, L);
 
         // HunYuanAttention: RoPE first, then per-head HunYuanRMSNorm.
-        rope_then_qk_rms_rows(s.q_buf.data(), L, pos0, static_cast<int>(desc.num_heads), DH,
-                              layer.q_norm.data(), desc.inv_freq.data(), desc.rms_norm_eps);
-        rope_then_qk_rms_rows(s.k_buf.data(), L, pos0, static_cast<int>(desc.num_kv_heads), DH,
-                              layer.k_norm.data(), desc.inv_freq.data(), desc.rms_norm_eps);
+        rope_then_qk_rms_rows(s.q_buf.data(), L, static_cast<int>(desc.num_heads), DH,
+                              layer.q_norm.data(), rope_cos.data(), rope_sin.data(), desc.rms_norm_eps);
+        rope_then_qk_rms_rows(s.k_buf.data(), L, static_cast<int>(desc.num_kv_heads), DH,
+                              layer.k_norm.data(), rope_cos.data(), rope_sin.data(), desc.rms_norm_eps);
 
         // Store K, V into linear host KV cache.
         bf16* k_cache = this->kv_caches[li].data();

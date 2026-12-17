@@ -1083,22 +1083,23 @@ inline __m512 dpbf16_nibble_pair(__m512 acc, __m512bh xv, const uint8_t* q_ptr, 
     return _mm512_dpbf16_ps(acc, xv, w_bh);
 }
 
+template <bool IsSigned>
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
-inline void matmul_vec_row_block_bf16(const qmat& W, int rb, const uint16_t* x_bf16, const float* x_gsum,
-                                      __m512& a0, __m512& a1) {
-    alignas(64) const uint16_t kLutSigned[32] = {
+inline void matmul_vec_row_block_bf16_impl(const qmat& W, int rb, const uint16_t* x_bf16, const float* x_gsum,
+                                           __m512& a0, __m512& a1) {
+    alignas(64) static constexpr uint16_t kLutSigned[32] = {
         0x0000, 0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0, 0x40E0,
         0xC100, 0xC0E0, 0xC0C0, 0xC0A0, 0xC080, 0xC040, 0xC000, 0xBF80,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     };
-    alignas(64) const uint16_t kLutUnsigned[32] = {
+    alignas(64) static constexpr uint16_t kLutUnsigned[32] = {
         0x0000, 0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0, 0x40E0,
         0x4100, 0x4110, 0x4120, 0x4130, 0x4140, 0x4150, 0x4160, 0x4170,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     };
     const int cbs = W.cols / QB_COLS;
     const __m128i nib = _mm_set1_epi8(0x0F);
-    const __m512i lut = _mm512_load_si512(W.is_signed ? kLutSigned : kLutUnsigned);
+    const __m512i lut = _mm512_load_si512(IsSigned ? kLutSigned : kLutUnsigned);
     a0 = _mm512_setzero_ps();
     a1 = _mm512_setzero_ps();
 
@@ -1132,7 +1133,7 @@ inline void matmul_vec_row_block_bf16(const qmat& W, int rb, const uint16_t* x_b
 
             a0 = _mm512_fmadd_ps(ga0, s0, a0);
             a1 = _mm512_fmadd_ps(ga1, s1, a1);
-            if (!W.is_signed) {
+            if constexpr (!IsSigned) {
                 __m512 z0 = _mm512_castsi512_ps(_mm512_slli_epi32(
                     _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mins + g * 32))), 16));
                 __m512 z1 = _mm512_castsi512_ps(_mm512_slli_epi32(
@@ -1146,21 +1147,32 @@ inline void matmul_vec_row_block_bf16(const qmat& W, int rb, const uint16_t* x_b
 }
 
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
-inline void matmul_vec_row_pair_bf16(const qmat& W, int rb0, int rb1, const uint16_t* x_bf16, const float* x_gsum,
-                                     __m512& a00, __m512& a01, __m512& a10, __m512& a11) {
-    alignas(64) const uint16_t kLutSigned[32] = {
+inline void matmul_vec_row_block_bf16(const qmat& W, int rb, const uint16_t* x_bf16, const float* x_gsum,
+                                      __m512& a0, __m512& a1) {
+    if (W.is_signed) {
+        matmul_vec_row_block_bf16_impl<true>(W, rb, x_bf16, x_gsum, a0, a1);
+    } else {
+        matmul_vec_row_block_bf16_impl<false>(W, rb, x_bf16, x_gsum, a0, a1);
+    }
+}
+
+template <bool IsSigned>
+FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void matmul_vec_row_pair_bf16_impl(const qmat& W, int rb0, int rb1, const uint16_t* x_bf16, const float* x_gsum,
+                                          __m512& a00, __m512& a01, __m512& a10, __m512& a11) {
+    alignas(64) static constexpr uint16_t kLutSigned[32] = {
         0x0000, 0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0, 0x40E0,
         0xC100, 0xC0E0, 0xC0C0, 0xC0A0, 0xC080, 0xC040, 0xC000, 0xBF80,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     };
-    alignas(64) const uint16_t kLutUnsigned[32] = {
+    alignas(64) static constexpr uint16_t kLutUnsigned[32] = {
         0x0000, 0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0, 0x40E0,
         0x4100, 0x4110, 0x4120, 0x4130, 0x4140, 0x4150, 0x4160, 0x4170,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     };
     const int cbs = W.cols / QB_COLS;
     const __m128i nib = _mm_set1_epi8(0x0F);
-    const __m512i lut = _mm512_load_si512(W.is_signed ? kLutSigned : kLutUnsigned);
+    const __m512i lut = _mm512_load_si512(IsSigned ? kLutSigned : kLutUnsigned);
     a00 = _mm512_setzero_ps();
     a01 = _mm512_setzero_ps();
     a10 = _mm512_setzero_ps();
@@ -1215,7 +1227,7 @@ inline void matmul_vec_row_pair_bf16(const qmat& W, int rb0, int rb1, const uint
             a10 = _mm512_fmadd_ps(ga10, s10, a10);
             a11 = _mm512_fmadd_ps(ga11, s11, a11);
 
-            if (!W.is_signed) {
+            if constexpr (!IsSigned) {
                 const __m512 xgv = _mm512_set1_ps(x_gsum[static_cast<size_t>(cb) * 8 + g]);
                 __m512 z00 = _mm512_castsi512_ps(_mm512_slli_epi32(
                     _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(mn0 + g * 32))), 16));
@@ -1231,6 +1243,16 @@ inline void matmul_vec_row_pair_bf16(const qmat& W, int rb0, int rb1, const uint
                 a11 = _mm512_fmadd_ps(xgv, z11, a11);
             }
         }
+    }
+}
+
+FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void matmul_vec_row_pair_bf16(const qmat& W, int rb0, int rb1, const uint16_t* x_bf16, const float* x_gsum,
+                                     __m512& a00, __m512& a01, __m512& a10, __m512& a11) {
+    if (W.is_signed) {
+        matmul_vec_row_pair_bf16_impl<true>(W, rb0, rb1, x_bf16, x_gsum, a00, a01, a10, a11);
+    } else {
+        matmul_vec_row_pair_bf16_impl<false>(W, rb0, rb1, x_bf16, x_gsum, a00, a01, a10, a11);
     }
 }
 #endif
@@ -2073,6 +2095,27 @@ inline void silu_inplace_bf16(uint16_t* data, size_t count) {
     #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
     for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
         data[i] = f2bf(siluf(bf2f(data[i])));
+    }
+#endif
+}
+
+inline void sigmoid_bf16(uint16_t* dst, const uint16_t* src, size_t count) {
+    if (!dst || !src || count == 0) return;
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t nvec = static_cast<int64_t>(count / 16);
+    #pragma omp parallel for if(count >= 16384) num_threads(host_threads()) schedule(static)
+    for (int64_t v = 0; v < nvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        const __m512 xf = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), f2bf_512(sigmoid_ps_avx512(xf)));
+    }
+    for (size_t i = static_cast<size_t>(nvec) * 16; i < count; ++i) {
+        dst[i] = f2bf(sigmoidf(bf2f(src[i])));
+    }
+#else
+    #pragma omp parallel for if(count >= 4096) num_threads(host_threads()) schedule(static)
+    for (int64_t i = 0; i < static_cast<int64_t>(count); i++) {
+        dst[i] = f2bf(sigmoidf(bf2f(src[i])));
     }
 #endif
 }

@@ -375,14 +375,9 @@ public:
                 }
                 float mx = -INFINITY;
                 for (int j = 0; j < L; ++j) mx = std::max(mx, sc[j]);
-                float den = 0.0f;
-                for (int j = 0; j < L; ++j) {
-                    sc[j] = std::exp(sc[j] - mx);
-                    den += sc[j];
-                }
+                flm::q4nx::gqa_softmax_inplace(sc.data(), L, mx);
                 const float* V = vv.data() + static_cast<size_t>(hd) * L * HDIM;
                 float* o = att.data() + static_cast<size_t>(t) * DIM + hd * HDIM;
-                const float inv = 1.0f / den;
 #if defined(__AVX512F__)
                 __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
                 for (int j = 0; j < L; ++j) {
@@ -393,15 +388,14 @@ public:
                     a2 = _mm512_fmadd_ps(p, _mm512_loadu_ps(v + 32), a2);
                     a3 = _mm512_fmadd_ps(p, _mm512_loadu_ps(v + 48), a3);
                 }
-                const __m512 iv = _mm512_set1_ps(inv);
-                _mm512_storeu_ps(o, _mm512_mul_ps(a0, iv));
-                _mm512_storeu_ps(o + 16, _mm512_mul_ps(a1, iv));
-                _mm512_storeu_ps(o + 32, _mm512_mul_ps(a2, iv));
-                _mm512_storeu_ps(o + 48, _mm512_mul_ps(a3, iv));
+                _mm512_storeu_ps(o, a0);
+                _mm512_storeu_ps(o + 16, a1);
+                _mm512_storeu_ps(o + 32, a2);
+                _mm512_storeu_ps(o + 48, a3);
 #else
                 std::memset(o, 0, HDIM * sizeof(float));
                 for (int j = 0; j < L; ++j) {
-                    const float p = sc[j] * inv;
+                    const float p = sc[j];
                     const float* v = V + static_cast<size_t>(j) * HDIM;
                     for (int d = 0; d < HDIM; ++d) o[d] += p * v[d];
                 }

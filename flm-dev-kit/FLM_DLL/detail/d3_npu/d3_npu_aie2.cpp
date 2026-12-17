@@ -252,19 +252,13 @@ void Aie2Bridge::vision_mm(void* dst_bf16,
     }
 
     // Add bias and optional tanh-GELU activation in FP32, then round once to BF16.
-    constexpr float kSqrt2OverPi = 0.7978845608028654f;
-    constexpr float kGeluCoeff = 0.044715f;
-#pragma omp parallel for schedule(static)
-    for (int m = 0; m < M; ++m) {
-        uint16_t* row = y_ptr + static_cast<size_t>(m) * ldy;
-        for (int n = 0; n < N_pad; ++n) {
-            float v = bf16_to_f32_fast(row[n]) + bf16_to_f32_fast(bias[n]);
-            if (apply_gelu_tanh) {
-                const float z = kSqrt2OverPi * (v + kGeluCoeff * v * v * v);
-                v = 0.5f * v * (1.0f + std::tanh(z));
-            }
-            row[n] = f32_to_bf16_fast(v);
+    if (apply_gelu_tanh) {
+#pragma omp parallel for if(static_cast<int64_t>(M) * N_pad >= 8192) num_threads(flm::q4nx::host_threads()) schedule(static)
+        for (int m = 0; m < M; ++m) {
+            flm::q4nx::bias_gelu_tanh_bf16(y_ptr + static_cast<size_t>(m) * ldy, bias, N_pad);
         }
+    } else {
+        flm::q4nx::add_bias_rows_bf16(y_ptr, ldy, bias, M, N_pad);
     }
 }
 

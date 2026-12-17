@@ -121,12 +121,7 @@ void elem_mul_bf16(uint16_t* dst, const uint16_t* a, const uint16_t* b, size_t n
 }
 
 void sigmoid_bf16(uint16_t* dst, const uint16_t* src, size_t n) {
-    const int threads = flm::q4nx::host_threads();
-    #pragma omp parallel for num_threads(threads) schedule(static) if (n >= 8192)
-    for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
-        const float v = flm::q4nx::bf2f(src[i]);
-        dst[i] = flm::q4nx::f2bf(1.0f / (1.0f + std::exp(-v)));
-    }
+    flm::q4nx::sigmoid_bf16(dst, src, n);
 }
 
 void mm_col_bf16_to_f32(float* y, const uint16_t* w_col, const uint16_t* x, int M, int K, int N) {

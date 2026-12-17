@@ -322,7 +322,15 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
                                                    static_cast<uint32_t>(DH));
                 const float g = bf2f(gate[static_cast<size_t>(t) * nh + hd]);
                 uint16_t* oh = &o[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
-                for (int d = 0; d < DH; d++) {
+                int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+                const __m512 gv = _mm512_set1_ps(g);
+                for (; d + 16 <= DH; d += 16) {
+                    const __m512 abf = flm::q4nx::bf16_to_f32_512(flm::q4nx::f2bf_512(_mm512_loadu_ps(acc.data() + d)));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), flm::q4nx::f2bf_512(_mm512_mul_ps(abf, gv)));
+                }
+#endif
+                for (; d < DH; d++) {
                     oh[d] = f2bf(bf2f(f2bf(acc[d])) * g);
                 }
             }
@@ -374,7 +382,7 @@ void lfm3_npu::Impl::aie2_state::attention_block(Impl& self, int layer, const lf
         call++;
     }
     matmul_dense(g.data(), nh, u16p(w.gate_proj.data()), nh, D, h, D, n);
-    for (size_t gi = 0; gi < g_need; ++gi) g[gi] = f2bf(sigmoidf(bf2f(g[gi])));
+    flm::q4nx::sigmoid_bf16(g.data(), g.data(), g_need);
     attn_norm_rope_cache(self, layer, w, q.data(), k.data(), v.data(), n, pos0);
     static const int emu = std::getenv("LFM3_ATTN_EMU") ? std::atoi(std::getenv("LFM3_ATTN_EMU")) : 0;
     if (emu) self.attn_host_core_emu(layer, w, q.data(), g.data(), o.data(), n, pos0, emu);

@@ -220,17 +220,40 @@ void apply_bias_and_act_bf16(uint16_t* data, const uint16_t* bias, int M, int N_
     #pragma omp parallel for num_threads(flm::q4nx::host_threads()) schedule(static) if (static_cast<int64_t>(M) * N_pad > 8192)
     for (int m = 0; m < M; ++m) {
         uint16_t* row = data + static_cast<size_t>(m) * N_pad;
-        for (int n = 0; n < N_real; ++n) {
+        int n = 0;
+#if FLM_Q4NX_HAS_AVX512
+        if (act_kind == 0) {
+            if (bias) {
+                for (; n + 16 <= N_real; n += 16) {
+                    const __m512 v = _mm512_add_ps(
+                        flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + n))),
+                        flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + n))));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + n), flm::q4nx::f2bf_512(v));
+                }
+            } else {
+                n = N_real;
+            }
+        } else if (act_kind == 2) {
+            for (; n + 16 <= N_real; n += 16) {
+                __m512 v = flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + n)));
+                if (bias) {
+                    v = _mm512_add_ps(v, flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + n))));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + n), flm::q4nx::f2bf_512(flm::q4nx::silu_ps_avx512(v)));
+            }
+        }
+#endif
+        for (; n < N_real; ++n) {
             float v = flm::q4nx::bf2f(row[n]) + (bias ? flm::q4nx::bf2f(bias[n]) : 0.0f);
             if (act_kind == 1) {
                 v = 0.5f * v * (1.0f + std::erf(v * kInvSqrt2));
             } else if (act_kind == 2) {
-                v = v / (1.0f + std::exp(-v));
+                v = flm::q4nx::siluf(v);
             }
             row[n] = flm::q4nx::f2bf(v);
         }
-        for (int n = N_real; n < N_pad; ++n) {
-            row[n] = 0;
+        if (N_real < N_pad) {
+            std::memset(row + N_real, 0, static_cast<size_t>(N_pad - N_real) * sizeof(uint16_t));
         }
     }
 }
