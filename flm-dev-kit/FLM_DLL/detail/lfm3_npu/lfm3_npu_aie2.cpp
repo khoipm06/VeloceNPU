@@ -1035,12 +1035,16 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
                                                                 int in_d, const uint16_t* x, int ldx, int n, const char* tag) {
             aie2_state::dense_bf16_proj(*this, y, ldy, W, out_d, in_d, x, ldx, n, tag, mm_min);
         };
+        const flm::lfm3::ShareAFn share_a_fn = [&st](const uint16_t* x, int M, int K, int ldx) -> std::shared_ptr<void> {
+            if (!st.runner) return {};
+            return std::make_shared<flm::aie2::GemmEngine::SharedAGuard>(st.runner->share_input_a(x, M, K, ldx));
+        };
 
         std::vector<uint16_t> img_embeds;
         if (!mm->images.empty()) {
             const auto t0 = std::chrono::steady_clock::now();
             for (const auto& img : mm->images) {
-                auto emb = st.vision_encoder.encode_image(img, q4_fn, bf16_fn);
+                auto emb = st.vision_encoder.encode_image(img, q4_fn, bf16_fn, share_a_fn);
                 const int n_tok = static_cast<int>(emb.size() / static_cast<size_t>(D));
                 if (img.num_soft_tokens > 0 && n_tok != img.num_soft_tokens) {
                     throw std::runtime_error("lfm3_npu: vision soft token count mismatch (" +
@@ -1056,7 +1060,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
         if (!mm->audios.empty()) {
             const auto t0 = std::chrono::steady_clock::now();
             for (const auto& clip : mm->audios) {
-                auto emb = st.audio_encoder.encode_audio(clip, q4_fn, bf16_fn);
+                auto emb = st.audio_encoder.encode_audio(clip, q4_fn, bf16_fn, share_a_fn);
                 const int n_tok = static_cast<int>(emb.size() / static_cast<size_t>(D));
                 if (clip.num_soft_tokens > 0 && n_tok != clip.num_soft_tokens) {
                     throw std::runtime_error("lfm3_npu: audio soft token count mismatch (" +

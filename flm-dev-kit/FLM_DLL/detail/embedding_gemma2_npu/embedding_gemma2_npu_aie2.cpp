@@ -891,10 +891,14 @@ std::vector<float> Aie2Engine::run(const std::vector<int>& ids,
         T.tick("o");
 
         // GeGLU MLP: gelu_tanh(gate) * up -> down
-        s.linear(Y_gate_mlp.data(), static_cast<int>(kI), ly.w_gate_mlp, static_cast<int>(kI), static_cast<int>(kD),
-                 H_d.data(), static_cast<int>(kD), n, "eg2_gate");
-        s.linear(Y_up_mlp.data(), static_cast<int>(kI), ly.w_up_mlp, static_cast<int>(kI), static_cast<int>(kD),
-                 H_d.data(), static_cast<int>(kD), n, "eg2_up");
+        {
+            auto shared_a = s.runner ? s.runner->share_input_a(H_d.data(), n, static_cast<int>(kD), static_cast<int>(kD))
+                                     : flm::aie2::GemmEngine::SharedAGuard{};
+            s.linear(Y_gate_mlp.data(), static_cast<int>(kI), ly.w_gate_mlp, static_cast<int>(kI), static_cast<int>(kD),
+                     H_d.data(), static_cast<int>(kD), n, "eg2_gate");
+            s.linear(Y_up_mlp.data(), static_cast<int>(kI), ly.w_up_mlp, static_cast<int>(kI), static_cast<int>(kD),
+                     H_d.data(), static_cast<int>(kD), n, "eg2_up");
+        }
         flm::q4nx::geglu_bf16(Y_gate_mlp.data(), Y_gate_mlp.data(), Y_up_mlp.data(),
                                    static_cast<size_t>(n) * kI);
         s.linear(Y_d.data(), static_cast<int>(kD), ly.w_down, static_cast<int>(kD), static_cast<int>(kI),
@@ -1114,10 +1118,14 @@ std::vector<float> Aie2Engine::encode_images(const eg2_image_payload_t& p) {
             rms_bf(&x_norm[static_cast<size_t>(r) * v.H], hrow, ly.norm2.data(), v.H);
         }
 
-        s.linear(gate_buf.data(), static_cast<int>(v.I), ly.w_gate, static_cast<int>(v.I), static_cast<int>(v.H),
-                 x_norm.data(), static_cast<int>(v.H), seq_len, "eg2_vis_gate");
-        s.linear(up_buf.data(), static_cast<int>(v.I), ly.w_up, static_cast<int>(v.I), static_cast<int>(v.H),
-                 x_norm.data(), static_cast<int>(v.H), seq_len, "eg2_vis_up");
+        {
+            auto shared_a = s.runner ? s.runner->share_input_a(x_norm.data(), seq_len, static_cast<int>(v.H), static_cast<int>(v.H))
+                                     : flm::aie2::GemmEngine::SharedAGuard{};
+            s.linear(gate_buf.data(), static_cast<int>(v.I), ly.w_gate, static_cast<int>(v.I), static_cast<int>(v.H),
+                     x_norm.data(), static_cast<int>(v.H), seq_len, "eg2_vis_gate");
+            s.linear(up_buf.data(), static_cast<int>(v.I), ly.w_up, static_cast<int>(v.I), static_cast<int>(v.H),
+                     x_norm.data(), static_cast<int>(v.H), seq_len, "eg2_vis_up");
+        }
         flm::q4nx::geglu_bf16(gate_buf.data(), gate_buf.data(), up_buf.data(),
                                    static_cast<size_t>(seq_len) * v.I);
         s.linear(o_out.data(), static_cast<int>(v.H), ly.w_down, static_cast<int>(v.H), static_cast<int>(v.I),

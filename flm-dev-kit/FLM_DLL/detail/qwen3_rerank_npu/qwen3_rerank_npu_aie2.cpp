@@ -378,9 +378,13 @@ buffer<bf16> qwen3_rerank_npu::Impl::_aie2_run(const int* ids, int n, bool want_
             rms_norm_vec(&sc.h_buf[static_cast<size_t>(t) * D], &sc.x_buf[static_cast<size_t>(t) * D], pre_norm, D, eps);
         }
 
-        st.runner->linear(sc.q.data(), DQ, lv.q_proj, sc.h_buf.data(), D, n, "q_proj");
-        st.runner->linear(sc.k.data(), DK, lv.k_proj, sc.h_buf.data(), D, n, "k_proj");
-        st.runner->linear(sc.v.data(), DK, lv.v_proj, sc.h_buf.data(), D, n, "v_proj");
+        {
+            auto shared_a = (n > 1) ? st.runner->share_input_a(sc.h_buf.data(), n, D, D)
+                                    : flm::aie2::GemmEngine::SharedAGuard{};
+            st.runner->linear(sc.q.data(), DQ, lv.q_proj, sc.h_buf.data(), D, n, "q_proj");
+            st.runner->linear(sc.k.data(), DK, lv.k_proj, sc.h_buf.data(), D, n, "k_proj");
+            st.runner->linear(sc.v.data(), DK, lv.v_proj, sc.h_buf.data(), D, n, "v_proj");
+        }
 
         uint16_t* kv = u16p(kv_caches[li].data());
         #pragma omp parallel for if(n >= 4) num_threads(host_threads()) schedule(static)
@@ -583,9 +587,13 @@ std::vector<std::vector<float>> qwen3_rerank_npu::Impl::_aie2_prefill_batch(
         }
 
         // Batched Q/K/V across shared + all prompts in one 16-core AIE2 NPU GEMM pass.
-        st.runner->linear(sc.q.data(), DQ, lv.q_proj, sc.h_buf.data(), D, rows, "q_proj");
-        st.runner->linear(sc.k.data(), DK, lv.k_proj, sc.h_buf.data(), D, rows, "k_proj");
-        st.runner->linear(sc.v.data(), DK, lv.v_proj, sc.h_buf.data(), D, rows, "v_proj");
+        {
+            auto shared_a = (rows > 1) ? st.runner->share_input_a(sc.h_buf.data(), rows, D, D)
+                                       : flm::aie2::GemmEngine::SharedAGuard{};
+            st.runner->linear(sc.q.data(), DQ, lv.q_proj, sc.h_buf.data(), D, rows, "q_proj");
+            st.runner->linear(sc.k.data(), DK, lv.k_proj, sc.h_buf.data(), D, rows, "k_proj");
+            st.runner->linear(sc.v.data(), DK, lv.v_proj, sc.h_buf.data(), D, rows, "v_proj");
+        }
 
         uint16_t* kv = u16p(kv_caches[li].data());
         #pragma omp parallel for if(rows >= 4) num_threads(host_threads()) schedule(static)

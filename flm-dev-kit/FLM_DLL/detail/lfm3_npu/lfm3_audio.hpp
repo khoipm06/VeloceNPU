@@ -517,7 +517,8 @@ public:
     /// \brief Encode one audio clip into projected language-model embeddings `[T_enc, text_hidden_size]`.
     std::vector<uint16_t> encode_audio(const AudioClipInput& clip,
                                        const Q4LinearFn& q4_fn,
-                                       const Bf16LinearFn& bf16_fn) const {
+                                       const Bf16LinearFn& bf16_fn,
+                                       const ShareAFn& share_a_fn = {}) const {
         using namespace flm::q4nx;
         if (!loaded) {
             throw std::runtime_error("lfm3_audio: audio encoder weights are not loaded");
@@ -585,9 +586,12 @@ public:
             }
 
             if (lw.is_attention) {
-                lw.q_proj.project(q.data(), D, h.data(), D, T, q4_fn, bf16_fn, "aud_q_proj");
-                lw.k_proj.project(k.data(), DK, h.data(), D, T, q4_fn, bf16_fn, "aud_k_proj");
-                lw.v_proj.project(v.data(), DK, h.data(), D, T, q4_fn, bf16_fn, "aud_v_proj");
+                {
+                    auto shared_a = share_a_fn ? share_a_fn(h.data(), T, D, D) : std::shared_ptr<void>{};
+                    lw.q_proj.project(q.data(), D, h.data(), D, T, q4_fn, bf16_fn, "aud_q_proj");
+                    lw.k_proj.project(k.data(), DK, h.data(), D, T, q4_fn, bf16_fn, "aud_k_proj");
+                    lw.v_proj.project(v.data(), DK, h.data(), D, T, q4_fn, bf16_fn, "aud_v_proj");
+                }
 
                 #pragma omp parallel for if (T >= 8) num_threads(host_threads()) schedule(static)
                 for (int t = 0; t < T; ++t) {
@@ -686,8 +690,11 @@ public:
                 rms_norm_vec(&h[static_cast<size_t>(t) * D], &x[static_cast<size_t>(t) * D],
                              lw.ffn_norm.data(), D, eps);
             }
-            lw.w1.project(ffn_a.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w1");
-            lw.w3.project(ffn_b.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w3");
+            {
+                auto shared_a = share_a_fn ? share_a_fn(h.data(), T, D, D) : std::shared_ptr<void>{};
+                lw.w1.project(ffn_a.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w1");
+                lw.w3.project(ffn_b.data(), I, h.data(), D, T, q4_fn, bf16_fn, "aud_w3");
+            }
             swiglu_bf16(ffn_a.data(), ffn_a.data(), ffn_b.data(), static_cast<size_t>(T) * static_cast<size_t>(I));
             lw.w2.project(mix.data(), D, ffn_a.data(), I, T, q4_fn, bf16_fn, "aud_w2");
             residual_add(x.data(), mix.data(), static_cast<size_t>(T) * D);
