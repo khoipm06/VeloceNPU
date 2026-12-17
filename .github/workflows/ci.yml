@@ -200,7 +200,11 @@ jobs:
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             cmake --build "build-test/${suite}" -j"$(nproc)"
-            ctest --test-dir "build-test/${suite}" --output-on-failure
+            if [[ "${suite}" == "inkling2_vision" ]] && ! (grep -qw avx512f /proc/cpuinfo && grep -qw avx512_bf16 /proc/cpuinfo); then
+              echo "Skipping ${suite} execution on non-AVX-512-BF16 runner (compiled cleanly)."
+            else
+              ctest --test-dir "build-test/${suite}" --output-on-failure
+            fi
             echo "::endgroup::"
           done
 
