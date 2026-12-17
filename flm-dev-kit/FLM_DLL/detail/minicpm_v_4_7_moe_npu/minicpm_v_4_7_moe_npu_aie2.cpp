@@ -397,12 +397,8 @@ void q4k_mm_host_avx512(uint16_t* y_bf16,
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(acc[t][0]));
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(acc[t][1]));
                 } else {
-                    alignas(64) float tmp[32];
-                    _mm512_store_ps(tmp, acc[t][0]);
-                    _mm512_store_ps(tmp + 16, acc[t][1]);
-                    for (int r = 0; r < 32; ++r) {
-                        yr[r] = flm::q4nx::f2bf(silu_f32(tmp[r]));
-                    }
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr),      f32_to_bf16_rne_512(flm::q4nx::silu_ps_avx512(acc[t][0])));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + 16), f32_to_bf16_rne_512(flm::q4nx::silu_ps_avx512(acc[t][1])));
                 }
             }
         }
@@ -430,11 +426,7 @@ void conv1d_silu_l2norm(uint16_t* y,
                 const __m512 wv = load_bf16_as_f32_512(w + static_cast<size_t>(t) * C + c);
                 acc = _mm512_fmadd_ps(xv, wv, acc);
             }
-            alignas(64) float tmp[16];
-            _mm512_store_ps(tmp, acc);
-            for (int j = 0; j < 16; ++j) {
-                yr[c + j] = flm::q4nx::f2bf(silu_f32(tmp[j]));
-            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(yr + c), f32_to_bf16_rne_512(flm::q4nx::silu_ps_avx512(acc)));
         }
         for (; c < C; ++c) {
             float acc = 0.0f;
