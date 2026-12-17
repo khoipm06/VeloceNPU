@@ -961,7 +961,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "lfm2:1.2b", "lfm2:2.6b", "lfm2-trans:2.6b", "lfm2.5-it:1.2b", "lfm2.5-tk:1.2b",
         "llama3.2:1b", "llama3.2:3b", "llama3.1:8b", "deepseek-r1:8b",
         "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3:8b",
-        "qwen3-it:4b", "qwen3-tk:4b", "qwen3-reranker:8b", "qwen3vl-it:4b", "deepseek-r1-0528:8b",
+        "qwen3-it:4b", "qwen3-tk:4b", "qwen3-reranker:8b", "qwen3vl-it:4b", "qwen3vl-flash:4b", "deepseek-r1-0528:8b",
         "qwen3.5:0.8b", "qwen3.5:2b", "qwen3.5:4b", "qwen3.5:9b", "qwen3.5-dflash2:4b",
         "qwen3.6-moe:35b-a3b",
         "qwen3.8-mtp:27b",
@@ -984,10 +984,14 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3:4b",
         "gemma4-it:e2b",
         "gemma4-it:e4b",
+        "gemma4e-flash:e2b",
+        "gemma4e-flash:e4b",
         "gemma4-it:12b",
         "gemma4-mtp:e4b",
+        "gemma4e-mtp-flash:e4b",
         "nemotron3.5-bolt:e4b",
         "nemotron3.5-bolt-dflash:e4b",
+        "nemotron3.5-bolt-dflash-flash:e4b",
         "medgemma:4b",
         "medgemma1.5:4b",
         "translategemma:4b",
@@ -1020,7 +1024,7 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     const std::set<std::string> allowed_aie2_families = {
         "lfm3", "lfm3-dspark", "lfm2", "lfm2.5-tk",
         "llama3", "deepseek-r1",
-        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "qwen3vl", "qwen3.5", "qwen3.5-dflash2", "qwen3.6-moe", "qwen3.8-mtp", "qwen3.8-dflash2", "qwen4", "qwen4-dflash2", "deepseek-r1-0528",
+        "qwen3", "qwen3-it", "qwen3-tk", "qwen3-reranker", "qwen3vl", "qwen3vl-flash", "qwen3.5", "qwen3.5-dflash2", "qwen3.6-moe", "qwen3.8-mtp", "qwen3.8-dflash2", "qwen4", "qwen4-dflash2", "deepseek-r1-0528",
         "embed-gemma",
         "embed-gemma2",
         "whisper-v3",
@@ -1036,7 +1040,9 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
         "gemma3",
         "gemma4-12b",
         "gemma4e",
+        "gemma4e-flash",
         "gemma4e-dflash",
+        "gemma4e-dflash-flash",
         "gpt-oss",
         "nanbeige",
         "hunyuan",
@@ -1089,8 +1095,13 @@ void test_aie2_catalog_only_admits_explicit_aie2_models() {
     TEST_REQUIRE(models.is_model_supported("inkling-2-dflash2:mini"));
     TEST_REQUIRE(models.is_model_supported("minicpm5:15b-a2.5b"));
     TEST_REQUIRE(models.is_model_supported("minicpm-v-4.7-moe:35b-a3b"));
-    // Models listing only aie2p must not be exposed on aie2 (4-col silicon cannot run 8-col overlays).
-    TEST_REQUIRE(!models.is_model_supported("qwen3vl-flash:4b"));
+    TEST_REQUIRE(models.is_model_supported("qwen3vl-flash:4b"));
+    TEST_REQUIRE(models.is_model_supported("gemma4e-flash:e2b"));
+    TEST_REQUIRE(models.is_model_supported("gemma4e-flash:e4b"));
+    TEST_REQUIRE(models.is_model_supported("gemma4e-mtp-flash:e4b"));
+    TEST_REQUIRE(models.is_model_supported("nemotron3.5-bolt-dflash-flash:e4b"));
+    // Non-AIE2 platform models (e.g., dev04 corelib-only or bogus tags) must remain rejected on aie2.
+    TEST_REQUIRE(!models.is_model_supported(kCoreTag));
     TEST_REQUIRE(!models.is_model_supported("gemma4-it-flash:e4b"));
 }
 

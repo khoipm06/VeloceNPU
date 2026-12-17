@@ -24,6 +24,11 @@ gemma4e_flash::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, ge
     MAX_L = this->MAX_L; // synchronize MAX_L
     is_preload_launched = false;
 
+    if (this->npu && this->npu->get_device_gen() == npu_device::device_npu1) {
+        this->aie2 = std::make_unique<gemma4e_npu>(config, npu_instance, static_cast<int>(FORCED_MAX_L));
+        return;
+    }
+
 
     try{
         this->desc.build(this->config);
@@ -779,6 +784,9 @@ void gemma4e_flash::Impl::_allocate_checkpoint_buffers(){
 
 ///@brief destructor of qwen3vl_npu
 gemma4e_flash::Impl::~Impl(){
+    if (this->aie2) {
+        return;
+    }
     // a preload run may still be in flight; it must complete before the
     // xrt objects it references are torn down
     if (is_preload_launched){
@@ -819,10 +827,12 @@ gemma4e_flash::gemma4e_flash(LM_Config config, npu_xclbin_manager *npu_instance,
 }
 
 buffer<bf16> gemma4e_flash::forward(int ids){
+    if (this->_impl->aie2) return this->_impl->aie2->forward(ids);
     return this->_impl->forward(ids);
 }
 
 buffer<bf16> gemma4e_flash::prefill(std::vector<int>& ids, void* payload){
+    if (this->_impl->aie2) return this->_impl->aie2->prefill(ids, payload);
     try {
         buffer<bf16> result = this->_impl->prefill(ids, payload);
         return result;
@@ -834,10 +844,18 @@ buffer<bf16> gemma4e_flash::prefill(std::vector<int>& ids, void* payload){
 }
 
 void gemma4e_flash::set_context_length(int L){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->set_context_length(L);
+        return;
+    }
     std::cout << "Setting context length is not supported for qwen3vl_npu!" << std::endl;
 }
 
 void gemma4e_flash::load_weights(Q4NX& q4nx){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->load_weights(q4nx);
+        return;
+    }
     this->_impl->load_weights(q4nx);
 }
 
@@ -846,29 +864,43 @@ void gemma4e_flash::update_max_length(uint32_t MAX_L){
 }
 
 void gemma4e_flash::clear_context(){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->clear_context();
+        return;
+    }
     this->_impl->clear_context();
 }
 
 int gemma4e_flash::checkpoint(){
+    if (this->_impl->aie2) return this->_impl->aie2->checkpoint();
     return this->_impl->checkpoint();
 }
 
 int gemma4e_flash::restore(){
+    if (this->_impl->aie2) return this->_impl->aie2->restore();
     return this->_impl->restore();
 }
 
 buffer<bf16> gemma4e_flash::get_k_cache(int layer_idx, int idx){
+    if (this->_impl->aie2) return this->_impl->aie2->get_k_cache(layer_idx, idx);
     return this->_impl->get_k_cache(layer_idx, idx);
 }
 
 buffer<bf16> gemma4e_flash::get_v_cache(int layer_idx, int idx){
+    if (this->_impl->aie2) return this->_impl->aie2->get_v_cache(layer_idx, idx);
     return this->_impl->get_v_cache(layer_idx, idx);
 }
 
 int gemma4e_flash::get_current_context_length(){
+    if (this->_impl->aie2) return this->_impl->aie2->get_current_context_length();
     return this->_impl->get_current_context_length();
 }
 
 gemma4e_flash::~gemma4e_flash(){
     delete this->_impl;
+}
+
+extern "C" void gemma4e_npu_flush_profile();
+extern "C" void gemma4e_flash_flush_profile(){
+    gemma4e_npu_flush_profile();
 }

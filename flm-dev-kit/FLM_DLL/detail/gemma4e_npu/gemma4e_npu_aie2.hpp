@@ -151,6 +151,17 @@ public:
 
     bool ready() const;
 
+    /// \brief Allocate a persistent host_only XRT weight BO for layer `layer_idx` so L=1 decode
+    ///        streams native vblocks=2 Q4NX weights directly into the 4-col 14-core AIE2 Q4MatvecEngine.
+    /// \return Mapped host pointer of at least `bytes`, or nullptr when Q4MV decode is inactive.
+    uint8_t* alloc_layer_weight_bo(int layer_idx, size_t bytes);
+
+    /// \brief Sync a layer's persistent weight BO to the AIE2 NPU after weights are loaded.
+    void sync_layer_weight_bo(int layer_idx);
+
+    /// \brief Open a shared-input-A reuse scope for consecutive prefill GEMMs (e.g. Q/K/V) on `x_bf16`.
+    [[nodiscard]] std::shared_ptr<void> share_input_a(const void* x_bf16, int M, int K, int ldx);
+
     /// \brief y[M, N] = x[M, K] * W_q41[N, K]^T via shared Aie2LinearRunner (16-core GEMM prefill /
     ///        4-column Q4NX hybrid CPU+NPU L=1 decode).
     void q41_linear(void* y_bf16,
@@ -164,6 +175,36 @@ public:
                     const void* x_bf16,
                     int ldx,
                     int M);
+
+    /// \brief Layer-BO-backed Q4_1 projection routing L=1 through persistent-BO Q4MatvecEngine.
+    void q41_linear_layer(int layer_idx,
+                          void* y_bf16,
+                          int ldy,
+                          const uint8_t* w_layer_base,
+                          uint64_t w_off,
+                          int rows_n,
+                          int cols_k,
+                          int vblocks,
+                          int slice_rb,
+                          size_t slice_stride,
+                          const void* x_bf16,
+                          int ldx,
+                          int M);
+
+    /// \brief Layer-BO-backed interleaved GeGLU MLP projection (`out = bf16(gelu_tanh(gate) * up)`):
+    ///        routes L=1 through persistent-BO Q4MatvecEngine (`linear_geglu_bo`) and L>1 through
+    ///        16-core AIE2 GemmEngine with shared input A.
+    void q41_geglu_layer(int layer_idx,
+                         void* out_bf16,
+                         void* up_scratch_bf16,
+                         const uint8_t* w_layer_base,
+                         uint64_t upgate_off,
+                         int slice_rows,
+                         size_t slice_bytes,
+                         int rows_i,
+                         int cols_d,
+                         const void* x_bf16,
+                         int M);
 
     /// \brief y[M, N] = postop(x[M, K] * W_blocked[N, K]^T + optional_bias) for PLI, Vision, Audio.
     void blocked_bf16_mm(void* y_bf16,

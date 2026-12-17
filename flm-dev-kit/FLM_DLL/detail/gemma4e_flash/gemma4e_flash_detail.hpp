@@ -121,6 +121,10 @@ struct gemma4e_flash::Impl{
 
     int checkpoint_context_length;
 
+    // XDNA 1 (AIE2 / NPU1) delegates to gemma4e_npu pinned to FORCED_MAX_L = 1024,
+    // inheriting full 16-core GemmEngine prefill and 4-col 14-core Q4MatvecEngine decode.
+    std::unique_ptr<gemma4e_npu> aie2;
+
     /// @brief  initialize the qwen_npu
     /// @param config
     /// @param npu_instance

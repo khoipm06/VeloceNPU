@@ -212,9 +212,17 @@ gemma4e_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, gemm
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
         gemma4e_layer_type_t type = layer_types[layer_idx];
         size_t proj_buffer_size = desc.get_proj_weights_byte_size(type);
-        proj_weights[layer_idx] = alloc_layer_u8(proj_buffer_size); // allocate 32MB for each layer, which is enough for current model scale. For larger model scale, we may need to dynamically load weights
+        if (this->is_aie2 && this->aie2_bridge) {
+            if (uint8_t* bo_ptr = this->aie2_bridge->alloc_layer_weight_bo(layer_idx, proj_buffer_size)) {
+                proj_weights[layer_idx] = buffer<u8>(bo_ptr, proj_buffer_size);
+            } else {
+                proj_weights[layer_idx] = alloc_layer_u8(proj_buffer_size);
+            }
+        } else {
+            proj_weights[layer_idx] = alloc_layer_u8(proj_buffer_size); // allocate 32MB for each layer, which is enough for current model scale. For larger model scale, we may need to dynamically load weights
+        }
         this->proj_weights[layer_idx].memset((uint8_t)0);
-        this->proj_weights[layer_idx].sync_to_device();
+        if (!this->is_aie2) this->proj_weights[layer_idx].sync_to_device();
         this->pli_gate_up_weights[layer_idx] = npu->create_bo_buffer<bf16>(PLI_D * D * 2); // gate and up projection weights for per layer input, which will be added to the input of each layer after the first layer
         DEBUG_BLOCK(2,
         header_print("info", "Buffer sizes (in bytes): proj_weights=" + std::to_string(proj_weights[layer_idx].size()));
@@ -468,8 +476,17 @@ buffer<bf16> gemma4e_npu::Impl::_run_tokens_aie2(const int* ids, int L_in, void*
 
         gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), res_ptr, rms_base, D, D, cur_L, 0, 0);
 
-        this->aie2_bridge->q41_linear(aie2_q.data(), _DQ, wbase + W.attn_q.offset, _DQ, D, 2, 0, 0,
-                                      aie2_hidden.data(), D, cur_L);
+        {
+            auto shared_a = this->aie2_bridge->share_input_a(aie2_hidden.data(), cur_L, D, D);
+            this->aie2_bridge->q41_linear_layer(layer_idx, aie2_q.data(), _DQ, wbase, W.attn_q.offset, _DQ, D, 2, 0, 0,
+                                                aie2_hidden.data(), D, cur_L);
+            if (!is_skip) {
+                this->aie2_bridge->q41_linear_layer(layer_idx, aie2_k.data(), _DK, wbase, W.attn_k.offset, _DK, D, 2, 0, 0,
+                                                    aie2_hidden.data(), D, cur_L);
+                this->aie2_bridge->q41_linear_layer(layer_idx, aie2_v.data(), _DV, wbase, W.attn_v.offset, _DV, D, 2, 0, 0,
+                                                    aie2_hidden.data(), D, cur_L);
+            }
+        }
         gemma4e_cpu_func::_rope_rms_batch(aie2_q.data(), _DQ, 0, cur_pos, cur_L, q_norm_w, type, _DH);
 
         const int kv_idx = is_skip ? (is_swa ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
@@ -479,12 +496,7 @@ buffer<bf16> gemma4e_npu::Impl::_run_tokens_aie2(const int* ids, int L_in, void*
                                           : static_cast<size_t>(MAX_L) * _DK);
 
         if (!is_skip) {
-            this->aie2_bridge->q41_linear(aie2_k.data(), _DK, wbase + W.attn_k.offset, _DK, D, 2, 0, 0,
-                                          aie2_hidden.data(), D, cur_L);
             gemma4e_cpu_func::_rope_rms_batch(aie2_k.data(), _DK, 0, cur_pos, cur_L, k_norm_w, type, _DH);
-
-            this->aie2_bridge->q41_linear(aie2_v.data(), _DV, wbase + W.attn_v.offset, _DV, D, 2, 0, 0,
-                                          aie2_hidden.data(), D, cur_L);
             gemma4e_cpu_func::_rms_norm_batch(aie2_v.data(), aie2_v.data(), nullptr, _DH, _DV, cur_L, 0, 0);
 
             if (is_swa) {
@@ -507,8 +519,8 @@ buffer<bf16> gemma4e_npu::Impl::_run_tokens_aie2(const int* ids, int L_in, void*
             aie2_attn_out.data(), _DQ, aie2_q.data(), _DQ, kc_base, vc_base,
             cur_L, cur_pos, num_heads, num_kv_heads, _DH, _DK, _DV, is_swa ? SLIDING_LENGTH : 0);
 
-        this->aie2_bridge->q41_linear(aie2_hidden.data(), D, wbase + W.attn_output.offset, D, _DQ, 2, 0, 0,
-                                      aie2_attn_out.data(), _DQ, cur_L);
+        this->aie2_bridge->q41_linear_layer(layer_idx, aie2_hidden.data(), D, wbase, W.attn_output.offset, D, _DQ, 2, 0, 0,
+                                            aie2_attn_out.data(), _DQ, cur_L);
         gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), aie2_hidden.data(), rms_base + D, D, D, cur_L, 0, 0);
         gemma4e_cpu_func::_residual_add_batch(res_ptr, aie2_hidden.data(), res_ptr, D, cur_L, 0, 0, 0);
 
@@ -516,34 +528,12 @@ buffer<bf16> gemma4e_npu::Impl::_run_tokens_aie2(const int* ids, int L_in, void*
 
         const size_t chunk_bytes = get_quantization_byte_size(
             static_cast<size_t>(gemma4e_desc::UP_GATE_OUTDIM_REORDER) * D, W.ffn_up_gate.dtype);
-        const int slice_rb = gemma4e_desc::UP_GATE_OUTDIM_REORDER / gemma4e_desc::QXNX_M;
-        const size_t slice_stride = chunk_bytes * 2;
-        this->aie2_bridge->q41_linear(aie2_up.data(), _I, wbase + W.ffn_up_gate.offset, _I, D, 2,
-                                      slice_rb, slice_stride, aie2_hidden.data(), D, cur_L);
-        this->aie2_bridge->q41_linear(aie2_gate.data(), _I, wbase + W.ffn_up_gate.offset + chunk_bytes, _I, D, 2,
-                                      slice_rb, slice_stride, aie2_hidden.data(), D, cur_L);
+        this->aie2_bridge->q41_geglu_layer(layer_idx, aie2_gate.data(), aie2_up.data(), wbase, W.ffn_up_gate.offset,
+                                           gemma4e_desc::UP_GATE_OUTDIM_REORDER, chunk_bytes, _I, D,
+                                           aie2_hidden.data(), cur_L);
 
-#pragma omp parallel for schedule(static) if (cur_L >= 4)
-        for (int l = 0; l < cur_L; ++l) {
-            bf16* g = aie2_gate.data() + static_cast<size_t>(l) * _I;
-            const bf16* u = aie2_up.data() + static_cast<size_t>(l) * _I;
-            int i = 0;
-#if defined(__AVX512F__)
-            for (; i + 16 <= _I; i += 16) {
-                __m512 gv = gelu_tanh_avx512_simd(load_bfloat16_to_m512(g + i));
-                __m512 uv = load_bfloat16_to_m512(u + i);
-                store_m512_to_bfloat16_rne(g + i, _mm512_mul_ps(gv, uv));
-            }
-#endif
-            for (; i < _I; ++i) {
-                const float fv = flm::gemma4e_aie2::apply_blocked_postop(
-                    static_cast<float>(g[i]), flm::gemma4e_aie2::BlockedAct::GeluTanh, false, 0.0f, 0.0f);
-                g[i] = static_cast<bf16>(fv * static_cast<float>(u[i]));
-            }
-        }
-
-        this->aie2_bridge->q41_linear(aie2_hidden.data(), D, wbase + W.ffn_down.offset, D, _I, 2, 0, 0,
-                                      aie2_gate.data(), _I, cur_L);
+        this->aie2_bridge->q41_linear_layer(layer_idx, aie2_hidden.data(), D, wbase, W.ffn_down.offset, D, _I, 2, 0, 0,
+                                            aie2_gate.data(), _I, cur_L);
         gemma4e_cpu_func::_rms_norm_batch(aie2_hidden.data(), aie2_hidden.data(), rms_base + D * 3, D, D, cur_L, 0, 0);
         gemma4e_cpu_func::_residual_add_batch(res_ptr, aie2_hidden.data(), res_ptr, D, cur_L, 0, 0, 0);
 
@@ -1087,7 +1077,11 @@ void gemma4e_npu::Impl::load_weights(Q4NX& q4nx){
                                       per_layer_norm,
                                       this->layer_scale[layer_idx]);
         this->pli_gate_up_weights[layer_idx].sync_to_device();
-        this->proj_weights[layer_idx].sync_to_device();
+        if (this->is_aie2 && this->aie2_bridge) {
+            this->aie2_bridge->sync_layer_weight_bo(layer_idx);
+        } else {
+            this->proj_weights[layer_idx].sync_to_device();
+        }
         this->rms_weights[layer_idx].sync_to_device();
         this->rope_rms_weights[layer_idx].sync_to_device();
         FLM_OVERRIDE(layer_weights_loaded, (void)0, &this->desc, layer_idx);

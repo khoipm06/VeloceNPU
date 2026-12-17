@@ -30,6 +30,11 @@ gemma4e_dflash_flash::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_insta
     MAX_L = this->MAX_L; // synchronize MAX_L
     is_preload_launched = false;
 
+    if (this->npu && this->npu->get_device_gen() == npu_device::device_npu1) {
+        this->aie2 = std::make_unique<gemma4e_dflash>(config, npu_instance, static_cast<int>(FORCED_MAX_L));
+        return;
+    }
+
 
     try{
         this->desc.build(this->config);
@@ -1031,6 +1036,9 @@ void gemma4e_dflash_flash::Impl::swa_check_zero(const char* where, int ctx){
 }
 ///@brief destructor of qwen3vl_npu
 gemma4e_dflash_flash::Impl::~Impl(){
+    if (this->aie2) {
+        return;
+    }
     this->spec_destroy();
     // a preload run may still be in flight; it must complete before the
     // xrt objects it references are torn down
@@ -1072,10 +1080,12 @@ gemma4e_dflash_flash::gemma4e_dflash_flash(LM_Config config, npu_xclbin_manager 
 }
 
 buffer<bf16> gemma4e_dflash_flash::forward(int ids){
+    if (this->_impl->aie2) return this->_impl->aie2->forward(ids);
     return this->_impl->forward(ids);
 }
 
 buffer<bf16> gemma4e_dflash_flash::prefill(std::vector<int>& ids, void* payload){
+    if (this->_impl->aie2) return this->_impl->aie2->prefill(ids, payload);
     try {
         buffer<bf16> result = this->_impl->prefill(ids, payload);
         return result;
@@ -1087,10 +1097,18 @@ buffer<bf16> gemma4e_dflash_flash::prefill(std::vector<int>& ids, void* payload)
 }
 
 void gemma4e_dflash_flash::set_context_length(int L){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->set_context_length(L);
+        return;
+    }
     std::cout << "Setting context length is not supported for qwen3vl_npu!" << std::endl;
 }
 
 void gemma4e_dflash_flash::load_weights(Q4NX& q4nx){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->load_weights(q4nx);
+        return;
+    }
     this->_impl->load_weights(q4nx);
 }
 
@@ -1099,30 +1117,40 @@ void gemma4e_dflash_flash::update_max_length(uint32_t MAX_L){
 }
 
 void gemma4e_dflash_flash::clear_context(){
+    if (this->_impl->aie2) {
+        this->_impl->aie2->clear_context();
+        return;
+    }
     this->_impl->clear_context();
 }
 
 int gemma4e_dflash_flash::checkpoint(){
+    if (this->_impl->aie2) return this->_impl->aie2->checkpoint();
     return this->_impl->checkpoint();
 }
 
 int gemma4e_dflash_flash::restore(){
+    if (this->_impl->aie2) return this->_impl->aie2->restore();
     return this->_impl->restore();
 }
 
 std::unique_ptr<hybrid_engine_state> gemma4e_dflash_flash::new_state(){
+    if (this->_impl->aie2) return this->_impl->aie2->new_state();
     return this->_impl->new_state();
 }
 
 int gemma4e_dflash_flash::read_state(hybrid_engine_state& state, int kv_from){
+    if (this->_impl->aie2) return this->_impl->aie2->read_state(state, kv_from);
     return this->_impl->read_state(state, kv_from);
 }
 
 int gemma4e_dflash_flash::write_state(const hybrid_engine_state& state){
+    if (this->_impl->aie2) return this->_impl->aie2->write_state(state);
     return this->_impl->write_state(state);
 }
 
 int gemma4e_dflash_flash::write_state_kv(const hybrid_engine_state& state){
+    if (this->_impl->aie2) return this->_impl->aie2->write_state_kv(state);
     return this->_impl->write_state_kv(state);
 }
 
@@ -1131,39 +1159,47 @@ extern "C" const flm_state_api* gemma4e_dflash_flash_state_api(void* engine){
 }
 
 buffer<bf16> gemma4e_dflash_flash::get_k_cache(int layer_idx, int idx){
+    if (this->_impl->aie2) return this->_impl->aie2->get_k_cache(layer_idx, idx);
     return this->_impl->get_k_cache(layer_idx, idx);
 }
 
 buffer<bf16> gemma4e_dflash_flash::get_v_cache(int layer_idx, int idx){
+    if (this->_impl->aie2) return this->_impl->aie2->get_v_cache(layer_idx, idx);
     return this->_impl->get_v_cache(layer_idx, idx);
 }
 
 int gemma4e_dflash_flash::get_current_context_length(){
+    if (this->_impl->aie2) return this->_impl->aie2->get_current_context_length();
     return this->_impl->get_current_context_length();
 }
 
 
 // ---- DFlash speculative decoding: forwards to Impl (implemented in gemma4e_dflash_flash_spec.cpp) ----
-bool gemma4e_dflash_flash::load_draft(const std::string& d){ return this->_impl->load_draft(d); }
-bool gemma4e_dflash_flash::load_mtp_assistant(const std::string& d){ return this->_impl->load_mtp_assistant(d); }
-bool gemma4e_dflash_flash::draft_ready() const { return this->_impl->draft_ready(); }
-void gemma4e_dflash_flash::set_stop_tokens(const std::vector<int>& ids){ this->_impl->set_stop_tokens(ids); }
-void gemma4e_dflash_flash::set_deterministic_guard(bool on){ this->_impl->set_deterministic_guard(on); }
-int gemma4e_dflash_flash::dflash_draft(int last_token, int* drafts){ return this->_impl->dflash_draft(last_token, drafts); }
-const bf16* gemma4e_dflash_flash::dflash_verify(int last_token, const int* drafts, int n){ return this->_impl->dflash_verify(last_token, drafts, n); }
-void gemma4e_dflash_flash::dflash_commit(int n_keep){ this->_impl->dflash_commit(n_keep); }
-int gemma4e_dflash_flash::vocab_size() const { return this->_impl->spec_vocab_size(); }
-uint64_t gemma4e_dflash_flash::last_speculation_prime_us() const { return this->_impl->last_speculation_prime_us(); }
-const bf16* gemma4e_dflash_flash::last_speculation_logits(int& rows, int& vocab) const { return this->_impl->last_speculation_logits(rows, vocab); }
-bool gemma4e_dflash_flash::supports_speculation() const { return this->_impl->supports_speculation(); }
-std::vector<int> gemma4e_dflash_flash::speculate(int last_token, int max_draft){ return this->_impl->speculate(last_token, max_draft); }
-double gemma4e_dflash_flash::mean_accepted_length() const { return this->_impl->mean_accepted_length(); }
-double gemma4e_dflash_flash::draft_hit_rate() const { return this->_impl->draft_hit_rate(); }
-int gemma4e_dflash_flash::speculation_cycles() const { return this->_impl->speculation_cycles(); }
-std::string gemma4e_dflash_flash::speculation_stats() const { return this->_impl->speculation_stats(); }
-std::string gemma4e_dflash_flash::speculation_timing() const { return this->_impl->speculation_timing(); }
-void gemma4e_dflash_flash::reset_speculation_stats(){ this->_impl->reset_speculation_stats(); }
+bool gemma4e_dflash_flash::load_draft(const std::string& d){ return this->_impl->aie2 ? this->_impl->aie2->load_draft(d) : this->_impl->load_draft(d); }
+bool gemma4e_dflash_flash::load_mtp_assistant(const std::string& d){ return this->_impl->aie2 ? this->_impl->aie2->load_mtp_assistant(d) : this->_impl->load_mtp_assistant(d); }
+bool gemma4e_dflash_flash::draft_ready() const { return this->_impl->aie2 ? this->_impl->aie2->draft_ready() : this->_impl->draft_ready(); }
+void gemma4e_dflash_flash::set_stop_tokens(const std::vector<int>& ids){ if (this->_impl->aie2) { this->_impl->aie2->set_stop_tokens(ids); return; } this->_impl->set_stop_tokens(ids); }
+void gemma4e_dflash_flash::set_deterministic_guard(bool on){ if (this->_impl->aie2) { this->_impl->aie2->set_deterministic_guard(on); return; } this->_impl->set_deterministic_guard(on); }
+int gemma4e_dflash_flash::dflash_draft(int last_token, int* drafts){ return this->_impl->aie2 ? this->_impl->aie2->dflash_draft(last_token, drafts) : this->_impl->dflash_draft(last_token, drafts); }
+const bf16* gemma4e_dflash_flash::dflash_verify(int last_token, const int* drafts, int n){ return this->_impl->aie2 ? this->_impl->aie2->dflash_verify(last_token, drafts, n) : this->_impl->dflash_verify(last_token, drafts, n); }
+void gemma4e_dflash_flash::dflash_commit(int n_keep){ if (this->_impl->aie2) { this->_impl->aie2->dflash_commit(n_keep); return; } this->_impl->dflash_commit(n_keep); }
+int gemma4e_dflash_flash::vocab_size() const { return this->_impl->aie2 ? this->_impl->aie2->vocab_size() : this->_impl->spec_vocab_size(); }
+uint64_t gemma4e_dflash_flash::last_speculation_prime_us() const { return this->_impl->aie2 ? this->_impl->aie2->last_speculation_prime_us() : this->_impl->last_speculation_prime_us(); }
+const bf16* gemma4e_dflash_flash::last_speculation_logits(int& rows, int& vocab) const { return this->_impl->aie2 ? this->_impl->aie2->last_speculation_logits(rows, vocab) : this->_impl->last_speculation_logits(rows, vocab); }
+bool gemma4e_dflash_flash::supports_speculation() const { return this->_impl->aie2 ? this->_impl->aie2->supports_speculation() : this->_impl->supports_speculation(); }
+std::vector<int> gemma4e_dflash_flash::speculate(int last_token, int max_draft){ return this->_impl->aie2 ? this->_impl->aie2->speculate(last_token, max_draft) : this->_impl->speculate(last_token, max_draft); }
+double gemma4e_dflash_flash::mean_accepted_length() const { return this->_impl->aie2 ? this->_impl->aie2->mean_accepted_length() : this->_impl->mean_accepted_length(); }
+double gemma4e_dflash_flash::draft_hit_rate() const { return this->_impl->aie2 ? this->_impl->aie2->draft_hit_rate() : this->_impl->draft_hit_rate(); }
+int gemma4e_dflash_flash::speculation_cycles() const { return this->_impl->aie2 ? this->_impl->aie2->speculation_cycles() : this->_impl->speculation_cycles(); }
+std::string gemma4e_dflash_flash::speculation_stats() const { return this->_impl->aie2 ? this->_impl->aie2->speculation_stats() : this->_impl->speculation_stats(); }
+std::string gemma4e_dflash_flash::speculation_timing() const { return this->_impl->aie2 ? this->_impl->aie2->speculation_timing() : this->_impl->speculation_timing(); }
+void gemma4e_dflash_flash::reset_speculation_stats(){ if (this->_impl->aie2) { this->_impl->aie2->reset_speculation_stats(); return; } this->_impl->reset_speculation_stats(); }
 
 gemma4e_dflash_flash::~gemma4e_dflash_flash(){
     delete this->_impl;
+}
+
+extern "C" void gemma4e_dflash_flush_profile();
+extern "C" void gemma4e_dflash_flash_flush_profile(){
+    gemma4e_dflash_flush_profile();
 }

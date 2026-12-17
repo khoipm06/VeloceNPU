@@ -11,6 +11,8 @@ class d1o_npu;
 class d3_npu;
 class gemma4_12b_npu;
 class gemma4e_dflash;
+class gemma4e_dflash_flash;
+class gemma4e_flash;
 class gemma4e_npu;
 class gemma_npu;
 class gemma_text_npu;
@@ -34,6 +36,7 @@ class qwen2vl_npu;
 class qwen3_asr_npu;
 class qwen3_npu;
 class qwen3_rerank_npu;
+class qwen3vl_flash;
 class qwen3vl_npu;
 class qwen3_5vl_npu;
 class qwen3_6_moe_npu;
@@ -134,6 +137,12 @@ struct EngineProfileTraits<qwen3_rerank_npu> {
 };
 
 template <>
+struct EngineProfileTraits<qwen3vl_flash> {
+    static constexpr const char* flush_symbol = "qwen3vl_flash_flush_profile";
+    static constexpr const char* windows_module = "qwen3vl_flash.dll";
+};
+
+template <>
 struct EngineProfileTraits<qwen3vl_npu> {
     static constexpr const char* flush_symbol = "qwen3vl_npu_flush_profile";
     static constexpr const char* windows_module = "qwen3vl_npu.dll";
@@ -173,6 +182,18 @@ template <>
 struct EngineProfileTraits<gemma4e_dflash> {
     static constexpr const char* flush_symbol = "gemma4e_dflash_flush_profile";
     static constexpr const char* windows_module = "gemma4e_dflash.dll";
+};
+
+template <>
+struct EngineProfileTraits<gemma4e_dflash_flash> {
+    static constexpr const char* flush_symbol = "gemma4e_dflash_flash_flush_profile";
+    static constexpr const char* windows_module = "gemma4e_dflash_flash.dll";
+};
+
+template <>
+struct EngineProfileTraits<gemma4e_flash> {
+    static constexpr const char* flush_symbol = "gemma4e_flash_flush_profile";
+    static constexpr const char* windows_module = "gemma4e_flash.dll";
 };
 
 template <>

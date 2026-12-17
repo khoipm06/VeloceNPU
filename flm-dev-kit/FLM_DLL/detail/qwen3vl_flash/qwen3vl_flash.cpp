@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "qwen3vl_flash_detail.hpp"
+#include "qwen3vl_flash_aie2.hpp"
 #include <algorithm>
 
 #include <exception>
@@ -23,6 +24,11 @@ qwen3vl_flash::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, in
     static constexpr uint32_t FORCED_MAX_L = 1024;
     this->MAX_L = FORCED_MAX_L;
     MAX_L = this->MAX_L; // synchronize MAX_L
+
+    if (this->_aie2_try_init(npu_instance))
+    {
+        return;
+    }
 
     this->sequence = std::make_unique<qwen3vl_flash_sequence>(this->desc, config, MAX_L);
 
@@ -82,6 +88,11 @@ qwen3vl_flash::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, in
 
 void qwen3vl_flash::Impl::load_weights(Q4NX &q4nx)
 {
+    if (this->aie2)
+    {
+        this->_aie2_load_weights(q4nx);
+        return;
+    }
     if (is_vlm)
     {
         SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
@@ -126,6 +137,10 @@ void qwen3vl_flash::Impl::set_context_length(int L, int new_general_token_idx)
 {
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
+    if (this->aie2)
+    {
+        return;
+    }
 
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1);
     if (!this->npu->is_preemption_enabled())
@@ -144,6 +159,10 @@ void qwen3vl_flash::Impl::set_context_length(int L, int new_general_token_idx)
 
 buffer<bf16> qwen3vl_flash::Impl::forward(int ids)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_forward(ids);
+    }
     this->embedding->forward(ids, this->x);
     this->x.sync_to_device();
 
@@ -178,6 +197,10 @@ buffer<bf16> qwen3vl_flash::Impl::prefill(std::vector<int> &ids, void *payload)
             "This model only supports a " + std::to_string(this->MAX_L) + " token context: "
             + std::to_string(this->current_context_length) + " already cached + "
             + std::to_string(ids.size()) + " requested exceeds it");
+    }
+    if (this->aie2)
+    {
+        return this->_aie2_prefill(ids, payload);
     }
 #ifdef MVPREFILL
     header_print("warning", "Prefilling with Decoder, Slow!");
@@ -352,6 +375,10 @@ std::vector<int> qwen3vl_flash::Impl::get_input_idx(std::vector<bool> &vision_ma
 
 buffer<bf16> qwen3vl_flash::Impl::get_k_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_k_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> k_cache(desc.DK);
     bf16 *k_cache_ptr = this->kv_caches[layer_idx].data();
@@ -364,6 +391,10 @@ buffer<bf16> qwen3vl_flash::Impl::get_k_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3vl_flash::Impl::get_v_cache(int layer_idx, int idx)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_v_cache(layer_idx, idx);
+    }
     this->kv_caches[layer_idx].sync_from_device();
     buffer<bf16> v_cache(desc.DV);
     bf16 *v_cache_ptr = this->kv_caches[layer_idx].data();
@@ -375,6 +406,10 @@ buffer<bf16> qwen3vl_flash::Impl::get_v_cache(int layer_idx, int idx)
 
 buffer<bf16> qwen3vl_flash::Impl::get_logits(buffer<bf16> &predict)
 {
+    if (this->aie2)
+    {
+        return this->_aie2_get_logits(predict);
+    }
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
     this->lm_head_run.start();
@@ -385,6 +420,11 @@ buffer<bf16> qwen3vl_flash::Impl::get_logits(buffer<bf16> &predict)
 
 void qwen3vl_flash::Impl::clear_context()
 {
+    if (this->aie2)
+    {
+        this->_aie2_clear_context();
+        return;
+    }
     // prefill attends over whole chunks, so rows past the prompt must not keep
     // an earlier request's k/v: they make identical requests give different logits
     for (auto& kv_cache : this->kv_caches){
@@ -469,6 +509,7 @@ qwen3vl_flash::Impl::~Impl() = default;
 qwen3vl_flash::qwen3vl_flash(LM_Config config, npu_xclbin_manager *npu_instance, int MAX_L)
 {
     this->_impl = new Impl(config, npu_instance, MAX_L);
+    this->_impl->_aie2_register(this);
 }
 
 buffer<bf16> qwen3vl_flash::forward(int ids)
@@ -536,5 +577,9 @@ int qwen3vl_flash::restore()
 
 qwen3vl_flash::~qwen3vl_flash()
 {
+    if (this->_impl)
+    {
+        this->_impl->_aie2_unregister(this);
+    }
     delete this->_impl;
 }

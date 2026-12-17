@@ -82,7 +82,9 @@ void host_blocked_bf16_mm(uint16_t* Y,
 namespace flm::gemma4e_dflash_aie2 {
 
 struct Aie2Bridge::Impl {
+    // runner MUST precede layer_bos so weight BOs destroy before the XRT device/context.
     flm::q4nx::Aie2LinearRunner runner;
+    std::vector<flm::aie2::Q4MvWeightBo> layer_bos;
     bool ok = false;
 };
 
@@ -90,7 +92,7 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        impl_->ok = impl_->runner.init(npu, exec_path, "gemma4e_dflash", 96, max_k, max_n, nullptr, false);
+        impl_->ok = impl_->runner.init(npu, exec_path, "gemma4e_dflash", 96, max_k, max_n, nullptr, true);
     }
 #else
     (void)npu;
@@ -112,6 +114,34 @@ Aie2Bridge::~Aie2Bridge() {
 
 bool Aie2Bridge::ready() const {
     return impl_ && impl_->ok;
+}
+
+uint8_t* Aie2Bridge::alloc_layer_weight_bo(int layer_idx, size_t bytes) {
+    if (!impl_ || layer_idx < 0 || bytes == 0 || !impl_->runner.decode_ready()) {
+        return nullptr;
+    }
+    const size_t idx = static_cast<size_t>(layer_idx);
+    if (impl_->layer_bos.size() <= idx) {
+        impl_->layer_bos.resize(idx + 1);
+    }
+    impl_->layer_bos[idx] = impl_->runner.alloc_weight_bo(bytes);
+    return impl_->layer_bos[idx].valid() ? impl_->layer_bos[idx].ptr : nullptr;
+}
+
+void Aie2Bridge::sync_layer_weight_bo(int layer_idx) {
+    if (!impl_ || layer_idx < 0) return;
+    const size_t idx = static_cast<size_t>(layer_idx);
+    if (idx < impl_->layer_bos.size() && impl_->layer_bos[idx].valid()) {
+        impl_->layer_bos[idx].sync_to_device();
+    }
+}
+
+std::shared_ptr<void> Aie2Bridge::share_input_a(const void* x_bf16, int M, int K, int ldx) {
+    if (!impl_ || !x_bf16 || M <= 1 || K <= 0 || ldx < K) {
+        return {};
+    }
+    return std::make_shared<flm::aie2::GemmEngine::SharedAGuard>(
+        impl_->runner.share_input_a(static_cast<const uint16_t*>(x_bf16), M, K, ldx));
 }
 
 void Aie2Bridge::q41_linear(void* y_bf16,
@@ -137,6 +167,64 @@ void Aie2Bridge::q41_linear(void* y_bf16,
     qm.slice_rb = slice_rb;
     qm.slice_stride = slice_stride;
     impl_->runner.linear(static_cast<uint16_t*>(y_bf16), ldy, qm, static_cast<const uint16_t*>(x_bf16), ldx, M, "q41_proj");
+}
+
+void Aie2Bridge::q41_linear_layer(int layer_idx,
+                                  void* y_bf16,
+                                  int ldy,
+                                  const uint8_t* w_layer_base,
+                                  uint64_t w_off,
+                                  int rows_n,
+                                  int cols_k,
+                                  int vblocks,
+                                  int slice_rb,
+                                  size_t slice_stride,
+                                  const void* x_bf16,
+                                  int ldx,
+                                  int M) {
+    if (!impl_ || M <= 0 || rows_n <= 0 || cols_k <= 0 || !y_bf16 || !w_layer_base || !x_bf16) {
+        return;
+    }
+    flm::q4nx::qmat qm;
+    qm.base = w_layer_base + w_off;
+    qm.rows = rows_n;
+    qm.cols = cols_k;
+    qm.is_signed = false;
+    qm.vblocks = vblocks;
+    qm.slice_rb = slice_rb;
+    qm.slice_stride = slice_stride;
+    static const flm::aie2::Q4MvWeightBo kEmptyBo{};
+    const size_t idx = (layer_idx >= 0) ? static_cast<size_t>(layer_idx) : impl_->layer_bos.size();
+    const auto& bo = (idx < impl_->layer_bos.size()) ? impl_->layer_bos[idx] : kEmptyBo;
+    impl_->runner.linear_bo(static_cast<uint16_t*>(y_bf16), ldy, qm, bo, w_off,
+                            static_cast<const uint16_t*>(x_bf16), ldx, M, "q41_proj");
+}
+
+void Aie2Bridge::q41_geglu_layer(int layer_idx,
+                                 void* out_bf16,
+                                 void* up_scratch_bf16,
+                                 const uint8_t* w_layer_base,
+                                 uint64_t upgate_off,
+                                 int slice_rows,
+                                 size_t slice_bytes,
+                                 int rows_i,
+                                 int cols_d,
+                                 const void* x_bf16,
+                                 int M) {
+    if (!impl_ || M <= 0 || rows_i <= 0 || cols_d <= 0 || slice_rows <= 0 ||
+        !out_bf16 || !up_scratch_bf16 || !w_layer_base || !x_bf16) {
+        return;
+    }
+    const int slice_rb = slice_rows / flm::q4nx::QB_ROWS;
+    const size_t slice_stride = slice_bytes * 2u;
+    flm::q4nx::qmat w_up{w_layer_base + upgate_off, rows_i, cols_d, false, 2, slice_rb, slice_stride};
+    flm::q4nx::qmat w_gate{w_layer_base + upgate_off + slice_bytes, rows_i, cols_d, false, 2, slice_rb, slice_stride};
+    static const flm::aie2::Q4MvWeightBo kEmptyBo{};
+    const size_t idx = (layer_idx >= 0) ? static_cast<size_t>(layer_idx) : impl_->layer_bos.size();
+    const auto& bo = (idx < impl_->layer_bos.size()) ? impl_->layer_bos[idx] : kEmptyBo;
+    impl_->runner.linear_geglu_bo(static_cast<uint16_t*>(out_bf16), static_cast<uint16_t*>(up_scratch_bf16),
+                                  w_up, w_gate, bo, upgate_off, slice_rows,
+                                  static_cast<const uint16_t*>(x_bf16), cols_d, rows_i, M);
 }
 
 void Aie2Bridge::blocked_bf16_mm(void* y_bf16,

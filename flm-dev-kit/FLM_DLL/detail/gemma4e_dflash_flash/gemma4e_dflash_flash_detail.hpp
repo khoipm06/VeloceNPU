@@ -3,6 +3,7 @@
 
 #pragma once
 #include "models/gemma4e_dflash_flash/gemma4e_dflash_flash.hpp"
+#include "models/gemma4e_dflash/gemma4e_dflash.hpp"
 #include "gemma4e_dflash_flash_sequence.hpp"
 #include "gemma4e_dflash_flash_swa.hpp"
 #include "gemma4e_image.hpp"
@@ -123,6 +124,11 @@ struct gemma4e_dflash_flash::Impl{
     int current_context_length;
 
     int checkpoint_context_length;
+
+    // XDNA 1 (AIE2 / NPU1) delegates to gemma4e_dflash pinned to FORCED_MAX_L = 1024,
+    // inheriting full 16-core GemmEngine prefill, 4-col 14-core Q4MatvecEngine decode,
+    // DFlash/MTP speculation, and hybrid saved-state API.
+    std::unique_ptr<gemma4e_dflash> aie2;
 
     /// @brief  initialize the qwen_npu
     /// @param config

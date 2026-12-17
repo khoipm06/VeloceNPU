@@ -149,7 +149,7 @@ function(flm_add_devkit_engine target_name)
             "${_devkit_root}/detail/gemm/*.cpp"
         )
         target_sources("${target_name}" PRIVATE ${_qwen2vl_extra})
-    elseif(target_name STREQUAL "qwen3vl_npu")
+    elseif(target_name STREQUAL "qwen3vl_npu" OR target_name STREQUAL "qwen3vl_flash")
         target_sources("${target_name}" PRIVATE
             "${_devkit_root}/detail/vision_common/conv3dPatchEmbedding.cpp"
             "${_devkit_root}/detail/vision_common/pos_embed_interpolate.cpp"
@@ -237,15 +237,30 @@ function(flm_add_devkit_engine target_name)
             set_source_files_properties(${_d3_dequant} PROPERTIES COMPILE_OPTIONS -fvisibility=hidden)
         endif()
         target_sources("${target_name}" PRIVATE ${_d3_extra} ${_d3_dequant})
-    elseif(target_name STREQUAL "gemma4_12b_npu" OR target_name STREQUAL "gemma4e_npu" OR target_name STREQUAL "gemma4e_dflash")
+    elseif(target_name STREQUAL "gemma4_12b_npu"
+           OR target_name STREQUAL "gemma4e_npu"
+           OR target_name STREQUAL "gemma4e_flash"
+           OR target_name STREQUAL "gemma4e_dflash"
+           OR target_name STREQUAL "gemma4e_dflash_flash")
         target_include_directories("${target_name}" PRIVATE "${_devkit_root}/detail/q4nx")
-        if(target_name STREQUAL "gemma4e_dflash")
+        if(target_name STREQUAL "gemma4e_dflash" OR target_name STREQUAL "gemma4e_dflash_flash")
             target_include_directories("${target_name}" PRIVATE "${_devkit_root}/../aie2p-launchlib/launchlib/include")
-            if(EXISTS "${_engine_dir}/mtp_draft.cpp")
+            if(target_name STREQUAL "gemma4e_dflash_flash")
+                set(_mtp_draft_src "${_devkit_root}/detail/gemma4e_dflash/mtp_draft.cpp")
+                target_sources("${target_name}" PRIVATE "${_mtp_draft_src}")
+                set_source_files_properties("${_mtp_draft_src}" PROPERTIES
+                    COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/fp:precise>$<$<NOT:$<BOOL:${MSVC}>>:-fno-fast-math>"
+                )
+            elseif(EXISTS "${_engine_dir}/mtp_draft.cpp")
                 set_source_files_properties("${_engine_dir}/mtp_draft.cpp" PROPERTIES
                     COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/fp:precise>$<$<NOT:$<BOOL:${MSVC}>>:-fno-fast-math>"
                 )
             endif()
+        endif()
+        if(target_name STREQUAL "gemma4e_flash" AND TARGET gemma4e_npu)
+            target_link_libraries("${target_name}" PRIVATE gemma4e_npu)
+        elseif(target_name STREQUAL "gemma4e_dflash_flash" AND TARGET gemma4e_dflash)
+            target_link_libraries("${target_name}" PRIVATE gemma4e_dflash)
         endif()
         if(NOT MSVC)
             target_compile_options("${target_name}" PRIVATE -mavx512bf16)
