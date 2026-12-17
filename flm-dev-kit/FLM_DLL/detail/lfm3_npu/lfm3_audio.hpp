@@ -71,8 +71,21 @@ public:
     std::vector<uint16_t> ds_lin_mid_w, ds_lin_mid_b;     // [C, C], [C]
     std::vector<uint16_t> ds_conv_end_w, ds_conv_end_b;   // [C, 1, 3, 3], [C]
     std::vector<uint16_t> ds_lin_end_w, ds_lin_end_b;     // [C, C], [C]
+    std::vector<uint16_t> ds_conv_in_w_9c;                // [9, C] pre-transposed for AVX-512
+    std::vector<uint16_t> ds_conv_mid_w_9c;               // [9, C] pre-transposed for AVX-512
+    std::vector<uint16_t> ds_conv_end_w_9c;               // [9, C] pre-transposed for AVX-512
     FlexWeight ds_lin_out_w;                              // [D, (M/8)*C]
     std::vector<uint16_t> ds_lin_out_b;                   // [D]
+
+    static std::vector<uint16_t> transpose_c9_to_9c(const std::vector<uint16_t>& w_c9, int C) {
+        std::vector<uint16_t> w_9c(static_cast<size_t>(9) * static_cast<size_t>(C));
+        for (int c = 0; c < C; ++c) {
+            for (int k = 0; k < 9; ++k) {
+                w_9c[static_cast<size_t>(k) * C + c] = w_c9[static_cast<size_t>(c) * 9 + k];
+            }
+        }
+        return w_9c;
+    }
 
     // 17-layer LFM2 backbone
     std::vector<AudioLayerWeights> layers;
@@ -226,6 +239,9 @@ public:
         Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_conv_end_b, "audio_encoder.downsample.conv_end.bias", static_cast<size_t>(C), mmap_reader);
         Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_w, "audio_encoder.downsample.lin_end.weight", static_cast<size_t>(C) * C, mmap_reader);
         Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_end_b, "audio_encoder.downsample.lin_end.bias", static_cast<size_t>(C), mmap_reader);
+        ds_conv_in_w_9c = transpose_c9_to_9c(ds_conv_in_w, C);
+        ds_conv_mid_w_9c = transpose_c9_to_9c(ds_conv_mid_w, C);
+        ds_conv_end_w_9c = transpose_c9_to_9c(ds_conv_end_w, C);
         Lfm3VisionEncoder::load_flex(q4nx, ds_lin_out_w, "audio_encoder.downsample.lin_out.weight", D, lin_out_in, mmap_reader);
         Lfm3VisionEncoder::load_bf16_vec(q4nx, ds_lin_out_b, "audio_encoder.downsample.lin_out.bias", static_cast<size_t>(D), mmap_reader);
 
@@ -309,21 +325,19 @@ public:
             for (; i < mel_cnt; ++i) mel_bf[i] = bf2f(f2bf(mel[i]));
         }
 
-        // Transpose [C, 9] -> [9, C] once (only 9*C*2 bytes = 4.5 KB for C=256) for 16-wide AVX-512 over C.
-        auto transpose_c9_to_9c = [C](const std::vector<uint16_t>& w_c9) {
-            std::vector<uint16_t> w_9c(static_cast<size_t>(9) * static_cast<size_t>(C));
-            for (int c = 0; c < C; ++c) {
-                for (int k = 0; k < 9; ++k) {
-                    w_9c[static_cast<size_t>(k) * C + c] = w_c9[static_cast<size_t>(c) * 9 + k];
-                }
-            }
-            return w_9c;
-        };
-
         if (static_cast<int64_t>(M1) * static_cast<int64_t>(T1) > std::numeric_limits<int>::max()) {
             throw std::runtime_error("lfm3_audio: downsampler spatial-temporal dimensions overflow");
         }
-        const std::vector<uint16_t> conv_in_9c = transpose_c9_to_9c(ds_conv_in_w);
+#if FLM_Q4NX_HAS_AVX512
+        std::vector<uint16_t> conv_in_9c_tmp;
+        const uint16_t* conv_in_9c_ptr = nullptr;
+        if (ds_conv_in_w_9c.size() == static_cast<size_t>(9) * static_cast<size_t>(C)) {
+            conv_in_9c_ptr = ds_conv_in_w_9c.data();
+        } else {
+            conv_in_9c_tmp = transpose_c9_to_9c(ds_conv_in_w, C);
+            conv_in_9c_ptr = conv_in_9c_tmp.data();
+        }
+#endif
         std::vector<uint16_t> s1(static_cast<size_t>(M1) * T1 * C);
         #pragma omp parallel for collapse(2) if (static_cast<int64_t>(M1) * T1 >= 32) num_threads(host_threads()) schedule(static)
         for (int m = 0; m < M1; ++m) {
@@ -345,7 +359,7 @@ public:
                     __m512 acc = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ds_conv_in_b.data() + c)));
                     for (int k = 0; k < 9; ++k) {
                         const __m512 wv = bf16_to_f32_512(_mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(conv_in_9c.data() + static_cast<size_t>(k) * C + c)));
+                            reinterpret_cast<const __m256i*>(conv_in_9c_ptr + static_cast<size_t>(k) * C + c)));
                         acc = _mm512_fmadd_ps(wv, _mm512_set1_ps(patch[k]), acc);
                     }
                     const __m512 rounded = bf16_to_f32_512(f2bf_512(acc));
@@ -363,14 +377,26 @@ public:
 
         // Helper for depthwise k=3 s=2 p=1 + 1x1 pointwise + SiLU on [M_in, T_in, C] -> [M_out, T_out, C]
         auto dw_pw_silu = [&](const std::vector<uint16_t>& in, int Mi, int Ti, int Mo, int To,
-                              const std::vector<uint16_t>& dw_w, const std::vector<uint16_t>& dw_b,
+                              const std::vector<uint16_t>& dw_w, const std::vector<uint16_t>& dw_w_9c_cached,
+                              const std::vector<uint16_t>& dw_b,
                               const std::vector<uint16_t>& pw_w, const std::vector<uint16_t>& pw_b,
                               const char* tag) {
             const int64_t N_pos64 = static_cast<int64_t>(Mo) * static_cast<int64_t>(To);
             if (N_pos64 <= 0 || N_pos64 > std::numeric_limits<int>::max()) {
                 throw std::runtime_error("lfm3_audio: downsampler stage position count overflow");
             }
-            const std::vector<uint16_t> dw_w_9c = transpose_c9_to_9c(dw_w);
+#if FLM_Q4NX_HAS_AVX512
+            std::vector<uint16_t> dw_w_9c_tmp;
+            const uint16_t* dw_w_9c_ptr = nullptr;
+            if (dw_w_9c_cached.size() == static_cast<size_t>(9) * static_cast<size_t>(C)) {
+                dw_w_9c_ptr = dw_w_9c_cached.data();
+            } else {
+                dw_w_9c_tmp = transpose_c9_to_9c(dw_w, C);
+                dw_w_9c_ptr = dw_w_9c_tmp.data();
+            }
+#else
+            (void)dw_w_9c_cached;
+#endif
             std::vector<uint16_t> dw_out(static_cast<size_t>(N_pos64) * C);
             #pragma omp parallel for collapse(2) if (N_pos64 >= 16) num_threads(host_threads()) schedule(static)
             for (int m = 0; m < Mo; ++m) {
@@ -386,7 +412,7 @@ public:
                             for (int kt = 0; kt < 3; ++kt) {
                                 const int ti = t * 2 + kt - 1;
                                 if (ti < 0 || ti >= Ti) continue;
-                                const uint16_t* wp = dw_w_9c.data() + static_cast<size_t>(km * 3 + kt) * C + c;
+                                const uint16_t* wp = dw_w_9c_ptr + static_cast<size_t>(km * 3 + kt) * C + c;
                                 const uint16_t* ip = &in[(static_cast<size_t>(mi) * Ti + ti) * C + c];
                                 acc = _mm512_fmadd_ps(
                                     bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp))),
@@ -423,8 +449,8 @@ public:
         };
 
         // Stage 2 & 3
-        auto s2 = dw_pw_silu(s1, M1, T1, M2, T2, ds_conv_mid_w, ds_conv_mid_b, ds_lin_mid_w, ds_lin_mid_b, "aud_ds_mid");
-        auto s3 = dw_pw_silu(s2, M2, T2, M3, T3, ds_conv_end_w, ds_conv_end_b, ds_lin_end_w, ds_lin_end_b, "aud_ds_end");
+        auto s2 = dw_pw_silu(s1, M1, T1, M2, T2, ds_conv_mid_w, ds_conv_mid_w_9c, ds_conv_mid_b, ds_lin_mid_w, ds_lin_mid_b, "aud_ds_mid");
+        auto s3 = dw_pw_silu(s2, M2, T2, M3, T3, ds_conv_end_w, ds_conv_end_w_9c, ds_conv_end_b, ds_lin_end_w, ds_lin_end_b, "aud_ds_end");
 
         // Stage 4: flatten(C, M3) per time step -> [T3, C * M3] (c outer, m inner, matching PyTorch flatten(1, 2))
         const int flat_dim = C * M3;
