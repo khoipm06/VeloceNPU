@@ -26,10 +26,6 @@ struct gemma_embedding::Impl::aie2_state {
     std::vector<float> rope_cos_global;
     std::vector<float> rope_sin_global;
     int rope_cached_L = 0;
-
-    static inline bf16 gelu_tanh_bf16_clamped(bf16 x_bf16) {
-        return bf16(flm::q4nx::gelu_tanh_f32(static_cast<float>(x_bf16)));
-    }
 };
 
 inline bool gemma_embedding::Impl::_aie2_try_init(npu_xclbin_manager* npu_instance)
@@ -282,13 +278,11 @@ inline buffer<bf16> gemma_embedding::Impl::_aie2_embed(std::vector<int>& tokens)
         s.runner->linear_bf16(u16p(this->buf_up_gate.data()), 2 * intermediate_size, w_base + off_ug, D, u16p(this->buf_x.data()), D, L, D, 2 * intermediate_size, "up_gate_proj");
         #pragma omp parallel for if(L >= 16) num_threads(host_threads()) schedule(static)
         for (int i = 0; i < L; i++) {
-            const bf16* row = this->buf_up_gate.data() + static_cast<size_t>(i) * intermediate_size * 2;
-            const bf16* up = row;
-            const bf16* gate = row + intermediate_size;
-            bf16* out = this->buf_down.data() + static_cast<size_t>(i) * intermediate_size;
-            for (int j = 0; j < intermediate_size; j++) {
-                out[j] = aie2_state::gelu_tanh_bf16_clamped(gate[j]) * up[j];
-            }
+            const uint16_t* row = u16p(this->buf_up_gate.data()) + static_cast<size_t>(i) * intermediate_size * 2;
+            const uint16_t* up = row;
+            const uint16_t* gate = row + intermediate_size;
+            uint16_t* out = u16p(this->buf_down.data()) + static_cast<size_t>(i) * intermediate_size;
+            flm::q4nx::geglu_bf16(out, gate, up, static_cast<size_t>(intermediate_size));
         }
         s.runner->linear_bf16(u16p(this->buf_q.data()), D, w_base + off_down, intermediate_size, u16p(this->buf_down.data()), intermediate_size, L, intermediate_size, D, "down_proj");
 
