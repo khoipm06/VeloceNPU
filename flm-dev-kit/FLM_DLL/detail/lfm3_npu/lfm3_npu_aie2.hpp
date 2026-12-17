@@ -30,6 +30,7 @@ struct lfm3_npu::Impl::aie2_state {
         std::vector<uint16_t> ffn_a, ffn_b;
         std::vector<uint16_t> conv_bcx, conv_y, conv_all;
         std::vector<uint16_t> attn_q, attn_k, attn_v, attn_g, attn_o;
+        std::vector<uint16_t> attn_k_pack, attn_v_pair;
     } scratch;
 
     static const flm::aie2::Q4MvWeightBo& layer_bo(const Impl& self, size_t layer);

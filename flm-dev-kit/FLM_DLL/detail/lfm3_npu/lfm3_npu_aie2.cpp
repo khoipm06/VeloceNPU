@@ -294,6 +294,158 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
     const uint32_t ML = self.MAX_L;
     const size_t kv_stride = static_cast<size_t>(self.desc.DK / 2);
     const size_t score_cap = static_cast<size_t>(pos0 + n);
+
+    auto store_gated = [](uint16_t* oh, const float* acc_ptr, int dh, float g) {
+        int d = 0;
+#if FLM_Q4NX_HAS_AVX512
+        const __m512 gv = _mm512_set1_ps(g);
+        for (; d + 16 <= dh; d += 16) {
+            const __m512 abf = flm::q4nx::bf16_to_f32_512(flm::q4nx::f2bf_512(_mm512_loadu_ps(acc_ptr + d)));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), flm::q4nx::f2bf_512(_mm512_mul_ps(abf, gv)));
+        }
+#endif
+        for (; d < dh; ++d) {
+            oh[d] = f2bf(bf2f(f2bf(acc_ptr[d])) * g);
+        }
+    };
+
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+    // L2-packed per-KV-head contiguous K + paired V_pair with 2-query AVX-512 BF16 (`_mm512_dpbf16_ps`)
+    // for prefill chunks, avoiding repeated strided KV-cache walks across GQA query heads.
+    const int lo_min = sliding ? std::max(0, pos0 - sw + 1) : 0;
+    const int hi_max = pos0 + n - 1;
+    const int span_total = hi_max - lo_min + 1;
+    if (flm::q4nx::host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256) &&
+        n >= 16 && span_total > 0 && span_total <= 8192) {
+        auto& scratch = self.aie2->scratch;
+        const size_t n_pairs = static_cast<size_t>((span_total + 1) / 2);
+        const size_t k_need = static_cast<size_t>(span_total) * static_cast<size_t>(DH);
+        const size_t v_need = n_pairs * 2u * static_cast<size_t>(DH);
+        if (scratch.attn_k_pack.size() < k_need) scratch.attn_k_pack.resize(k_need);
+        if (scratch.attn_v_pair.size() < v_need) scratch.attn_v_pair.resize(v_need);
+        uint16_t* const kp_dst = scratch.attn_k_pack.data();
+        uint16_t* const vp_dst = scratch.attn_v_pair.data();
+        const int nthr = host_threads();
+        const uint32_t uDH = static_cast<uint32_t>(DH);
+        const int n_full_pairs = span_total / 2;
+
+        for (int kh = 0; kh < nkv; ++kh) {
+            const uint16_t* k_base = kv + self.desc.kv_index(false, kh, lo_min, 0, ML);
+            const uint16_t* v_base = kv + self.desc.kv_index(true, kh, lo_min, 0, ML);
+            #pragma omp parallel num_threads(nthr)
+            {
+                #pragma omp for schedule(static) nowait
+                for (int j = 0; j < span_total; ++j) {
+                    std::memcpy(kp_dst + static_cast<size_t>(j) * uDH,
+                                k_base + static_cast<size_t>(j) * kv_stride,
+                                static_cast<size_t>(DH) * sizeof(uint16_t));
+                }
+                #pragma omp for schedule(static)
+                for (int p = 0; p < n_full_pairs; ++p) {
+                    flm::q4nx::gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(p) * (2u * uDH),
+                                                    v_base + static_cast<size_t>(2 * p) * kv_stride,
+                                                    kv_stride, 2, uDH);
+                }
+                #pragma omp single
+                {
+                    if (span_total & 1) {
+                        flm::q4nx::gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(n_full_pairs) * (2u * uDH),
+                                                        v_base + static_cast<size_t>(span_total - 1) * kv_stride,
+                                                        kv_stride, 1, uDH);
+                    }
+                }
+
+                static thread_local std::vector<float> s0, s1, acc0, acc1;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf;
+                const size_t s_need = static_cast<size_t>(span_total);
+                if (s0.size() < s_need) s0.resize(s_need);
+                if (s1.size() < s_need) s1.resize(s_need);
+                if (p0_bf.size() < s_need + 2u) p0_bf.resize(s_need + 2u);
+                if (p1_bf.size() < s_need + 2u) p1_bf.resize(s_need + 2u);
+                if (acc0.size() < static_cast<size_t>(DH)) acc0.resize(static_cast<size_t>(DH));
+                if (acc1.size() < static_cast<size_t>(DH)) acc1.resize(static_cast<size_t>(DH));
+
+                if (!sliding && (DH == 64 || DH == 128)) {
+                    const int n_t2 = n / 2;
+                    #pragma omp for schedule(dynamic, 4) collapse(2)
+                    for (int r = 0; r < rep; ++r) {
+                        for (int tb = 0; tb < n_t2; ++tb) {
+                            const int hd = kh * rep + r;
+                            const int t = tb * 2;
+                            const int c0 = pos0 + t + 1;
+                            const int c1 = c0 + 1;
+                            const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                            const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                            float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                            flm::q4nx::gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, kp_dst, c0, uDH, scale, mx0, mx1);
+                            const float sc_extra = flm::q4nx::bf16_dot_bf16_f32_avx512bf16(
+                                qh1, kp_dst + static_cast<size_t>(c0) * uDH, DH) * scale;
+                            s1[c0] = sc_extra;
+                            if (sc_extra > mx1) mx1 = sc_extra;
+                            flm::q4nx::gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
+                            p0_bf[c0] = 0;
+                            if (c1 & 1) p0_bf[c1] = 0;
+                            flm::q4nx::gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                            std::fill_n(acc0.data(), DH, 0.0f);
+                            std::fill_n(acc1.data(), DH, 0.0f);
+                            flm::q4nx::gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(),
+                                                                 p0_bf.data(), p1_bf.data(),
+                                                                 vp_dst, (c1 + 1) / 2, uDH);
+                            store_gated(o + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH,
+                                        acc0.data(), DH, bf2f(gate[static_cast<size_t>(t + 0) * nh + hd]));
+                            store_gated(o + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH,
+                                        acc1.data(), DH, bf2f(gate[static_cast<size_t>(t + 1) * nh + hd]));
+                        }
+                    }
+                    if (n & 1) {
+                        const int t = n - 1;
+                        const int count = pos0 + t + 1;
+                        #pragma omp for schedule(static)
+                        for (int r = 0; r < rep; ++r) {
+                            const int hd = kh * rep + r;
+                            const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                            float mx = -3.4e38f;
+                            flm::q4nx::gqa_scores_strided_run_bf16(s0.data(), qh, kp_dst, uDH, count, uDH, scale, mx, true);
+                            flm::q4nx::gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
+                            std::fill_n(acc0.data(), DH, 0.0f);
+                            flm::q4nx::gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), vp_dst, (count + 1) / 2, uDH);
+                            store_gated(o + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH,
+                                        acc0.data(), DH, bf2f(gate[static_cast<size_t>(t) * nh + hd]));
+                        }
+                    }
+                } else {
+                    #pragma omp for schedule(dynamic, 8) collapse(2)
+                    for (int r = 0; r < rep; ++r) {
+                        for (int t = 0; t < n; ++t) {
+                            const int hd = kh * rep + r;
+                            const int pos = pos0 + t;
+                            const int lo = sliding ? std::max(0, pos - sw + 1) : 0;
+                            const int lo_rel = lo - lo_min;
+                            const int hi_rel = pos - lo_min;
+                            const int count = hi_rel - lo_rel + 1;
+                            const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                            float mx = -3.4e38f;
+                            flm::q4nx::gqa_scores_strided_run_bf16(
+                                s0.data(), qh, kp_dst + static_cast<size_t>(lo_rel) * uDH, uDH, count, uDH, scale, mx, true);
+                            flm::q4nx::gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
+                            std::fill_n(acc0.data(), DH, 0.0f);
+                            if (!sliding) {
+                                flm::q4nx::gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), vp_dst, (count + 1) / 2, uDH);
+                            } else {
+                                flm::q4nx::gqa_v_accum_window_pair_bf16(
+                                    acc0.data(), p0_bf.data(), vp_dst, v_base, kv_stride, lo_rel, hi_rel, uDH);
+                            }
+                            store_gated(o + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH,
+                                        acc0.data(), DH, bf2f(gate[static_cast<size_t>(t) * nh + hd]));
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     const bool use_omp = (static_cast<size_t>(n) * static_cast<size_t>(nh) * score_cap) >= 1024;
     const int chunk = (n == 1) ? 1 : 8;
     #pragma omp parallel if(use_omp) num_threads(host_threads())
@@ -320,19 +472,8 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
                 std::fill_n(acc.data(), DH, 0.0f);
                 flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, kv_stride, count,
                                                    static_cast<uint32_t>(DH));
-                const float g = bf2f(gate[static_cast<size_t>(t) * nh + hd]);
-                uint16_t* oh = &o[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH];
-                int d = 0;
-#if FLM_Q4NX_HAS_AVX512
-                const __m512 gv = _mm512_set1_ps(g);
-                for (; d + 16 <= DH; d += 16) {
-                    const __m512 abf = flm::q4nx::bf16_to_f32_512(flm::q4nx::f2bf_512(_mm512_loadu_ps(acc.data() + d)));
-                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(oh + d), flm::q4nx::f2bf_512(_mm512_mul_ps(abf, gv)));
-                }
-#endif
-                for (; d < DH; d++) {
-                    oh[d] = f2bf(bf2f(f2bf(acc[d])) * g);
-                }
+                store_gated(&o[static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH],
+                            acc.data(), DH, bf2f(gate[static_cast<size_t>(t) * nh + hd]));
             }
         }
     }
@@ -935,7 +1076,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
             }
         }
 
-        constexpr int AIE2_CHUNK = 1024;
+        constexpr int AIE2_CHUNK = 4096;
         for (int begin = 0; begin < total; begin += AIE2_CHUNK) {
             const int n = std::min(AIE2_CHUNK, total - begin);
             const bool last = (begin + n == total);
@@ -943,7 +1084,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
             if (last) logits = std::move(r);
         }
     } else {
-        constexpr int AIE2_CHUNK = 1024;
+        constexpr int AIE2_CHUNK = 4096;
         for (int begin = 0; begin < total; begin += AIE2_CHUNK) {
             const int n = std::min(AIE2_CHUNK, total - begin);
             const bool last = begin + n == total;
