@@ -343,10 +343,10 @@ buffer<bf16> gemma4_12b_npu::Impl::_forward_aie2(int ids){
         // 1. input_layernorm -> q / k / v projections
         cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_hidden.data(), input_norm_w,
                                   this->D, this->D, 1, 0, 0);
-        this->aie2_bridge->q40_gemm(this->aie2_q.data(), pw + w.attn_q.offset, this->aie2_norm.data(), 1, this->D, _DQ);
-        this->aie2_bridge->q40_gemm(this->aie2_k.data(), pw + w.attn_k.offset, this->aie2_norm.data(), 1, this->D, _DK);
+        this->aie2_bridge->q40_gemm_layer(l, w.attn_q.offset, this->aie2_q.data(), pw, this->aie2_norm.data(), 1, this->D, _DQ);
+        this->aie2_bridge->q40_gemm_layer(l, w.attn_k.offset, this->aie2_k.data(), pw, this->aie2_norm.data(), 1, this->D, _DK);
         if (w.has_v_proj){
-            this->aie2_bridge->q40_gemm(this->aie2_v.data(), pw + w.attn_v.offset, this->aie2_norm.data(), 1, this->D, _DV);
+            this->aie2_bridge->q40_gemm_layer(l, w.attn_v.offset, this->aie2_v.data(), pw, this->aie2_norm.data(), 1, this->D, _DV);
         }
         else {
             memcpy(this->aie2_v.data(), this->aie2_k.data(), (size_t)_DV * sizeof(bf16));
@@ -401,7 +401,7 @@ buffer<bf16> gemma4_12b_npu::Impl::_forward_aie2(int ids){
         }
 
         // 4. o_proj -> post_attention_layernorm -> residual add
-        this->aie2_bridge->q40_gemm(this->aie2_norm.data(), pw + w.attn_output.offset, this->aie2_attn.data(), 1, _DQ, this->D);
+        this->aie2_bridge->q40_gemm_layer(l, w.attn_output.offset, this->aie2_norm.data(), pw, this->aie2_attn.data(), 1, _DQ, this->D);
         cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_norm.data(), post_attn_norm_w,
                                   this->D, this->D, 1, 0, 0);
         cpu_func::_residual_add_batch(this->aie2_hidden.data(), this->aie2_norm.data(), this->aie2_hidden.data(),
@@ -410,12 +410,12 @@ buffer<bf16> gemma4_12b_npu::Impl::_forward_aie2(int ids){
         // 5. pre_feedforward_layernorm -> up/gate -> GeGLU -> down -> post_feedforward_layernorm -> residual add
         cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_hidden.data(), pre_ffn_norm_w,
                                   this->D, this->D, 1, 0, 0);
-        this->aie2_bridge->q40_gemm(this->aie2_upgate.data(), pw + w.ffn_up.offset,
-                                    this->aie2_norm.data(), 1, this->D, this->INTERMEDIATE_SIZE * 2);
+        this->aie2_bridge->q40_gemm_layer(l, w.ffn_up.offset, this->aie2_upgate.data(), pw,
+                                          this->aie2_norm.data(), 1, this->D, this->INTERMEDIATE_SIZE * 2);
         cpu_func::_gelu_glu(this->aie2_hid.data(), this->aie2_upgate.data(), 1,
                             this->INTERMEDIATE_SIZE, gemma4_12b_desc::UP_GATE_OUTDIM_REORDER);
-        this->aie2_bridge->q40_gemm(this->aie2_norm.data(), pw + w.ffn_down.offset,
-                                    this->aie2_hid.data(), 1, this->INTERMEDIATE_SIZE, this->D);
+        this->aie2_bridge->q40_gemm_layer(l, w.ffn_down.offset, this->aie2_norm.data(), pw,
+                                          this->aie2_hid.data(), 1, this->INTERMEDIATE_SIZE, this->D);
         cpu_func::_rms_norm_batch(this->aie2_norm.data(), this->aie2_norm.data(), post_ffn_norm_w,
                                   this->D, this->D, 1, 0, 0);
         cpu_func::_residual_add_batch(this->aie2_hidden.data(), this->aie2_norm.data(), this->aie2_hidden.data(),
@@ -1160,6 +1160,23 @@ void gemma4_12b_npu::Impl::load_weights(Q4NX& q4nx){
                                                                this->proj_weights[layer_idx],
                                                                this->rms_weights[layer_idx],
                                                                this->rope_rms_weights[layer_idx]);
+        if (this->is_aie2 && this->aie2_bridge) {
+            const bool is_global = is_global_layer(type);
+            const auto& w = desc.weight_desc(type);
+            const int _DQ = is_global ? this->DQ : this->SWA_DQ;
+            const int _DK = is_global ? this->DK : this->SWA_DK;
+            const int _DV = is_global ? this->DV : this->SWA_DV;
+            std::vector<std::tuple<size_t, int, int>> projs;
+            projs.emplace_back(w.attn_q.offset, this->D, _DQ);
+            projs.emplace_back(w.attn_k.offset, this->D, _DK);
+            if (w.has_v_proj) projs.emplace_back(w.attn_v.offset, this->D, _DV);
+            projs.emplace_back(w.attn_output.offset, _DQ, this->D);
+            projs.emplace_back(w.ffn_up.offset, this->D, this->INTERMEDIATE_SIZE * 2);
+            projs.emplace_back(w.ffn_down.offset, this->INTERMEDIATE_SIZE, this->D);
+            if (this->aie2_bridge->register_layer_q40(layer_idx, this->proj_weights[layer_idx].data(), projs)) {
+                this->proj_weights[layer_idx] = buffer<u8>();
+            }
+        }
     }
 
     // now that every layer_scale is known, bake it into its own tiny sequence
@@ -1178,7 +1195,9 @@ void gemma4_12b_npu::Impl::load_weights(Q4NX& q4nx){
     this->lm_head_weights.sync_to_device();
 
     for (int layer_idx = 0; layer_idx < num_hidden_layers; layer_idx++){
-        this->proj_weights[layer_idx].sync_to_device();
+        if (this->proj_weights[layer_idx].size() > 0) {
+            this->proj_weights[layer_idx].sync_to_device();
+        }
         this->rms_weights[layer_idx].sync_to_device();
         this->rope_rms_weights[layer_idx].sync_to_device();
     }

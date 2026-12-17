@@ -17,7 +17,7 @@
 #include <immintrin.h>
 #endif
 
-#include "modules/aie2_gemm.hpp"
+#include "modules/aie2_q4nx_host.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 namespace {
@@ -320,7 +320,18 @@ void host_dense_bf16_gemm(uint16_t* y,
 namespace flm::gemma4_12b_aie2 {
 
 struct Aie2Bridge::Impl {
-    std::unique_ptr<flm::aie2::GemmEngine> engine;
+    struct Slot {
+        size_t src_off = 0;
+        uint64_t bo_off = 0;
+    };
+    struct LayerQ4Mv {
+        flm::aie2::Q4MvWeightBo bo;
+        std::vector<Slot> slots;
+    };
+
+    // runner MUST precede layers so Q4MvWeightBo handles destroy before XRT hw_context.
+    flm::q4nx::Aie2LinearRunner runner;
+    std::vector<LayerQ4Mv> layers;
     bool ok = false;
 };
 
@@ -328,15 +339,9 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        if (!overlay_dir.empty()) {
-            auto eng = std::make_unique<flm::aie2::GemmEngine>();
-            if (eng->init(npu->get_device(), overlay_dir, /*verbose=*/false,
-                          max_k, max_n, /*max_overlays=*/0, /*prefer_large_first=*/true)) {
-                impl_->engine = std::move(eng);
-                impl_->ok = true;
-            }
-        }
+        impl_->ok = impl_->runner.init(npu, exec_path, "gemma4_12b_npu",
+                                       gemma4_12b_aie2_prefill_min(), max_k, max_n, nullptr,
+                                       /*enable_decode_npu=*/true);
     }
 #else
     (void)npu;
@@ -357,7 +362,85 @@ Aie2Bridge::~Aie2Bridge() {
 }
 
 bool Aie2Bridge::ready() const {
-    return impl_ && impl_->ok && impl_->engine && impl_->engine->ready();
+    return impl_ && impl_->ok && impl_->runner.gemm_engine() && impl_->runner.gemm_engine()->ready();
+}
+
+bool Aie2Bridge::register_layer_q40(int layer_idx,
+                                    const uint8_t* proj_weights_base,
+                                    const std::vector<std::tuple<size_t, int, int>>& projs) {
+    if (!impl_ || layer_idx < 0 || !proj_weights_base || projs.empty() || !impl_->runner.decode_ready()) {
+        return false;
+    }
+    if (static_cast<size_t>(layer_idx) >= impl_->layers.size()) {
+        impl_->layers.resize(static_cast<size_t>(layer_idx) + 1u);
+    }
+    auto& L = impl_->layers[static_cast<size_t>(layer_idx)];
+    L = Impl::LayerQ4Mv{};
+
+    uint64_t total_bytes = 0;
+    std::vector<uint64_t> offs(projs.size(), static_cast<uint64_t>(-1));
+    bool all_packable = true;
+    for (size_t i = 0; i < projs.size(); ++i) {
+        const int K = std::get<1>(projs[i]);
+        const int N = std::get<2>(projs[i]);
+        if (K > 0 && N > 0 && (N % flm::aie2::kQ4MvRowGroup) == 0 && (K % flm::aie2::kQ4MvColUnit) == 0) {
+            total_bytes = (total_bytes + 63ull) & ~uint64_t{63};
+            offs[i] = total_bytes;
+            total_bytes += flm::aie2::q4mv_weight_bytes(N, K);
+        } else {
+            all_packable = false;
+        }
+    }
+    if (total_bytes == 0) {
+        return false;
+    }
+    L.bo = impl_->runner.alloc_weight_bo(static_cast<size_t>(total_bytes));
+    if (!L.bo.valid()) {
+        return false;
+    }
+    L.slots.reserve(projs.size());
+    for (size_t i = 0; i < projs.size(); ++i) {
+        if (offs[i] == static_cast<uint64_t>(-1)) continue;
+        const size_t src_off = std::get<0>(projs[i]);
+        const int K = std::get<1>(projs[i]);
+        const int N = std::get<2>(projs[i]);
+        if (flm::aie2::repack_q40_16x256_v2_to_q4mv_5120(L.bo.ptr + offs[i], proj_weights_base + src_off, N, K)) {
+            L.slots.push_back(Impl::Slot{src_off, offs[i]});
+        } else {
+            all_packable = false;
+        }
+    }
+    L.bo.sync_to_device();
+    return all_packable;
+}
+
+void Aie2Bridge::q40_gemm_layer(int layer_idx,
+                                size_t w_offset,
+                                void* y_bf16,
+                                const uint8_t* fallback_base,
+                                const void* x_bf16,
+                                int M,
+                                int K,
+                                int N) {
+    if (M <= 0 || K <= 0 || N <= 0 || !y_bf16 || !x_bf16) {
+        return;
+    }
+    if (impl_ && layer_idx >= 0 && static_cast<size_t>(layer_idx) < impl_->layers.size()) {
+        const auto& L = impl_->layers[static_cast<size_t>(layer_idx)];
+        if (L.bo.valid()) {
+            for (const auto& sl : L.slots) {
+                if (sl.src_off == w_offset) {
+                    flm::q4nx::qmat qm{L.bo.ptr + sl.bo_off, N, K, /*is_signed=*/true, /*vblocks=*/2, 0, 0};
+                    impl_->runner.linear_bo(static_cast<uint16_t*>(y_bf16), N, qm, L.bo, sl.bo_off,
+                                            static_cast<const uint16_t*>(x_bf16), K, M, "gemma4_12b_q40");
+                    return;
+                }
+            }
+        }
+    }
+    if (fallback_base) {
+        q40_gemm(y_bf16, fallback_base + w_offset, x_bf16, M, K, N);
+    }
 }
 
 void Aie2Bridge::q40_gemm(void* y_bf16,
@@ -371,8 +454,9 @@ void Aie2Bridge::q40_gemm(void* y_bf16,
     }
     auto* y_ptr = static_cast<uint16_t*>(y_bf16);
     const auto* x_ptr = static_cast<const uint16_t*>(x_bf16);
-    if (ready() && M >= gemma4_12b_aie2_prefill_min() && (K % kQ40Cols) == 0 && (N % (kQ40Rows * kQ40VBlocks)) == 0) {
-        const bool ok = impl_->engine->gemm_bf16_tiled(
+    flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (eng && eng->ready() && M >= gemma4_12b_aie2_prefill_min() && (K % kQ40Cols) == 0 && (N % (kQ40Rows * kQ40VBlocks)) == 0) {
+        const bool ok = eng->gemm_bf16_tiled(
             M, K, N, x_ptr, K, y_ptr, N,
             flm::aie2::TileBFillerStrided(
                 [w_q40, K](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
@@ -400,8 +484,9 @@ void Aie2Bridge::dense_bf16_gemm(void* y_bf16,
     const auto* w_ptr = static_cast<const uint16_t*>(w_bf16);
     const auto* b_ptr = static_cast<const uint16_t*>(bias_bf16);
 
-    if (ready() && M >= gemma4_12b_aie2_prefill_min()) {
-        if (impl_->engine->gemm_bf16(M, K, N, x_ptr, K, w_ptr, K, y_ptr, N)) {
+    flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (eng && eng->ready() && M >= gemma4_12b_aie2_prefill_min()) {
+        if (eng->gemm_bf16(M, K, N, x_ptr, K, w_ptr, K, y_ptr, N)) {
             if (b_ptr != nullptr) {
 #pragma omp parallel for schedule(static)
                 for (int m = 0; m < M; ++m) {
@@ -534,23 +619,10 @@ void Aie2Bridge::lm_head_q80(void* logits_bf16,
 }
 
 void Aie2Bridge::flush_profile() {
-    if (!impl_ || !impl_->engine) {
+    if (!impl_) {
         return;
     }
-    const auto st = impl_->engine->stats();
-    if (gemma4_12b_aie2_profile_enabled() && st.calls > 0) {
-        const double gflops = (st.total_ms > 0.0) ? (st.total_flops / (st.total_ms * 1.0e6)) : 0.0;
-        std::fprintf(stderr,
-                     "[gemma4_12b_aie2] gemm calls=%llu dispatches=%llu total=%.2f ms (wait=%.2f prep=%.2f) %.1f GFLOP/s\n",
-                     static_cast<unsigned long long>(st.calls),
-                     static_cast<unsigned long long>(st.dispatches),
-                     st.total_ms,
-                     st.wait_ms,
-                     st.prep_ms,
-                     gflops);
-        std::fflush(stderr);
-    }
-    impl_->engine->reset_stats();
+    impl_->runner.flush_profile();
 }
 
 }  // namespace flm::gemma4_12b_aie2

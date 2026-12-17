@@ -919,13 +919,11 @@ struct gemma4_12b_mm_attn_block {
     buffer<bf16> img_out;
     int          img_rows = 0;   //!< row capacity of img_q / img_out
 
+    int layer_idx = -1;
 #ifdef ENABLE_DEBUG
     //!< the cpu/npu cross reference, owned by gemma4_12b_prefill_mm_context. Never null in
     //!< a debug build; whether it scores anything is up to xref->enabled(layer_idx).
     gemma4_12b_prefill_xref* xref = nullptr;
-    //!< index of the layer currently in forward(), which is what selects the scored layers.
-    //!< Set per layer by gemma4_12b_prefill_mm_context::forward().
-    int layer_idx = -1;
 #endif
 
     /// \param attn_app_manager the attention overlay of this layer kind, or null to keep
@@ -1037,7 +1035,7 @@ struct gemma4_12b_mm_attn_block {
                                 int L, int K, int N) {
         if (aie2_bridge != nullptr) {
             (void)app; (void)name;
-            aie2_bridge->q40_gemm(y.data(), weights.data() + w_offset, x.data(), L, K, N);
+            aie2_bridge->q40_gemm_layer(layer_idx, w_offset, y.data(), weights.data(), x.data(), L, K, N);
             return gemma4_12b_mm_run{};
         }
 #if GEMMA4_12B_MM_ON_NPU
@@ -1801,13 +1799,11 @@ struct gemma4_12b_mm_mlp_block {
     npu_app gate_proj;
     npu_app down_proj;
 
+    int layer_idx = -1;
 #ifdef ENABLE_DEBUG
     //!< the cpu/npu cross reference, owned by gemma4_12b_prefill_mm_context. Never null in
     //!< a debug build; whether it scores anything is up to xref->enabled(layer_idx).
     gemma4_12b_prefill_xref* xref = nullptr;
-    //!< index of the layer currently in forward(), which is what selects the scored layers.
-    //!< Set per layer by gemma4_12b_prefill_mm_context::forward().
-    int layer_idx = -1;
 #endif
 
     void build(gemma4_12b_desc*              desc,
@@ -1874,14 +1870,14 @@ struct gemma4_12b_mm_mlp_block {
         gemma4_12b_layer_weight_def& w = desc->weight_desc(layer_type);
 
         if (aie2_bridge != nullptr) {
-            aie2_bridge->q40_gemm(common->upgate.data(), proj_weights.data() + w.ffn_up.offset,
-                                  common->x.data(), shape.L, (int)desc->D, _INTERMEDIATE_SIZE * 2);
+            aie2_bridge->q40_gemm_layer(layer_idx, w.ffn_up.offset, common->upgate.data(), proj_weights.data(),
+                                        common->x.data(), shape.L, (int)desc->D, _INTERMEDIATE_SIZE * 2);
             PREFILL_PROF_TICK("mlp:upgate_proj");
             cpu_func::_gelu_glu(common->hid.data(), common->upgate.data(), shape.L,
                                 _INTERMEDIATE_SIZE, gemma4_12b_desc::UP_GATE_OUTDIM_REORDER);
             PREFILL_PROF_TICK("mlp:glu_mul");
-            aie2_bridge->q40_gemm(common->x.data(), proj_weights.data() + w.ffn_down.offset,
-                                  common->hid.data(), shape.L, _INTERMEDIATE_SIZE, (int)desc->D);
+            aie2_bridge->q40_gemm_layer(layer_idx, w.ffn_down.offset, common->x.data(), proj_weights.data(),
+                                        common->hid.data(), shape.L, _INTERMEDIATE_SIZE, (int)desc->D);
             PREFILL_PROF_TICK("mlp:down_proj");
             return;
         }
@@ -2198,13 +2194,13 @@ struct gemma4_12b_prefill_mm_context {
         const bf16* pre_ffn_norm_w   = rms_weights.data() + w.pre_feedforward_norm.offset  / sizeof(bf16);
         const bf16* post_ffn_norm_w  = rms_weights.data() + w.post_feedforward_norm.offset / sizeof(bf16);
 
+        attn_block(type).layer_idx = layer_idx;
+        mlp_block(type).layer_idx  = layer_idx;
 #ifdef ENABLE_DEBUG
         //!< the blocks decide per matmul whether to score; all they need from here is which
         //!< layer they are running as
         attn_block(type).xref      = &xref;
-        attn_block(type).layer_idx = layer_idx;
         mlp_block(type).xref       = &xref;
-        mlp_block(type).layer_idx  = layer_idx;
 #endif
 
         // ---- input_layernorm -> self attention -> post_attention_layernorm ----

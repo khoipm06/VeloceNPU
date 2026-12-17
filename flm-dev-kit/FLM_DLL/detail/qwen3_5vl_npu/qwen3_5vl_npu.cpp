@@ -183,6 +183,11 @@ void qwen3_5vl_npu::Impl::load_weights(Q4NX& q4nx){
         else{
             desc.load_linear_weights(i, q4nx, this->proj_weights[i], this->rms_weights[i], this->rope_rms_weights[i], this->alpha_proj_cpu[i], this->beta_proj_cpu[i]);
         }
+        if (this->aie2) {
+            if (this->aie2->prepare_layer_q4mv(i, desc.is_attn_layer(i), this->_aie2_layer_config(), this->proj_weights[i].data())) {
+                this->proj_weights[i] = buffer<u8>();
+            }
+        }
     }
 
     {

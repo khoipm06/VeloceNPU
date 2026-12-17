@@ -181,15 +181,11 @@ inline void rope_then_qk_rms_head_scalar(uint16_t* head,
 
 #ifndef FLM_HUNYUAN_AIE2_HELPERS_ONLY
 #include "hunyuan_npu_detail.hpp"
-
-namespace flm::aie2 {
-class GemmEngine;
-}
-namespace flm::q4nx {
-class MappedEmbedding;
-}
+#include "modules/aie2_q4nx_host.hpp"
 
 struct hunyuan_npu::Impl::aie2_state {
+    static constexpr uint64_t kNoBo = static_cast<uint64_t>(-1);
+
     aie2_state();
     ~aie2_state();
 
@@ -197,6 +193,7 @@ struct hunyuan_npu::Impl::aie2_state {
         int K = 0;
         int N = 0;
         buffer<u8> raw;
+        uint64_t bo_off = kNoBo;
     };
     struct q80_mat {
         int K = 0;
@@ -204,6 +201,7 @@ struct hunyuan_npu::Impl::aie2_state {
         buffer<u8> raw;
     };
     struct layer_weights {
+        flm::aie2::Q4MvWeightBo bo;
         q4k_mat q, k, v, o, up, gate, down;
         buffer<bf16> input_norm;
         buffer<bf16> post_norm;
@@ -211,7 +209,8 @@ struct hunyuan_npu::Impl::aie2_state {
         buffer<bf16> k_norm;
     };
 
-    std::unique_ptr<flm::aie2::GemmEngine> engine;
+    // runner MUST precede layers so Q4MvWeightBo handles destroy before XRT hw_context.
+    std::unique_ptr<flm::q4nx::Aie2LinearRunner> runner;
     std::unique_ptr<flm::q4nx::MappedEmbedding> mapped_embedding;
     std::vector<layer_weights> layers;
     q80_mat lm_head;

@@ -512,6 +512,116 @@ void test_live_silicon() {
                     "reverse co-load embedding GEMM numerical mismatch");
     }
 
+    // Test Case: Q4_K (4736 B, both plain vblocks=1 and reordered vblocks=4/streams=2) and Q4_0 (16x256 2304 B vblocks=2)
+    // repackers executed live on XDNA 1 14-core Q4MatvecEngine.
+    {
+        constexpr int N = 512;
+        constexpr int K = 512;
+        constexpr int n_rb = N / 32;
+        constexpr int n_cb = K / 256;
+        auto x = make_x(K);
+
+        // 1) Q4_K (4736 B) with vblocks=4, streams=2 (matching Qwen3.5 / MiniCPM layout)
+        std::vector<uint8_t> src_q4k(static_cast<size_t>(n_rb) * n_cb * 4736u, 0);
+        std::vector<float> W_q4k_ref(static_cast<size_t>(N) * K, 0.0f);
+        constexpr int vblocks = 4;
+        constexpr int streams = 2;
+        constexpr int rps = vblocks / streams;
+        for (int rb = 0; rb < n_rb; ++rb) {
+            for (int cb = 0; cb < n_cb; ++cb) {
+                const size_t idx =
+                    static_cast<size_t>(rb / vblocks) * vblocks * n_cb +
+                    static_cast<size_t>((rb % vblocks) / rps) * rps * n_cb +
+                    static_cast<size_t>(cb) * rps + static_cast<size_t>(rb % rps);
+                uint8_t* blk = src_q4k.data() + idx * 4736u;
+                uint8_t* s8 = blk;
+                uint8_t* m8 = blk + 256;
+                uint8_t* qs = blk + 512;
+                auto* S = reinterpret_cast<uint16_t*>(qs + 4096);
+                auto* M = S + 32;
+                for (int r = 0; r < 32; ++r) {
+                    S[r] = float_to_bf16_rne_scalar(0.002f * static_cast<float>((rb * 7 + r) % 9 + 1));
+                    M[r] = float_to_bf16_rne_scalar(-0.004f * static_cast<float>((cb * 5 + r) % 7 + 1));
+                }
+                for (int g = 0; g < 8; ++g) {
+                    for (int r = 0; r < 32; ++r) {
+                        s8[g * 32 + r] = static_cast<uint8_t>(((rb * 13 + cb * 7 + g * 5 + r) % 60) + 1);
+                        m8[g * 32 + r] = static_cast<uint8_t>(((rb * 11 + cb * 3 + g * 9 + r) % 40) + 1);
+                    }
+                }
+                for (int c = 0; c < 256; ++c) {
+                    const int g = c >> 5;
+                    for (int r = 0; r < 32; r += 2) {
+                        const uint8_t q0 = static_cast<uint8_t>((rb * 3 + cb * 5 + c + r) & 0x0Fu);
+                        const uint8_t q1 = static_cast<uint8_t>((rb * 7 + cb * 11 + c + r + 1) & 0x0Fu);
+                        qs[c * 16 + (r >> 1)] = static_cast<uint8_t>(q0 | (q1 << 4));
+                        const float sc0 = bf16_to_float_scalar(S[r]) * static_cast<float>(s8[g * 32 + r]);
+                        const float mn0 = bf16_to_float_scalar(M[r]) * static_cast<float>(m8[g * 32 + r]);
+                        const float sc1 = bf16_to_float_scalar(S[r + 1]) * static_cast<float>(s8[g * 32 + r + 1]);
+                        const float mn1 = bf16_to_float_scalar(M[r + 1]) * static_cast<float>(m8[g * 32 + r + 1]);
+                        W_q4k_ref[static_cast<size_t>(rb * 32 + r) * K + cb * 256 + c] = sc0 * q0 + mn0;
+                        W_q4k_ref[static_cast<size_t>(rb * 32 + r + 1) * K + cb * 256 + c] = sc1 * q1 + mn1;
+                    }
+                }
+            }
+        }
+        Q4MvWeightBo bo_q4k = eng.alloc_weight_bo(q4mv_weight_bytes(N, K));
+        EXPECT_TRUE(bo_q4k.valid(), "alloc_weight_bo for repacked Q4_K failed");
+        EXPECT_TRUE(repack_q4k_4736_to_q4mv_5120(bo_q4k.ptr, src_q4k.data(), N, K, vblocks, streams),
+                    "repack_q4k_4736_to_q4mv_5120 failed");
+        bo_q4k.sync_to_device();
+        std::vector<float> y_ref, y_npu(N);
+        compute_ref_matvec(W_q4k_ref, x, N, K, y_ref);
+        EXPECT_TRUE(eng.matvec_f32(bo_q4k, 0, N, K, false, x.data(), y_npu.data()),
+                    "live repacked Q4_K matvec_f32 failed");
+        const double cos_q4k = cosine_sim(y_npu.data(), y_ref.data(), N);
+        std::printf("[aie2_q4mv] live repacked Q4_K (vb=4,s=2) 512x512: cos=%.8f\n", cos_q4k);
+        EXPECT_TRUE(cos_q4k >= 0.99999, "repacked Q4_K cosine too low");
+
+        // 2) Q4_0 16x256 (2304 B, vblocks=2, matching Gemma4-12B layout)
+        std::vector<uint8_t> src_q40(static_cast<size_t>(N / 16) * n_cb * 2304u, 0);
+        std::vector<float> W_q40_ref(static_cast<size_t>(N) * K, 0.0f);
+        for (int rb16 = 0; rb16 < N / 16; ++rb16) {
+            const int pair16 = rb16 / 2;
+            const int half16 = rb16 % 2;
+            for (int cb = 0; cb < n_cb; ++cb) {
+                uint8_t* blk = src_q40.data() + ((static_cast<size_t>(pair16) * n_cb + cb) * 2u + half16) * 2304u;
+                auto* sc = reinterpret_cast<uint16_t*>(blk);
+                uint8_t* qs = blk + 256;
+                for (int g = 0; g < 8; ++g) {
+                    for (int r = 0; r < 16; ++r) {
+                        sc[g * 16 + r] = float_to_bf16_rne_scalar(0.015f * static_cast<float>((rb16 * 5 + g + r) % 11 + 1));
+                    }
+                }
+                for (int c = 0; c < 256; ++c) {
+                    const int g = c >> 5;
+                    for (int r = 0; r < 16; r += 2) {
+                        const int q0 = ((rb16 * 3 + cb * 7 + c + r) % 15) - 7;
+                        const int q1 = ((rb16 * 5 + cb * 11 + c + r + 1) % 15) - 7;
+                        const uint8_t u0 = static_cast<uint8_t>(q0 & 0x0F);
+                        const uint8_t u1 = static_cast<uint8_t>(q1 & 0x0F);
+                        qs[c * 8 + (r >> 1)] = static_cast<uint8_t>(u0 | (u1 << 4));
+                        W_q40_ref[static_cast<size_t>(rb16 * 16 + r) * K + cb * 256 + c] =
+                            bf16_to_float_scalar(sc[g * 16 + r]) * static_cast<float>(q0);
+                        W_q40_ref[static_cast<size_t>(rb16 * 16 + r + 1) * K + cb * 256 + c] =
+                            bf16_to_float_scalar(sc[g * 16 + r + 1]) * static_cast<float>(q1);
+                    }
+                }
+            }
+        }
+        Q4MvWeightBo bo_q40 = eng.alloc_weight_bo(q4mv_weight_bytes(N, K));
+        EXPECT_TRUE(bo_q40.valid(), "alloc_weight_bo for repacked Q4_0 16x256 failed");
+        EXPECT_TRUE(repack_q40_16x256_v2_to_q4mv_5120(bo_q40.ptr, src_q40.data(), N, K),
+                    "repack_q40_16x256_v2_to_q4mv_5120 failed");
+        bo_q40.sync_to_device();
+        compute_ref_matvec(W_q40_ref, x, N, K, y_ref);
+        EXPECT_TRUE(eng.matvec_f32(bo_q40, 0, N, K, true, x.data(), y_npu.data()),
+                    "live repacked Q4_0 16x256 matvec_f32 failed");
+        const double cos_q40 = cosine_sim(y_npu.data(), y_ref.data(), N);
+        std::printf("[aie2_q4mv] live repacked Q4_0 16x256 512x512: cos=%.8f\n", cos_q40);
+        EXPECT_TRUE(cos_q40 >= 0.99999, "repacked Q4_0 16x256 cosine too low");
+    }
+
     const auto st = eng.stats();
     std::printf("[aie2_q4mv] stats: calls=%llu (sync=%llu async=%llu) dispatches=%llu "
                 "bytes=%.2f MB total_ms=%.2f sync_ms=%.2f async_wall_ms=%.2f wait_ms=%.2f\n",
@@ -577,6 +687,53 @@ int main() {
         std::vector<uint32_t> out;
         EXPECT_TRUE(!patch_q4mv_insts(tpl, bad_tbl, 448, 256, 0, 0, out),
                     "patch_q4mv_insts must reject out-of-bounds len_idx/off1_idx");
+    }
+    // CPU-only validation of Q4_K (4736 B) and Q4_0 16x256 (2304 B) -> 5120 B vblocks=2 repackers.
+    {
+        std::vector<uint8_t> dst(q4mv_weight_bytes(64, 256), 0);
+        std::vector<uint8_t> src_q4k(2u * 4736u, 0);
+        // Set rb=0 (half=0), r=3, g=2, c=64: S=0.5, s8=4 -> scale=2.0; M=-0.25, m8=6 -> min=-1.5; q=9
+        {
+            uint8_t* blk = src_q4k.data();
+            auto* S = reinterpret_cast<uint16_t*>(blk + 512 + 4096);
+            auto* M = S + 32;
+            S[3] = float_to_bf16_rne_scalar(0.5f);
+            M[3] = float_to_bf16_rne_scalar(-0.25f);
+            blk[2 * 32 + 3] = 4;
+            blk[256 + 2 * 32 + 3] = 6;
+            blk[512 + 64 * 16 + (3 >> 1)] = static_cast<uint8_t>(9u << 4);
+        }
+        EXPECT_TRUE(repack_q4k_4736_to_q4mv_5120(dst.data(), src_q4k.data(), 64, 256, 1, 1),
+                    "CPU repack_q4k_4736_to_q4mv_5120 failed");
+        const auto* dst_sc = reinterpret_cast<const uint16_t*>(dst.data());
+        const auto* dst_mn = dst_sc + 256;
+        EXPECT_TRUE(std::fabs(bf16_to_float_scalar(dst_sc[2 * 32 + 3]) - 2.0f) < 1e-3f,
+                    "Q4_K repacked scale mismatch");
+        EXPECT_TRUE(std::fabs(bf16_to_float_scalar(dst_mn[2 * 32 + 3]) - (-1.5f)) < 1e-3f,
+                    "Q4_K repacked min mismatch");
+        EXPECT_TRUE(((dst[1024 + 64 * 8 + (3 >> 1)] >> 4) & 0x0Fu) == 9u,
+                    "Q4_K repacked strip0 nibble mismatch");
+        EXPECT_TRUE(!repack_q4k_4736_to_q4mv_5120(dst.data(), src_q4k.data(), 32, 256, 1, 1),
+                    "Q4_K repack must reject N % 64 != 0");
+
+        std::vector<uint8_t> src_q40(4u * 2304u, 0);
+        // Set rb32=1 (half=1), strip1 (rb16=3), r=1 (row 17), g=5, c=160: scale=1.25, nibble=0xB
+        {
+            uint8_t* blk1 = src_q40.data() + 3u * 2304u;
+            auto* sc = reinterpret_cast<uint16_t*>(blk1);
+            sc[5 * 16 + 1] = float_to_bf16_rne_scalar(1.25f);
+            blk1[256 + 160 * 8 + 0] = static_cast<uint8_t>(0xBu << 4);
+        }
+        EXPECT_TRUE(repack_q40_16x256_v2_to_q4mv_5120(dst.data(), src_q40.data(), 64, 256),
+                    "CPU repack_q40_16x256_v2_to_q4mv_5120 failed");
+        const uint8_t* half1 = dst.data() + 5120u;
+        const auto* h1_sc = reinterpret_cast<const uint16_t*>(half1);
+        EXPECT_TRUE(std::fabs(bf16_to_float_scalar(h1_sc[5 * 32 + 17]) - 1.25f) < 1e-6f,
+                    "Q4_0 16x256 repacked scale mismatch");
+        EXPECT_TRUE(((half1[3072 + 160 * 8 + 0] >> 4) & 0x0Fu) == 0xBu,
+                    "Q4_0 16x256 repacked strip1 nibble mismatch");
+        EXPECT_TRUE(!repack_q40_16x256_v2_to_q4mv_5120(dst.data(), src_q40.data(), 64, 128),
+                    "Q4_0 16x256 repack must reject K % 256 != 0");
     }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();

@@ -397,24 +397,11 @@ bool hunyuan_npu::Impl::_aie2_try_init(npu_xclbin_manager* npu_instance) {
     if (const char* e = std::getenv("FLM_AIE2_VERIFY")) s.verify = (std::atoi(e) != 0);
     if (const char* e = std::getenv("FLM_AIE2_PREFILL_MIN")) s.prefill_min = std::max(1, std::atoi(e));
 
-    const bool host_only = [] {
-        const char* e = std::getenv("FLM_AIE2_PREFILL");
-        return e && std::strcmp(e, "host") == 0;
-    }();
-    if (!host_only) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(this->config.exec_path);
-        auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        const int max_k = std::max<int>(static_cast<int>(desc.D), static_cast<int>(desc.intermediate_size));
-        const int max_n = std::max<int>(static_cast<int>(desc.DQ), static_cast<int>(desc.intermediate_size));
-        if (eng->init(npu_instance->get_device(), overlay_dir, s.profile,
-                      max_k, max_n, /*max_overlays=*/4, /*prefer_large_first=*/false)) {
-            s.engine = std::move(eng);
-            header_print("FLM", "hunyuan_npu: AIE2 16-core BF16->FP32 GEMM (" << s.engine->overlay_count()
-                         << " overlays, prefill_min=" << s.prefill_min << ")");
-        } else {
-            header_print("FLM", "hunyuan_npu: AIE2 overlays unavailable in " << overlay_dir << ", using AVX-512 host");
-        }
-    }
+    const int max_k = std::max<int>(static_cast<int>(desc.D), static_cast<int>(desc.intermediate_size));
+    const int max_n = std::max<int>(static_cast<int>(desc.DQ), static_cast<int>(desc.intermediate_size));
+    s.runner = std::make_unique<flm::q4nx::Aie2LinearRunner>();
+    (void)s.runner->init(npu_instance, this->config.exec_path, "hunyuan_npu",
+                         s.prefill_min, max_k, max_n, nullptr, /*enable_decode_npu=*/true);
 
     kv_caches.resize(desc.num_hidden_layers);
     const size_t kv_elems = static_cast<size_t>(this->MAX_L) * (desc.DK + desc.DV);
@@ -481,6 +468,7 @@ void hunyuan_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     };
 
     s.layers.resize(desc.num_hidden_layers);
+    const bool use_q4mv = (s.runner && s.runner->decode_ready());
     const int nt = have_mmap ? host_threads() : 1;
 #pragma omp parallel for num_threads(nt) schedule(dynamic) if (have_mmap)
     for (int i = 0; i < static_cast<int>(desc.num_hidden_layers); ++i) {
@@ -489,31 +477,86 @@ void hunyuan_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
 
         L.q.K = static_cast<int>(desc.D);
         L.q.N = static_cast<int>(desc.DQ);
-        load_raw_u8(p + "self_attn.q_proj.weight", L.q.raw);
-
         L.k.K = static_cast<int>(desc.D);
         L.k.N = static_cast<int>(desc.DK);
-        load_raw_u8(p + "self_attn.k_proj.weight", L.k.raw);
-
         L.v.K = static_cast<int>(desc.D);
         L.v.N = static_cast<int>(desc.DV);
-        load_raw_u8(p + "self_attn.v_proj.weight", L.v.raw);
-
         L.o.K = static_cast<int>(desc.DQ);
         L.o.N = static_cast<int>(desc.D);
-        load_raw_u8(p + "self_attn.o_proj.weight", L.o.raw);
-
         L.up.K = static_cast<int>(desc.D);
         L.up.N = static_cast<int>(desc.intermediate_size);
-        load_raw_u8(p + "mlp.up_proj.weight", L.up.raw);
-
         L.gate.K = static_cast<int>(desc.D);
         L.gate.N = static_cast<int>(desc.intermediate_size);
-        load_raw_u8(p + "mlp.gate_proj.weight", L.gate.raw);
-
         L.down.K = static_cast<int>(desc.intermediate_size);
         L.down.N = static_cast<int>(desc.D);
-        load_raw_u8(p + "mlp.down_proj.weight", L.down.raw);
+
+        struct ProjSpec {
+            aie2_state::q4k_mat* mat;
+            std::string name;
+        };
+        const ProjSpec projs[7] = {
+            {&L.q, p + "self_attn.q_proj.weight"},
+            {&L.k, p + "self_attn.k_proj.weight"},
+            {&L.v, p + "self_attn.v_proj.weight"},
+            {&L.o, p + "self_attn.o_proj.weight"},
+            {&L.up, p + "mlp.up_proj.weight"},
+            {&L.gate, p + "mlp.gate_proj.weight"},
+            {&L.down, p + "mlp.down_proj.weight"},
+        };
+
+        if (use_q4mv) {
+            uint64_t total_bo = 0;
+            uint64_t offs[7];
+            for (int j = 0; j < 7; ++j) {
+                const int N = projs[j].mat->N;
+                const int K = projs[j].mat->K;
+                if ((N % flm::aie2::kQ4MvRowGroup) == 0 && (K % flm::aie2::kQ4MvColUnit) == 0) {
+                    total_bo = (total_bo + 63ull) & ~uint64_t{63};
+                    offs[j] = total_bo;
+                    total_bo += flm::aie2::q4mv_weight_bytes(N, K);
+                } else {
+                    offs[j] = aie2_state::kNoBo;
+                }
+            }
+            if (total_bo > 0) {
+                L.bo = s.runner->alloc_weight_bo(static_cast<size_t>(total_bo));
+            }
+            if (L.bo.valid()) {
+                for (int j = 0; j < 7; ++j) {
+                    if (offs[j] == aie2_state::kNoBo) {
+                        load_raw_u8(projs[j].name, projs[j].mat->raw);
+                        continue;
+                    }
+                    const uint8_t* src_ptr = nullptr;
+                    buffer<u8> tmp;
+                    if (have_mmap) {
+                        const auto* view = reader.view(projs[j].name);
+                        if (view && view->data && view->byte_size > 0) {
+                            src_ptr = view->data;
+                        }
+                    }
+                    if (!src_ptr) {
+                        q4nx.load_weights(tmp, projs[j].name);
+                        src_ptr = tmp.data();
+                    }
+                    if (flm::aie2::repack_q4k_4736_to_q4mv_5120(
+                            L.bo.ptr + offs[j], src_ptr, projs[j].mat->N, projs[j].mat->K, 1, 1)) {
+                        projs[j].mat->bo_off = offs[j];
+                    } else {
+                        load_raw_u8(projs[j].name, projs[j].mat->raw);
+                    }
+                }
+                L.bo.sync_to_device();
+            } else {
+                for (int j = 0; j < 7; ++j) {
+                    load_raw_u8(projs[j].name, projs[j].mat->raw);
+                }
+            }
+        } else {
+            for (int j = 0; j < 7; ++j) {
+                load_raw_u8(projs[j].name, projs[j].mat->raw);
+            }
+        }
 
         load_bf16(p + "input_layernorm.weight", L.input_norm, desc.D);
         load_bf16(p + "post_attention_layernorm.weight", L.post_norm, desc.D);
@@ -533,15 +576,25 @@ void hunyuan_npu::Impl::_aie2_load_weights(Q4NX& q4nx) {
     this->clear_context();
 }
 
-void hunyuan_npu::Impl::_aie2_linear_q4k(bf16* y, const bf16* x_in, const uint8_t* blocks, int K, int N, int L) {
+void hunyuan_npu::Impl::_aie2_linear_q4k(bf16* y, const bf16* x_in, const uint8_t* blocks,
+                                         const void* bo_ptr, uint64_t bo_off, int K, int N, int L) {
     auto& s = *this->aie2;
-    if (s.engine && s.engine->ready() && L >= s.prefill_min) {
+    if (s.runner && bo_ptr && bo_off != aie2_state::kNoBo) {
+        const auto& bo = *static_cast<const flm::aie2::Q4MvWeightBo*>(bo_ptr);
+        if (bo.valid()) {
+            flm::q4nx::qmat qm{bo.ptr + bo_off, N, K, /*is_signed=*/false, /*vblocks=*/2, 0, 0};
+            s.runner->linear_bo(reinterpret_cast<uint16_t*>(y), N, qm, bo, bo_off,
+                                reinterpret_cast<const uint16_t*>(x_in), K, L, "hunyuan_q41");
+            return;
+        }
+    }
+    if (s.runner && s.runner->gemm_engine() && s.runner->gemm_engine()->ready() && L >= s.prefill_min) {
         const flm::aie2::TileBFillerStrided filler =
             [blocks, K](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 flm::hunyuan_aie2::dequant_q4k_submatrix_bf16(
                     dst, dst_stride, blocks, K, n0, k0, n_valid, k_valid);
             };
-        if (s.engine->gemm_bf16_tiled(
+        if (s.runner->gemm_engine()->gemm_bf16_tiled(
                 L, K, N,
                 reinterpret_cast<const uint16_t*>(x_in), K,
                 reinterpret_cast<uint16_t*>(y), N,
@@ -609,12 +662,12 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
         hunyuan_rms_norm_rows(s.x_norm.data(), s.h.data(), layer.input_norm.data(), L, D, desc.rms_norm_eps);
 
         {
-            auto shared_a = (L >= s.prefill_min && s.engine && s.engine->ready())
-                ? s.engine->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
+            auto shared_a = s.runner
+                ? s.runner->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
                 : flm::aie2::GemmEngine::SharedAGuard{};
-            this->_aie2_linear_q4k(s.q_buf.data(), s.x_norm.data(), layer.q.raw.data(), layer.q.K, layer.q.N, L);
-            this->_aie2_linear_q4k(s.k_buf.data(), s.x_norm.data(), layer.k.raw.data(), layer.k.K, layer.k.N, L);
-            this->_aie2_linear_q4k(s.v_buf.data(), s.x_norm.data(), layer.v.raw.data(), layer.v.K, layer.v.N, L);
+            this->_aie2_linear_q4k(s.q_buf.data(), s.x_norm.data(), layer.q.raw.data(), &layer.bo, layer.q.bo_off, layer.q.K, layer.q.N, L);
+            this->_aie2_linear_q4k(s.k_buf.data(), s.x_norm.data(), layer.k.raw.data(), &layer.bo, layer.k.bo_off, layer.k.K, layer.k.N, L);
+            this->_aie2_linear_q4k(s.v_buf.data(), s.x_norm.data(), layer.v.raw.data(), &layer.bo, layer.v.bo_off, layer.v.K, layer.v.N, L);
         }
 
         // HunYuanAttention: RoPE first, then per-head HunYuanRMSNorm.
@@ -638,7 +691,7 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
             L, pos0, desc.num_heads, desc.num_kv_heads, desc.DH,
             desc.attn_scale, /*window_size=*/0);
 
-        this->_aie2_linear_q4k(s.o_buf.data(), s.attn_out.data(), layer.o.raw.data(), layer.o.K, layer.o.N, L);
+        this->_aie2_linear_q4k(s.o_buf.data(), s.attn_out.data(), layer.o.raw.data(), &layer.bo, layer.o.bo_off, layer.o.K, layer.o.N, L);
         flm::q4nx::residual_add(reinterpret_cast<uint16_t*>(s.h.data()),
                                 reinterpret_cast<const uint16_t*>(s.o_buf.data()),
                                 static_cast<size_t>(L) * D);
@@ -646,14 +699,14 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
         // MLP: HunYuanRMSNorm -> up & gate -> SwiGLU -> down -> residual.
         hunyuan_rms_norm_rows(s.x_norm.data(), s.h.data(), layer.post_norm.data(), L, D, desc.rms_norm_eps);
         {
-            auto shared_a = (L >= s.prefill_min && s.engine && s.engine->ready())
-                ? s.engine->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
+            auto shared_a = s.runner
+                ? s.runner->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
                 : flm::aie2::GemmEngine::SharedAGuard{};
-            this->_aie2_linear_q4k(s.up_buf.data(), s.x_norm.data(), layer.up.raw.data(), layer.up.K, layer.up.N, L);
-            this->_aie2_linear_q4k(s.gate_buf.data(), s.x_norm.data(), layer.gate.raw.data(), layer.gate.K, layer.gate.N, L);
+            this->_aie2_linear_q4k(s.up_buf.data(), s.x_norm.data(), layer.up.raw.data(), &layer.bo, layer.up.bo_off, layer.up.K, layer.up.N, L);
+            this->_aie2_linear_q4k(s.gate_buf.data(), s.x_norm.data(), layer.gate.raw.data(), &layer.bo, layer.gate.bo_off, layer.gate.K, layer.gate.N, L);
         }
         swiglu_bf16(s.gate_buf.data(), s.gate_buf.data(), s.up_buf.data(), static_cast<size_t>(L) * I);
-        this->_aie2_linear_q4k(s.ffn_out.data(), s.gate_buf.data(), layer.down.raw.data(), layer.down.K, layer.down.N, L);
+        this->_aie2_linear_q4k(s.ffn_out.data(), s.gate_buf.data(), layer.down.raw.data(), &layer.bo, layer.down.bo_off, layer.down.K, layer.down.N, L);
         flm::q4nx::residual_add(reinterpret_cast<uint16_t*>(s.h.data()),
                                 reinterpret_cast<const uint16_t*>(s.ffn_out.data()),
                                 static_cast<size_t>(L) * D);
@@ -751,27 +804,10 @@ void hunyuan_npu::Impl::_aie2_update_max_length(uint32_t new_max) {
 }
 
 void hunyuan_npu::Impl::_aie2_flush_profile() {
-    if (!this->aie2 || !this->aie2->profile) return;
+    if (!this->aie2) return;
     auto& s = *this->aie2;
-    if (s.engine) {
-        const auto st = s.engine->stats_snapshot();
-        if (st.calls > 0) {
-            const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
-            std::fprintf(stderr,
-                         "[hunyuan-aie2-profile] npu_calls=%llu dispatches=%llu npu_ms=%.1f "
-                         "(wait=%.1f prep=%.1f) effective_gflops=%.1f",
-                         static_cast<unsigned long long>(st.calls),
-                         static_cast<unsigned long long>(st.dispatches),
-                         st.total_ms, st.wait_ms, st.prep_ms, gflops);
-            if (s.verify_count > 0) {
-                std::fprintf(stderr, " verify_calls=%zu worst_cos=%.8f", s.verify_count, s.verify_worst_cos);
-                s.verify_count = 0;
-                s.verify_worst_cos = 1.0;
-            }
-            std::fprintf(stderr, "\n");
-            std::fflush(stderr);
-            s.engine->reset_stats();
-        }
+    if (s.runner) {
+        s.runner->flush_profile();
     }
 }
 

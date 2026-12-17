@@ -768,7 +768,24 @@ void apply_vision_bias_gelu(uint16_t* data, const uint16_t* bias, int M, int N_p
 namespace flm::qwen3_5vl_aie2 {
 
 struct Aie2Bridge::State {
-    std::unique_ptr<flm::aie2::GemmEngine> gemm;
+    static constexpr uint64_t kNoBo = static_cast<uint64_t>(-1);
+    struct LayerQ4Mv {
+        flm::aie2::Q4MvWeightBo bo;
+        uint64_t linear_qkv = kNoBo;
+        uint64_t linear_g = kNoBo;
+        uint64_t linear_o = kNoBo;
+        uint64_t attn_q = kNoBo;
+        uint64_t attn_k = kNoBo;
+        uint64_t attn_v = kNoBo;
+        uint64_t attn_g = kNoBo;
+        uint64_t attn_o = kNoBo;
+        uint64_t upgate = kNoBo;
+        uint64_t down = kNoBo;
+    };
+
+    // runner MUST precede q4mv_layers so weight BOs destroy before XRT hw_context.
+    mutable flm::q4nx::Aie2LinearRunner runner;
+    std::vector<LayerQ4Mv> q4mv_layers;
     int prefill_min = 16;
     int vision_min = 16;
     bool profile = false;
@@ -785,6 +802,7 @@ struct Aie2Bridge::State {
                     int vblocks,
                     int streams) const {
         if (L <= 0 || K <= 0 || N <= 0) return;
+        flm::aie2::GemmEngine* gemm = runner.gemm_engine();
         if (gemm && gemm->ready() && L >= prefill_min) {
             const flm::aie2::TileBFillerStrided filler =
                 [w, K, is_q80, vblocks, streams](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
@@ -796,6 +814,28 @@ struct Aie2Bridge::State {
             }
         }
         dequant_mm_host(y, ldy, w, x, ldx, L, K, N, is_q80, vblocks, streams);
+    }
+
+    void layer_mm(int li,
+                  uint64_t bo_off,
+                  uint16_t* y,
+                  int ldy,
+                  const uint8_t* fallback_w,
+                  const uint16_t* x,
+                  int ldx,
+                  int L,
+                  int K,
+                  int N) const {
+        if (L <= 0 || K <= 0 || N <= 0) return;
+        if (li >= 0 && static_cast<size_t>(li) < q4mv_layers.size() && bo_off != kNoBo) {
+            const auto& bo = q4mv_layers[static_cast<size_t>(li)].bo;
+            if (bo.valid()) {
+                flm::q4nx::qmat qm{bo.ptr + bo_off, N, K, /*is_signed=*/false, /*vblocks=*/2, 0, 0};
+                runner.linear_bo(y, ldy, qm, bo, bo_off, x, ldx, L, "qwen3_5_q41");
+                return;
+            }
+        }
+        dequant_mm(y, ldy, fallback_w, x, ldx, L, K, N, /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
     }
 };
 
@@ -812,26 +852,77 @@ std::unique_ptr<Aie2Bridge> Aie2Bridge::try_create(npu_xclbin_manager* npu_insta
     if (const char* e = std::getenv("FLM_AIE2_PROFILE")) s.profile = (std::atoi(e) != 0);
     s.prefill_min = parse_env_int("FLM_AIE2_QWEN3_5VL_PREFILL_MIN", 16, 1, 4096);
     s.vision_min = parse_env_int("FLM_AIE2_QWEN3_5VL_VISION_MIN", 16, 1, 4096);
-    const int max_overlays = parse_env_int("FLM_AIE2_QWEN3_5VL_MAX_OVERLAYS", 4, 1, 4);
 
-    const bool host_only = [] {
-        const char* e = std::getenv("FLM_AIE2_PREFILL");
-        return e && std::strcmp(e, "host") == 0;
-    }();
-    if (!host_only) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        if (eng->init(npu_instance->get_device(), overlay_dir, s.profile,
-                      /*max_k=*/0, /*max_n=*/0, max_overlays, /*prefer_large_first=*/true)) {
-            s.gemm = std::move(eng);
-            header_print("FLM", "qwen3_5vl_npu: AIE2 16-core BF16->FP32 GEMM (" << s.gemm->overlay_count()
-                         << " overlays, prefill_min=" << s.prefill_min
-                         << ", vision_min=" << s.vision_min << ")");
+    (void)s.runner.init(npu_instance, exec_path, "qwen3_5vl_npu",
+                        s.prefill_min, /*max_k=*/0, /*max_n=*/0, nullptr, /*enable_decode_npu=*/true);
+    return bridge;
+}
+
+bool Aie2Bridge::prepare_layer_q4mv(int layer_idx, bool is_attn, const LayerConfig& cfg, const uint8_t* proj_weights) {
+    if (!st_ || layer_idx < 0 || !proj_weights || !st_->runner.decode_ready()) {
+        return false;
+    }
+    auto& s = *st_;
+    if (static_cast<size_t>(layer_idx) >= s.q4mv_layers.size()) {
+        s.q4mv_layers.resize(static_cast<size_t>(layer_idx) + 1u);
+    }
+    auto& L = s.q4mv_layers[static_cast<size_t>(layer_idx)];
+    L = State::LayerQ4Mv{};
+
+    struct ProjInfo {
+        size_t src_off;
+        int K;
+        int N;
+        uint64_t* dst_off;
+    };
+    std::vector<ProjInfo> projs;
+    if (!is_attn) {
+        projs.push_back({cfg.linear_qkv_offset, cfg.D, cfg.Linear_DQKV, &L.linear_qkv});
+        projs.push_back({cfg.linear_g_offset, cfg.D, cfg.Linear_DV, &L.linear_g});
+        projs.push_back({cfg.linear_o_offset, cfg.Linear_DV, cfg.D, &L.linear_o});
+    } else {
+        projs.push_back({cfg.attn_q_offset, cfg.D, cfg.DQ, &L.attn_q});
+        projs.push_back({cfg.attn_k_offset, cfg.D, cfg.DK, &L.attn_k});
+        projs.push_back({cfg.attn_v_offset, cfg.D, cfg.DV, &L.attn_v});
+        projs.push_back({cfg.attn_g_offset, cfg.D, cfg.DQ, &L.attn_g});
+        projs.push_back({cfg.attn_o_offset, cfg.DQ, cfg.D, &L.attn_o});
+    }
+    projs.push_back({cfg.upgate_offset, cfg.D, cfg.intermediate_size * 2, &L.upgate});
+    projs.push_back({cfg.down_offset, cfg.intermediate_size, cfg.D, &L.down});
+
+    uint64_t total_bytes = 0;
+    bool all_packable = true;
+    std::vector<uint64_t> offs(projs.size(), State::kNoBo);
+    for (size_t i = 0; i < projs.size(); ++i) {
+        const int K = projs[i].K;
+        const int N = projs[i].N;
+        if (K > 0 && N > 0 && (N % flm::aie2::kQ4MvRowGroup) == 0 && (K % flm::aie2::kQ4MvColUnit) == 0) {
+            total_bytes = (total_bytes + 63ull) & ~uint64_t{63};
+            offs[i] = total_bytes;
+            total_bytes += flm::aie2::q4mv_weight_bytes(N, K);
         } else {
-            header_print("FLM", "qwen3_5vl_npu: AIE2 overlays unavailable in " << overlay_dir << ", using AVX-512 host");
+            all_packable = false;
         }
     }
-    return bridge;
+    if (total_bytes == 0) {
+        return false;
+    }
+    L.bo = s.runner.alloc_weight_bo(static_cast<size_t>(total_bytes));
+    if (!L.bo.valid()) {
+        return false;
+    }
+    for (size_t i = 0; i < projs.size(); ++i) {
+        if (offs[i] == State::kNoBo) continue;
+        if (flm::aie2::repack_q4k_4736_to_q4mv_5120(
+                L.bo.ptr + offs[i], proj_weights + projs[i].src_off,
+                projs[i].N, projs[i].K, /*src_vblocks=*/2, /*src_streams=*/1)) {
+            *projs[i].dst_off = offs[i];
+        } else {
+            all_packable = false;
+        }
+    }
+    L.bo.sync_to_device();
+    return all_packable;
 }
 
 void Aie2Bridge::forward_layers(const LayerConfig& cfg,
@@ -868,6 +959,10 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
         const auto& lb = layers[static_cast<size_t>(li)];
         const bool is_attn = (li % cfg.full_attention_interval) == (cfg.full_attention_interval - 1);
 
+        const auto* qm_layer = (static_cast<size_t>(li) < s.q4mv_layers.size())
+                                   ? &s.q4mv_layers[static_cast<size_t>(li)]
+                                   : nullptr;
+
         // 1. Input RMSNorm
         rms_norm_rows(x_norm.data(), residual, lb.rms_weights, L, cfg.D);
 
@@ -876,11 +971,20 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
             const int hist = cfg.conv_kernel_size - 1;
             const size_t conv_state_elems = static_cast<size_t>(hist) * cfg.Linear_DQKV;
 
-            // Project QKV into rows [hist .. hist + L)
-            s.dequant_mm(lin_qkv.data() + conv_state_elems, cfg.Linear_DQKV,
-                         lb.proj_weights + cfg.linear_qkv_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.Linear_DQKV,
-                         /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
+            {
+                auto shared_a = s.runner.share_input_a(x_norm.data(), L, cfg.D, cfg.D);
+                // Project QKV into rows [hist .. hist + L)
+                s.layer_mm(li, qm_layer ? qm_layer->linear_qkv : State::kNoBo,
+                           lin_qkv.data() + conv_state_elems, cfg.Linear_DQKV,
+                           lb.proj_weights ? lb.proj_weights + cfg.linear_qkv_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.Linear_DQKV);
+
+                // Gate (z) projection + SiLU (shares input x_norm with QKV)
+                s.layer_mm(li, qm_layer ? qm_layer->linear_g : State::kNoBo,
+                           lin_gate.data(), cfg.Linear_DV,
+                           lb.proj_weights ? lb.proj_weights + cfg.linear_g_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.Linear_DV);
+            }
 
             // Swap conv history state at front of kv_cache
             std::memcpy(lin_qkv.data(), lb.kv_cache, conv_state_elems * sizeof(uint16_t));
@@ -892,11 +996,6 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
                                L, cfg.Linear_DQKV, cfg.conv_kernel_size,
                                2 * cfg.linear_num_qk_heads, cfg.linear_qk_head_dim);
 
-            // Gate (z) projection + SiLU
-            s.dequant_mm(lin_gate.data(), cfg.Linear_DV,
-                         lb.proj_weights + cfg.linear_g_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.Linear_DV,
-                         /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
             silu_inplace(lin_gate.data(), static_cast<size_t>(L) * cfg.Linear_DV);
 
             // Alpha & beta projections + activations
@@ -921,20 +1020,27 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
                                    L, cfg.linear_num_v_heads, cfg.linear_v_head_dim);
 
             // Output projection
-            s.dequant_mm(block_out.data(), cfg.D,
-                         lb.proj_weights + cfg.linear_o_offset,
-                         lin_mix.data(), cfg.Linear_DV, L, cfg.Linear_DV, cfg.D,
-                         /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
+            s.layer_mm(li, qm_layer ? qm_layer->linear_o : State::kNoBo,
+                       block_out.data(), cfg.D,
+                       lb.proj_weights ? lb.proj_weights + cfg.linear_o_offset : nullptr,
+                       lin_mix.data(), cfg.Linear_DV, L, cfg.Linear_DV, cfg.D);
         } else {
             // 2b. Full gated attention block
-            s.dequant_mm(attn_q.data(), cfg.DQ, lb.proj_weights + cfg.attn_q_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.DQ, false, 2, 1);
-            s.dequant_mm(attn_k.data(), cfg.DK, lb.proj_weights + cfg.attn_k_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.DK, false, 2, 1);
-            s.dequant_mm(attn_v.data(), cfg.DV, lb.proj_weights + cfg.attn_v_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.DV, false, 2, 1);
-            s.dequant_mm(attn_g.data(), cfg.DQ, lb.proj_weights + cfg.attn_g_offset,
-                         x_norm.data(), cfg.D, L, cfg.D, cfg.DQ, false, 2, 1);
+            {
+                auto shared_a = s.runner.share_input_a(x_norm.data(), L, cfg.D, cfg.D);
+                s.layer_mm(li, qm_layer ? qm_layer->attn_q : State::kNoBo,
+                           attn_q.data(), cfg.DQ, lb.proj_weights ? lb.proj_weights + cfg.attn_q_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.DQ);
+                s.layer_mm(li, qm_layer ? qm_layer->attn_k : State::kNoBo,
+                           attn_k.data(), cfg.DK, lb.proj_weights ? lb.proj_weights + cfg.attn_k_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.DK);
+                s.layer_mm(li, qm_layer ? qm_layer->attn_v : State::kNoBo,
+                           attn_v.data(), cfg.DV, lb.proj_weights ? lb.proj_weights + cfg.attn_v_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.DV);
+                s.layer_mm(li, qm_layer ? qm_layer->attn_g : State::kNoBo,
+                           attn_g.data(), cfg.DQ, lb.proj_weights ? lb.proj_weights + cfg.attn_g_offset : nullptr,
+                           x_norm.data(), cfg.D, L, cfg.D, cfg.DQ);
+            }
 
             const uint16_t* q_norm_w = lb.rope_or_ssm_weights + cfg.RoPE_DIM;
             const uint16_t* k_norm_w = lb.rope_or_ssm_weights + cfg.RoPE_DIM + cfg.DH;
@@ -959,8 +1065,9 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
 
             // Sigmoid gate + output projection
             attn_gate_mul_inplace(attn_mix.data(), attn_g.data(), static_cast<size_t>(L) * cfg.DQ);
-            s.dequant_mm(block_out.data(), cfg.D, lb.proj_weights + cfg.attn_o_offset,
-                         attn_mix.data(), cfg.DQ, L, cfg.DQ, cfg.D, false, 2, 1);
+            s.layer_mm(li, qm_layer ? qm_layer->attn_o : State::kNoBo,
+                       block_out.data(), cfg.D, lb.proj_weights ? lb.proj_weights + cfg.attn_o_offset : nullptr,
+                       attn_mix.data(), cfg.DQ, L, cfg.DQ, cfg.D);
         }
 
         // 3. Residual add + post-attention RMSNorm
@@ -968,15 +1075,15 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
         rms_norm_rows(x_norm.data(), residual, lb.rms_weights + cfg.D, L, cfg.D);
 
         // 4. SwiGLU MLP (interleaved 512-row up/gate slices + down)
-        s.dequant_mm(upgate.data(), cfg.intermediate_size * 2,
-                     lb.proj_weights + cfg.upgate_offset,
-                     x_norm.data(), cfg.D, L, cfg.D, cfg.intermediate_size * 2,
-                     /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
+        s.layer_mm(li, qm_layer ? qm_layer->upgate : State::kNoBo,
+                   upgate.data(), cfg.intermediate_size * 2,
+                   lb.proj_weights ? lb.proj_weights + cfg.upgate_offset : nullptr,
+                   x_norm.data(), cfg.D, L, cfg.D, cfg.intermediate_size * 2);
         exp_glu_interleaved(hid.data(), upgate.data(), L, cfg.intermediate_size, cfg.upgate_slab);
-        s.dequant_mm(block_out.data(), cfg.D,
-                     lb.proj_weights + cfg.down_offset,
-                     hid.data(), cfg.intermediate_size, L, cfg.intermediate_size, cfg.D,
-                     /*is_q80=*/false, /*vblocks=*/2, /*streams=*/1);
+        s.layer_mm(li, qm_layer ? qm_layer->down : State::kNoBo,
+                   block_out.data(), cfg.D,
+                   lb.proj_weights ? lb.proj_weights + cfg.down_offset : nullptr,
+                   hid.data(), cfg.intermediate_size, L, cfg.intermediate_size, cfg.D);
 
         // 5. MLP residual add
         add_rows_inplace(residual, block_out.data(), static_cast<size_t>(L) * cfg.D);
@@ -1024,12 +1131,13 @@ void Aie2Bridge::vision_mm(uint16_t* y,
     const uint16_t* w_blocked = w_with_bias + N_pad;
 
     bool ok = false;
-    if (st_ && st_->gemm && st_->gemm->ready() && M >= st_->vision_min) {
+    flm::aie2::GemmEngine* gemm = st_ ? st_->runner.gemm_engine() : nullptr;
+    if (gemm && gemm->ready() && M >= st_->vision_min) {
         const flm::aie2::TileBFillerStrided filler =
             [w_blocked, K_pad, tile_n, tile_k](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 unpack_vision_blocked_bf16_tile(w_blocked, K_pad, tile_n, tile_k, dst, dst_stride, n0, k0, n_valid, k_valid);
             };
-        ok = st_->gemm->gemm_bf16_tiled(M, K_pad, N_pad, x, K_pad, y, N_pad, filler);
+        ok = gemm->gemm_bf16_tiled(M, K_pad, N_pad, x, K_pad, y, N_pad, filler);
     }
     if (!ok) {
         vision_host_blocked_matmul(y, x, w_blocked, M, K_pad, N_pad, tile_n, tile_k);
@@ -1048,22 +1156,8 @@ void Aie2Bridge::vision_mha(uint16_t* out,
 }
 
 void Aie2Bridge::flush_profile() const {
-    if (!st_ || !st_->profile || !st_->gemm) return;
-    const auto st = st_->gemm->stats_snapshot();
-    if (st.calls > 0) {
-        const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
-        std::fprintf(stderr,
-                     "[qwen3.5-aie2-profile] npu_calls=%llu dispatches=%llu npu_ms=%.1f "
-                     "(wait=%.1f prep=%.1f) effective_gflops=%.1f\n",
-                     static_cast<unsigned long long>(st.calls),
-                     static_cast<unsigned long long>(st.dispatches),
-                     st.total_ms,
-                     st.wait_ms,
-                     st.prep_ms,
-                     gflops);
-        std::fflush(stderr);
-        st_->gemm->reset_stats();
-    }
+    if (!st_) return;
+    st_->runner.flush_profile();
 }
 
 void Aie2Bridge::register_engine(const void* engine) const {

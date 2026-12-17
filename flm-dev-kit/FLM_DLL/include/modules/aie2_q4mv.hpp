@@ -391,6 +391,128 @@ inline int compute_hybrid_npu_rows(int total_rows,
     return (npu_rows >= kQ4MvMinN && (npu_rows % align_i) == 0) ? npu_rows : 0;
 }
 
+/// \brief Repack one 4736-byte `32x256` Q4_K block (`s8[8][32], m8[8][32], qs[256][16], bf16 S[32], bf16 M[32]`)
+/// into one 5120-byte `32x256` Q4_1 block consumed by `Q4MatvecEngine` (`scales[8][32], mins[8][32], strip0[256][8], strip1[256][8]`).
+inline void repack_q4k_4736_block_to_q4mv_5120(uint8_t* dst_blk, const uint8_t* src_blk) noexcept {
+    const uint8_t* s8 = src_blk;
+    const uint8_t* m8 = src_blk + 256;
+    const uint8_t* qs = src_blk + 512;
+    const auto* S = reinterpret_cast<const uint16_t*>(qs + 4096);
+    const auto* M = S + 32;
+
+    auto* dst_sc = reinterpret_cast<uint16_t*>(dst_blk);
+    auto* dst_mn = dst_sc + 256;
+    uint8_t* dst_strip0 = dst_blk + 1024;
+    uint8_t* dst_strip1 = dst_blk + 3072;
+
+    float sr[32];
+    float mr[32];
+    for (int r = 0; r < 32; ++r) {
+        sr[r] = bf16_to_float_scalar(S[r]);
+        mr[r] = bf16_to_float_scalar(M[r]);
+    }
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t* sg = s8 + g * 32;
+        const uint8_t* mg = m8 + g * 32;
+        uint16_t* sc_out = dst_sc + g * 32;
+        uint16_t* mn_out = dst_mn + g * 32;
+        for (int r = 0; r < 32; ++r) {
+            sc_out[r] = float_to_bf16_rne_scalar(sr[r] * static_cast<float>(sg[r]));
+            mn_out[r] = float_to_bf16_rne_scalar(mr[r] * static_cast<float>(mg[r]));
+        }
+    }
+    for (int c = 0; c < 256; ++c) {
+        std::memcpy(dst_strip0 + c * 8, qs + c * 16, 8);
+        std::memcpy(dst_strip1 + c * 8, qs + c * 16 + 8, 8);
+    }
+}
+
+/// \brief Repack a full `[N, K]` Q4_K (`4736 B/block`) matrix stored in `(src_vblocks, src_streams)` layout
+/// into native `vblocks=2` 5120-byte Q4_1 layout ready for `Q4MatvecEngine` (`is_signed = false`).
+inline bool repack_q4k_4736_to_q4mv_5120(uint8_t* dst_vblocks2,
+                                         const uint8_t* src_q4k,
+                                         int N,
+                                         int K,
+                                         int src_vblocks = 1,
+                                         int src_streams = 1) noexcept {
+    if (!dst_vblocks2 || !src_q4k || N <= 0 || K <= 0 ||
+        (N % kQ4MvRowGroup) != 0 || (K % kQ4MvColUnit) != 0 ||
+        src_vblocks <= 0 || src_streams <= 0 || (src_vblocks % src_streams) != 0) {
+        return false;
+    }
+    constexpr size_t kQ4kChunkBytes = 4736u;
+    const int n_pairs = N / kQ4MvRowGroup;
+    const int n_cb = K / kQ4MvColUnit;
+    const int src_rps = src_vblocks / src_streams;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_pairs >= 4)
+#endif
+    for (int pair = 0; pair < n_pairs; ++pair) {
+        for (int cb = 0; cb < n_cb; ++cb) {
+            for (int half = 0; half < 2; ++half) {
+                const int rb = pair * 2 + half;
+                const size_t src_idx =
+                    static_cast<size_t>(rb / src_vblocks) * static_cast<size_t>(src_vblocks) * static_cast<size_t>(n_cb) +
+                    static_cast<size_t>((rb % src_vblocks) / src_rps) * static_cast<size_t>(src_rps) * static_cast<size_t>(n_cb) +
+                    static_cast<size_t>(cb) * static_cast<size_t>(src_rps) +
+                    static_cast<size_t>(rb % src_rps);
+                const size_t dst_idx = (static_cast<size_t>(pair) * static_cast<size_t>(n_cb) +
+                                        static_cast<size_t>(cb)) * 2u +
+                                       static_cast<size_t>(half);
+                repack_q4k_4736_block_to_q4mv_5120(
+                    dst_vblocks2 + dst_idx * static_cast<size_t>(kQ4MvBlockBytes),
+                    src_q4k + src_idx * kQ4kChunkBytes);
+            }
+        }
+    }
+    return true;
+}
+
+/// \brief Bit-exact lossless repack of `[N, K]` Q4_0 `16x256` (`2304 B/block`, `vblocks=2`, e.g. Gemma4-12B)
+/// into native `vblocks=2` 5120-byte Q4_0 layout ready for `Q4MatvecEngine` (`is_signed = true`).
+inline bool repack_q40_16x256_v2_to_q4mv_5120(uint8_t* dst_vblocks2,
+                                              const uint8_t* src_q40,
+                                              int N,
+                                              int K) noexcept {
+    if (!dst_vblocks2 || !src_q40 || N <= 0 || K <= 0 ||
+        (N % kQ4MvRowGroup) != 0 || (K % kQ4MvColUnit) != 0) {
+        return false;
+    }
+    constexpr size_t kQ40_16x256_Bytes = 2304u;
+    const int n_pairs = N / kQ4MvRowGroup;
+    const int n_cb = K / kQ4MvColUnit;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_pairs >= 4)
+#endif
+    for (int pair = 0; pair < n_pairs; ++pair) {
+        for (int cb = 0; cb < n_cb; ++cb) {
+            for (int half = 0; half < 2; ++half) {
+                const int rb32 = pair * 2 + half;
+                const size_t src_pair_idx =
+                    (static_cast<size_t>(rb32) * static_cast<size_t>(n_cb) + static_cast<size_t>(cb)) * 2u;
+                const uint8_t* blk0 = src_q40 + src_pair_idx * kQ40_16x256_Bytes;
+                const uint8_t* blk1 = blk0 + kQ40_16x256_Bytes;
+
+                const size_t dst_idx = (static_cast<size_t>(pair) * static_cast<size_t>(n_cb) +
+                                        static_cast<size_t>(cb)) * 2u +
+                                       static_cast<size_t>(half);
+                uint8_t* dst_blk = dst_vblocks2 + dst_idx * static_cast<size_t>(kQ4MvBlockBytes);
+
+                for (int g = 0; g < 8; ++g) {
+                    std::memcpy(dst_blk + static_cast<size_t>(g) * 64u, blk0 + static_cast<size_t>(g) * 32u, 32u);
+                    std::memcpy(dst_blk + static_cast<size_t>(g) * 64u + 32u, blk1 + static_cast<size_t>(g) * 32u, 32u);
+                }
+                std::memset(dst_blk + 512u, 0, 512u);
+                std::memcpy(dst_blk + 1024u, blk0 + 256u, 2048u);
+                std::memcpy(dst_blk + 3072u, blk1 + 256u, 2048u);
+            }
+        }
+    }
+    return true;
+}
+
 /// \brief Persistent `host_only` XRT weight buffer handle (CPU-safe stub when XRT is disabled).
 struct Q4MvWeightBo {
     uint8_t* ptr = nullptr;

@@ -158,23 +158,55 @@ void host_bf16_gemm_blocked(uint16_t* Y,
 namespace flm::d3_aie2 {
 
 struct Aie2Bridge::Impl {
-    std::unique_ptr<flm::aie2::GemmEngine> engine;
+    struct CachedQ4Mv {
+        flm::aie2::Q4MvWeightBo bo;
+        int K = 0;
+        int N = 0;
+        bool valid = false;
+    };
+    static constexpr size_t kMaxCacheBytes = 2048ull * 1024ull * 1024ull;
+
+    // runner MUST precede q4mv_cache so Q4MvWeightBo handles destroy before XRT hw_context.
+    flm::q4nx::Aie2LinearRunner runner;
+    std::unordered_map<const uint8_t*, CachedQ4Mv> q4mv_cache;
+    size_t q4mv_cache_bytes = 0;
     bool ok = false;
+
+    const CachedQ4Mv* get_or_repack_q4k(const uint8_t* w, int K, int N) {
+        if (!w || !runner.decode_ready() || !flm::aie2::q4mv_supports_shape(N, K)) {
+            return nullptr;
+        }
+        auto it = q4mv_cache.find(w);
+        if (it != q4mv_cache.end()) {
+            return (it->second.valid && it->second.K == K && it->second.N == N) ? &it->second : nullptr;
+        }
+        const uint64_t bytes = flm::aie2::q4mv_weight_bytes(N, K);
+        if (bytes == 0 || q4mv_cache_bytes + bytes > kMaxCacheBytes) {
+            return nullptr;
+        }
+        CachedQ4Mv entry;
+        entry.bo = runner.alloc_weight_bo(static_cast<size_t>(bytes));
+        if (!entry.bo.valid() ||
+            !flm::aie2::repack_q4k_4736_to_q4mv_5120(entry.bo.ptr, w, N, K, /*src_vblocks=*/2, /*src_streams=*/1)) {
+            return nullptr;
+        }
+        entry.bo.sync_to_device();
+        entry.K = K;
+        entry.N = N;
+        entry.valid = true;
+        q4mv_cache_bytes += static_cast<size_t>(bytes);
+        auto [ins, ins_ok] = q4mv_cache.emplace(w, std::move(entry));
+        return ins_ok ? &ins->second : nullptr;
+    }
 };
 
 Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, int max_k, int max_n)
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        if (!overlay_dir.empty()) {
-            auto eng = std::make_unique<flm::aie2::GemmEngine>();
-            if (eng->init(npu->get_device(), overlay_dir, /*verbose=*/false,
-                          max_k, max_n, /*max_overlays=*/0, /*prefer_large_first=*/true)) {
-                impl_->engine = std::move(eng);
-                impl_->ok = true;
-            }
-        }
+        impl_->ok = impl_->runner.init(npu, exec_path, "d3_npu",
+                                       d3_aie2_prefill_min(), max_k, max_n, nullptr,
+                                       /*enable_decode_npu=*/true);
     }
 #else
     (void)npu;
@@ -195,7 +227,7 @@ Aie2Bridge::~Aie2Bridge() {
 }
 
 bool Aie2Bridge::ready() const {
-    return impl_ && impl_->ok && impl_->engine && impl_->engine->ready();
+    return impl_ && impl_->ok && impl_->runner.gemm_engine() && impl_->runner.gemm_engine()->ready();
 }
 
 bool Aie2Bridge::gemm_q4k(void* dst_bf16,
@@ -206,12 +238,24 @@ bool Aie2Bridge::gemm_q4k(void* dst_bf16,
                           int M,
                           int K,
                           int N) {
-    if (!ready() || M < d3_aie2_prefill_min() || K <= 0 || N <= 0 || (K % kQbCols) != 0) {
+    if (!impl_ || K <= 0 || N <= 0 || (K % kQbCols) != 0) {
         return false;
     }
     const auto* x_ptr = static_cast<const uint16_t*>(x_bf16);
     auto* y_ptr = static_cast<uint16_t*>(dst_bf16);
-    return impl_->engine->gemm_bf16_tiled(
+    if (M == 1) {
+        if (const auto* cached = impl_->get_or_repack_q4k(w_q4k, K, N)) {
+            flm::q4nx::qmat qm{cached->bo.ptr, N, K, /*is_signed=*/false, /*vblocks=*/2, 0, 0};
+            impl_->runner.linear_bo(y_ptr, ldy, qm, cached->bo, 0, x_ptr, ldx, 1, "d3_q41");
+            return true;
+        }
+        return false;
+    }
+    flm::aie2::GemmEngine* eng = impl_->runner.gemm_engine();
+    if (!eng || !eng->ready() || M < d3_aie2_prefill_min()) {
+        return false;
+    }
+    return eng->gemm_bf16_tiled(
         M, K, N, x_ptr, ldx, y_ptr, ldy,
         flm::aie2::TileBFillerStrided(
             [w_q4k, K](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
@@ -239,8 +283,9 @@ void Aie2Bridge::vision_mm(void* dst_bf16,
     const auto* blocked_w = bias + N_pad;
 
     bool ok = false;
-    if (ready() && M >= 16) {
-        ok = impl_->engine->gemm_bf16_tiled(
+    flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (eng && eng->ready() && M >= 16) {
+        ok = eng->gemm_bf16_tiled(
             M, K_pad, N_pad, x_ptr, ldx, y_ptr, ldy,
             flm::aie2::TileBFillerStrided(
                 [blocked_w, K_pad, tile_k, tile_n](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
@@ -290,22 +335,10 @@ void Aie2Bridge::vision_mha(void* out_bf16,
 }
 
 void Aie2Bridge::flush_profile() {
-    if (!impl_ || !impl_->engine) {
+    if (!impl_) {
         return;
     }
-    const auto st = impl_->engine->stats();
-    if (d3_aie2_profile_enabled() && st.calls > 0) {
-        const double gflops = (st.total_ms > 0.0) ? (st.total_flops / (st.total_ms * 1.0e6)) : 0.0;
-        std::fprintf(stderr,
-                     "[d3_aie2] gemm calls=%llu dispatches=%llu total=%.2f ms (wait=%.2f prep=%.2f) %.1f GFLOP/s\n",
-                     static_cast<unsigned long long>(st.calls),
-                     static_cast<unsigned long long>(st.dispatches),
-                     st.total_ms,
-                     st.wait_ms,
-                     st.prep_ms,
-                     gflops);
-    }
-    impl_->engine->reset_stats();
+    impl_->runner.flush_profile();
 }
 
 }  // namespace flm::d3_aie2

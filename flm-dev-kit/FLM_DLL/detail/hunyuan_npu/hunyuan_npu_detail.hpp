@@ -162,7 +162,8 @@ struct hunyuan_npu::Impl{
     std::unique_ptr<aie2_state> aie2;
     bool _aie2_try_init(npu_xclbin_manager* npu_instance);
     void _aie2_load_weights(Q4NX& q4nx);
-    void _aie2_linear_q4k(bf16* y, const bf16* x_in, const uint8_t* blocks, int K, int N, int L);
+    void _aie2_linear_q4k(bf16* y, const bf16* x_in, const uint8_t* blocks,
+                          const void* bo_ptr, uint64_t bo_off, int K, int N, int L);
     buffer<bf16> _aie2_run_tokens(const int* ids, int L, bool need_logits);
     buffer<bf16> _aie2_forward(int ids, bool need_logits);
     buffer<bf16> _aie2_prefill(std::vector<int>& ids);

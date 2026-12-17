@@ -12,6 +12,8 @@
 #if !defined(FLM_GEMMA4_12B_AIE2_HELPERS_ONLY)
 #include <memory>
 #include <string>
+#include <tuple>
+#include <vector>
 
 class npu_xclbin_manager;
 #endif
@@ -184,6 +186,25 @@ public:
     Aie2Bridge& operator=(const Aie2Bridge&) = delete;
 
     bool ready() const;
+
+    /// \brief Bit-exact lossless repack of layer `layer_idx`'s Q4_0 (`16x256` 2304 B `vblocks=2`)
+    ///        projections `(src_offset, K, N)` into one persistent `Q4MvWeightBo` (`5120 B` Q4_0 `vblocks=2`)
+    ///        for 4-col 14-core NPU1 decode and 16-core GemmEngine prefill. Returns true when every
+    ///        supplied projection packed cleanly so the caller can release `proj_weights[layer_idx]`.
+    bool register_layer_q40(int layer_idx,
+                            const uint8_t* proj_weights_base,
+                            const std::vector<std::tuple<size_t, int, int>>& projs);
+
+    /// \brief Layer-aware Q4_0 linear projection using persistent `Q4MvWeightBo` when registered,
+    ///        falling back to `q40_gemm(..., fallback_base + w_offset, ...)` otherwise.
+    void q40_gemm_layer(int layer_idx,
+                        size_t w_offset,
+                        void* y_bf16,
+                        const uint8_t* fallback_base,
+                        const void* x_bf16,
+                        int M,
+                        int K,
+                        int N);
 
     /// \brief y[M, N] = x[M, K] * W_q40[N, K]^T. Uses 16-core AIE2 NPU for M >= prefill_min,
     ///        and fused AVX-512 Q4_0 matvec/small-M host path otherwise.

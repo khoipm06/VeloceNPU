@@ -215,6 +215,12 @@ public:
                                                   const std::string& exec_path);
     ~Aie2Bridge();
 
+    /// \brief Repack layer `layer_idx`'s Q4_K (`vblocks=2, streams=1`) projections into a single
+    ///        persistent `Q4MvWeightBo` (`5120 B` Q4_1 `vblocks=2`) for 4-col 14-core NPU1 decode
+    ///        and 16-core GemmEngine prefill. Returns true when all projections in the layer were
+    ///        packed cleanly so the caller can release the original `proj_weights[layer_idx]`.
+    bool prepare_layer_q4mv(int layer_idx, bool is_attn, const LayerConfig& cfg, const uint8_t* proj_weights);
+
     void forward_layers(const LayerConfig& cfg,
                         const std::vector<LayerBuffers>& layers,
                         uint16_t* residual,

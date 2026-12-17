@@ -132,10 +132,48 @@ private:
 namespace flm::minicpm_ocr_aie2 {
 
 struct Aie2Bridge::State {
-    std::unique_ptr<flm::aie2::GemmEngine> gemm;
+    struct CachedQ4Mv {
+        flm::aie2::Q4MvWeightBo bo;
+        int K = 0;
+        int N = 0;
+        bool valid = false;
+    };
+    static constexpr size_t kMaxCacheBytes = 1536ull * 1024ull * 1024ull;
+
+    // runner MUST precede q4mv_cache so Q4MvWeightBo handles destroy before XRT hw_context.
+    mutable flm::q4nx::Aie2LinearRunner runner;
+    mutable std::unordered_map<const uint8_t*, CachedQ4Mv> q4mv_cache;
+    mutable size_t q4mv_cache_bytes = 0;
     int prefill_min = 16;
     int vision_min = 16;
     bool profile = false;
+
+    const CachedQ4Mv* get_or_repack_q4k(const uint8_t* w, int K, int N, int vblocks, int streams) const {
+        if (!w || !runner.decode_ready() || !flm::aie2::q4mv_supports_shape(N, K)) {
+            return nullptr;
+        }
+        auto it = q4mv_cache.find(w);
+        if (it != q4mv_cache.end()) {
+            return (it->second.valid && it->second.K == K && it->second.N == N) ? &it->second : nullptr;
+        }
+        const uint64_t bytes = flm::aie2::q4mv_weight_bytes(N, K);
+        if (bytes == 0 || q4mv_cache_bytes + bytes > kMaxCacheBytes) {
+            return nullptr;
+        }
+        CachedQ4Mv entry;
+        entry.bo = runner.alloc_weight_bo(static_cast<size_t>(bytes));
+        if (!entry.bo.valid() ||
+            !flm::aie2::repack_q4k_4736_to_q4mv_5120(entry.bo.ptr, w, N, K, vblocks, streams)) {
+            return nullptr;
+        }
+        entry.bo.sync_to_device();
+        entry.K = K;
+        entry.N = N;
+        entry.valid = true;
+        q4mv_cache_bytes += static_cast<size_t>(bytes);
+        auto [ins, ok] = q4mv_cache.emplace(w, std::move(entry));
+        return ok ? &ins->second : nullptr;
+    }
 };
 
 Aie2Bridge::~Aie2Bridge() = default;
@@ -151,30 +189,14 @@ std::unique_ptr<Aie2Bridge> Aie2Bridge::try_create(npu_xclbin_manager* npu_insta
     if (const char* e = std::getenv("FLM_AIE2_PROFILE")) s.profile = (std::atoi(e) != 0);
     s.prefill_min = parse_env_int("FLM_AIE2_MINICPM_OCR_PREFILL_MIN", 16, 1, 4096);
     s.vision_min = parse_env_int("FLM_AIE2_MINICPM_OCR_VISION_MIN", 16, 1, 4096);
-    const int max_overlays = parse_env_int("FLM_AIE2_MINICPM_OCR_MAX_OVERLAYS", 4, 1, 4);
 
-    const bool host_only = [] {
-        const char* e = std::getenv("FLM_AIE2_PREFILL");
-        return e && std::strcmp(e, "host") == 0;
-    }();
-    if (!host_only) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        if (eng->init(npu_instance->get_device(), overlay_dir, s.profile,
-                      /*max_k=*/0, /*max_n=*/0, max_overlays, /*prefer_large_first=*/true)) {
-            s.gemm = std::move(eng);
-            header_print("FLM", "minicpm_ocr_npu: AIE2 16-core BF16->FP32 GEMM (" << s.gemm->overlay_count()
-                         << " overlays, prefill_min=" << s.prefill_min
-                         << ", vision_min=" << s.vision_min << ")");
-        } else {
-            header_print("FLM", "minicpm_ocr_npu: AIE2 overlays unavailable in " << overlay_dir << ", using AVX-512 host");
-        }
-    }
+    (void)s.runner.init(npu_instance, exec_path, "minicpm_ocr_npu",
+                        s.prefill_min, /*max_k=*/0, /*max_n=*/0, nullptr, /*enable_decode_npu=*/true);
     return bridge;
 }
 
 std::unique_ptr<mco::vision::op_factory> Aie2Bridge::make_vision_op_factory() const {
-    flm::aie2::GemmEngine* eng = (st_ && st_->gemm) ? st_->gemm.get() : nullptr;
+    flm::aie2::GemmEngine* eng = st_ ? st_->runner.gemm_engine() : nullptr;
     const int vmin = st_ ? st_->vision_min : 16;
     return std::make_unique<aie2_vision_op_factory>(eng, vmin);
 }
@@ -190,34 +212,29 @@ bool Aie2Bridge::dequant_mm(uint16_t* y,
                             bool is_q80,
                             int vblocks,
                             int streams) const {
-    if (!st_ || !st_->gemm || !st_->gemm->ready()) return false;
-    if (L < st_->prefill_min || K <= 0 || N <= 0) return false;
+    if (!st_ || K <= 0 || N <= 0) return false;
+    if (!is_q80 && L == 1) {
+        if (const auto* cached = st_->get_or_repack_q4k(w, K, N, vblocks, streams)) {
+            flm::q4nx::qmat qm{cached->bo.ptr, N, K, /*is_signed=*/false, /*vblocks=*/2, 0, 0};
+            st_->runner.linear_bo(y, ldy, qm, cached->bo, 0, x, ldx, 1, "minicpm_ocr_q41");
+            return true;
+        }
+        return false;
+    }
+    flm::aie2::GemmEngine* gemm = st_->runner.gemm_engine();
+    if (!gemm || !gemm->ready() || L < st_->prefill_min) return false;
 
     const flm::aie2::TileBFillerStrided filler =
         [w, K, is_q80, vblocks, streams](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
             dequant_layout_submatrix_bf16(
                 w, K, is_q80, vblocks, streams, dst, dst_stride, n0, k0, n_valid, k_valid);
         };
-    return st_->gemm->gemm_bf16_tiled(L, K, N, x, ldx, y, ldy, filler);
+    return gemm->gemm_bf16_tiled(L, K, N, x, ldx, y, ldy, filler);
 }
 
 void Aie2Bridge::flush_profile() const {
-    if (!st_ || !st_->profile || !st_->gemm) return;
-    const auto st = st_->gemm->stats_snapshot();
-    if (st.calls > 0) {
-        const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
-        std::fprintf(stderr,
-                     "[minicpm-ocr-aie2-profile] npu_calls=%llu dispatches=%llu npu_ms=%.1f "
-                     "(wait=%.1f prep=%.1f) effective_gflops=%.1f\n",
-                     static_cast<unsigned long long>(st.calls),
-                     static_cast<unsigned long long>(st.dispatches),
-                     st.total_ms,
-                     st.wait_ms,
-                     st.prep_ms,
-                     gflops);
-        std::fflush(stderr);
-        st_->gemm->reset_stats();
-    }
+    if (!st_) return;
+    st_->runner.flush_profile();
 }
 
 void Aie2Bridge::register_engine(const void* engine) const {
