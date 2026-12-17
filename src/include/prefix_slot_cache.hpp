@@ -56,6 +56,59 @@ std::vector<uint64_t> prefix_image_hashes(const Payload& payload, size_t patch, 
     return hashes;
 }
 
+/// \brief compute one 64-bit content hash per contiguous run of `image_token_id` or `audio_token_id` in `tokens`
+/// \note `media` must be sorted by `begin`. When consecutive items of the same kind share a single contiguous run
+///       (e.g., unbracketed adjacent audio clips), every item in that run is folded into the run's hash so changing
+///       any item or shifting the boundary between items invalidates the slot.
+template <class MediaSpan>
+std::vector<uint64_t> prefix_media_run_hashes(const std::vector<int>& tokens,
+                                              const std::vector<MediaSpan>& media,
+                                              int image_token_id,
+                                              int audio_token_id) {
+    std::vector<uint64_t> hashes;
+    if (image_token_id < 0 && audio_token_id < 0) return hashes;
+    size_t media_idx = 0;
+    const size_t n = tokens.size();
+    for (size_t i = 0; i < n;) {
+        const int tok = tokens[i];
+        const bool is_media = (image_token_id >= 0 && tok == image_token_id) ||
+                              (audio_token_id >= 0 && tok == audio_token_id);
+        if (!is_media) {
+            ++i;
+            continue;
+        }
+        const size_t run_begin = i;
+        while (i < n && tokens[i] == tok) ++i;
+        const size_t run_end = i;
+
+        while (media_idx < media.size() && media[media_idx].end <= run_begin) {
+            ++media_idx;
+        }
+        uint64_t h = 0xcbf29ce484222325ull;
+        const uint64_t run_meta[2] = {
+            static_cast<uint64_t>(static_cast<uint32_t>(tok)),
+            static_cast<uint64_t>(run_end - run_begin),
+        };
+        h = prefix_hash_bytes(run_meta, sizeof(run_meta), h);
+        size_t count = 0;
+        while (media_idx < media.size() && media[media_idx].begin < run_end) {
+            const auto& m = media[media_idx];
+            const uint64_t span_meta[3] = {
+                static_cast<uint64_t>(static_cast<uint32_t>(m.kind)),
+                static_cast<uint64_t>(m.end - m.begin),
+                m.hash,
+            };
+            h = prefix_hash_bytes(span_meta, sizeof(span_meta), h);
+            ++count;
+            ++media_idx;
+        }
+        const uint64_t count_u64 = static_cast<uint64_t>(count);
+        h = prefix_hash_bytes(&count_u64, sizeof(count_u64), h);
+        hashes.push_back(h != 0 ? h : 1ull);
+    }
+    return hashes;
+}
+
 /// \brief what the prefix cache did for one request: logged, and reported to the client in `usage.flm_prefix_cache`
 struct prefix_cache_report_t {
     bool valid = false;           ///< the model has a slot cache and this request went through it
@@ -85,8 +138,10 @@ public:
     /// \brief most snapshots --prefix-slots may ask for
     static constexpr int kMaxSlots = 32;
 
-    /// \brief the placeholder token id of images; slots count the image runs they contain
+    /// \brief the placeholder token id of images; slots count the media runs they contain
     int image_token_id = -1;
+    /// \brief optional placeholder token id of audio clips; when set, slots count both image and audio runs in order
+    int audio_token_id = -1;
     /// \brief a shared head shorter than this is not worth a slot: re-processing it is cheap
     size_t min_boundary = 512;
     /// \brief the shared heads (boundary, history) start a multiple of this many tokens in: set by a model whose prefill

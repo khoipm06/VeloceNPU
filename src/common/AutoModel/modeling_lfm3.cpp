@@ -47,15 +47,17 @@ std::string read_token_string(const nlohmann::json& val) {
 }
 
 uint64_t hash_vision_image(const flm::lfm3::VisionImageInput& img) {
-    return flm::lfm3::lfm3_media_content_hash(
+    const uint64_t h = flm::lfm3::lfm3_media_content_hash(
         0xcbf29ce484222325ull, img.grid_h, img.grid_w,
         img.patches.data(), img.patches.size() * sizeof(uint16_t));
+    return h != 0 ? h : 1ull; // 0 means "not hashed" in prompt_reuse
 }
 
 uint64_t hash_audio_clip(const flm::lfm3::AudioClipInput& clip) {
-    return flm::lfm3::lfm3_media_content_hash(
+    const uint64_t h = flm::lfm3::lfm3_media_content_hash(
         0x84222325cbf29ce4ull, clip.num_mel_bins, clip.num_frames,
         clip.mel_features.data(), clip.mel_features.size() * sizeof(float));
+    return h != 0 ? h : 1ull; // 0 means "not hashed" in prompt_reuse
 }
 
 }  // namespace
@@ -203,7 +205,9 @@ void LFM3::load_model(std::string model_path, json model_info, int default_conte
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
     }
-    _prefix_attach(lm_engine, lfm3_npu_state_api(lm_engine), this->has_vision_encoder ? this->image_token_id : -1);
+    _prefix_attach(lm_engine, lfm3_npu_state_api(lm_engine),
+                   this->has_vision_encoder ? this->image_token_id : -1,
+                   this->has_audio_encoder ? this->audio_token_id : -1);
 }
 
 void LFM3::setup_tokenizer(std::string model_path) {
@@ -479,8 +483,25 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
         return a.begin < b.begin;
     });
 
-    this->_prefix_legacy_path();
+    const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), 0);
+    size_t match_len = 0;
+    std::vector<int> full_tokens;
+    std::vector<uint64_t> media_hashes;
+    if (slot_mode) {
+        full_tokens = tokens;
+        media_hashes = prefix_media_run_hashes(
+            tokens, media,
+            this->has_vision_encoder ? this->image_token_id : -1,
+            this->has_audio_encoder ? this->audio_token_id : -1);
+        match_len = this->_prefix_resume(this->prefix_cache_, full_tokens, media_hashes);
+    } else {
+        this->_prefix_legacy_path();
+    }
+
     const prompt_reuse_t plan = this->_plan_reuse(tokens, media);
+    if (plan.clear) {
+        match_len = 0;
+    }
     const size_t drop_imgs = plan.skipped_media[prompt_media_t::kImage];
     if (drop_imgs > 0) {
         const size_t n_drop = std::min(drop_imgs, payload.images.size());
@@ -494,6 +515,12 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
 
     const bool has_remaining = !payload.images.empty() || !payload.audios.empty();
     const int first_len_run = has_remaining ? static_cast<int>(plan.media_end) : 0;
+    if (slot_mode) {
+        return this->_prefix_insert(this->prefix_cache_, meta_info, tokens, full_tokens, media_hashes, match_len,
+                                    "<|im_start|>user",
+                                    has_remaining ? static_cast<void*>(&payload) : nullptr,
+                                    first_len_run, is_cancelled, input.requested_max_new_tokens);
+    }
     return this->_shared_insert(meta_info, tokens, is_cancelled,
                                 has_remaining ? static_cast<void*>(&payload) : nullptr,
                                 first_len_run, input.requested_max_new_tokens);

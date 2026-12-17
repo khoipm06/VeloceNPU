@@ -73,10 +73,13 @@ size_t PrefixSlotCache::slot_limit() const {
 }
 
 size_t PrefixSlotCache::count_image_runs(const std::vector<int>& tokens, size_t len) const {
-    if (image_token_id < 0) return 0;
+    if (image_token_id < 0 && audio_token_id < 0) return 0;
     size_t runs = 0;
     for (size_t i = 0; i < len; i++) {
-        if (tokens[i] == image_token_id && (i == 0 || tokens[i - 1] != image_token_id)) {
+        const int tok = tokens[i];
+        const bool is_media = (image_token_id >= 0 && tok == image_token_id) ||
+                              (audio_token_id >= 0 && tok == audio_token_id);
+        if (is_media && (i == 0 || tokens[i - 1] != tok)) {
             runs++;
         }
     }
@@ -210,7 +213,7 @@ PrefixSlotCache::resume_t PrefixSlotCache::resume(const std::vector<int>& full_t
     }
     if (best < 0) {
         if (slots_table_.empty()) result.miss_reason = "no snapshots saved yet";
-        else if (images_differ) result.miss_reason = "the images differ from the matching snapshot";
+        else if (images_differ) result.miss_reason = audio_token_id >= 0 ? "the media differs from the matching snapshot" : "the images differ from the matching snapshot";
         else if (head_missing) result.miss_reason = "the snapshot's head rows are not available";
         else if (same_prompt) result.miss_reason = "the prompt is not longer than a saved one";
         else result.miss_reason = "no snapshot is a prefix of the prompt (longest common prefix " + std::to_string(best_lcp) + " tokens)";
@@ -266,7 +269,7 @@ void PrefixSlotCache::save(const std::vector<int>& tokens, const std::vector<uin
         // picture's rows under their own: they go too.
         boundary = boundary || slot.boundary;
         const bool parent = slot.kv_from() == 0;
-        header_print("FLM", "Prefix cache: dropping slot " << slot.id << ", the same tokens with other pictures (" << tokens.size() << " tokens)");
+        header_print("FLM", "Prefix cache: dropping slot " << slot.id << ", the same tokens with other " << (audio_token_id >= 0 ? "media" : "pictures") << " (" << tokens.size() << " tokens)");
         report_.dropped++;
         slots_table_.erase(slots_table_.begin() + static_cast<std::ptrdiff_t>(i));
         for (size_t j = 0; parent && j < slots_table_.size();) {

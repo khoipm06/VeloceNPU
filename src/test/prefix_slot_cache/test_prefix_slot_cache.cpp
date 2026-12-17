@@ -637,6 +637,107 @@ void test_report() {
     rep = cache.report();
     CHECK(rep.dropped >= 1 && rep.saved.size() == 2 && rep.saved[0].slot == 3 && rep.saved[1].slot == 4);
 }
+
+void test_audio_and_omni_media_runs() {
+    std::printf("snapshots with audio and mixed image+audio runs hash every item including merged runs\n");
+    struct span_t { int kind; size_t begin; size_t end; uint64_t hash; };
+
+    // 1. Audio-only model (image_token_id = -1, audio_token_id = 100)
+    {
+        fake_engine e;
+        PrefixSlotCache cache = make(e);
+        cache.image_token_id = -1;
+        cache.audio_token_id = 100;
+        const auto prompt = cat(cat(seq(1, 20), std::vector<int>(16, 100)), seq(200, 20));
+        const std::vector<span_t> m_a{{1, 20, 36, 0xAAAAull}};
+        const std::vector<span_t> m_b{{1, 20, 36, 0xBBBBull}};
+        const auto h_a = prefix_media_run_hashes(prompt, m_a, -1, 100);
+        const auto h_b = prefix_media_run_hashes(prompt, m_b, -1, 100);
+        CHECK(h_a.size() == 1 && h_b.size() == 1 && h_a[0] != h_b[0]);
+
+        e.length = static_cast<int>(prompt.size());
+        cache.set_live(prompt);
+        cache.save(prompt, h_a, false, 0);
+        const auto next = cat(prompt, seq(500, 10));
+        cache.begin_report();
+        std::vector<int> matched;
+        const auto miss = cache.resume(next, h_b, matched);
+        CHECK(!miss.resumed && miss.miss_reason == "the media differs from the matching snapshot");
+        CHECK(resume(cache, next, h_a) == prompt.size());
+
+        // A head containing an audio run is never split by end_kv_from
+        const auto head_aud = cat(cat(seq(1, 550), std::vector<int>(16, 100)), seq(600, 40));
+        const auto full_aud = cat(head_aud, seq(900, 100));
+        const auto hh = prefix_media_run_hashes(full_aud, std::vector<span_t>{{1, 550, 566, 0xCAFEull}}, -1, 100);
+        e.length = static_cast<int>(head_aud.size());
+        cache.set_live(head_aud);
+        cache.save(head_aud, hh, true, 0);
+        PrefixSlotCache::heads_t hds;
+        hds.boundary = head_aud.size();
+        CHECK(cache.end_kv_from(full_aud, hds) == 0);
+    }
+
+    // 2. Omni (image_token_id = 99, audio_token_id = 100) including adjacent image+audio and Turn 2 new media
+    {
+        fake_engine e;
+        PrefixSlotCache cache = make(e);
+        cache.image_token_id = 99;
+        cache.audio_token_id = 100;
+        // Adjacent image run directly followed by audio run (no separator) -> 2 distinct runs
+        auto turn1 = cat(seq(1, 20), std::vector<int>(12, 99));
+        turn1 = cat(turn1, std::vector<int>(10, 100));
+        turn1 = cat(turn1, seq(200, 20));
+        const std::vector<span_t> m_ab{{0, 20, 32, 0x1111ull}, {1, 32, 42, 0x2222ull}};
+        const std::vector<span_t> m_ac{{0, 20, 32, 0x1111ull}, {1, 32, 42, 0x3333ull}};
+        const std::vector<span_t> m_db{{0, 20, 32, 0x4444ull}, {1, 32, 42, 0x2222ull}};
+        const auto h_ab = prefix_media_run_hashes(turn1, m_ab, 99, 100);
+        const auto h_ac = prefix_media_run_hashes(turn1, m_ac, 99, 100);
+        const auto h_db = prefix_media_run_hashes(turn1, m_db, 99, 100);
+        CHECK(h_ab.size() == 2 && h_ac.size() == 2 && h_db.size() == 2);
+        CHECK(h_ab[0] == h_ac[0] && h_ab[1] != h_ac[1]);
+        CHECK(h_ab[0] != h_db[0] && h_ab[1] == h_db[1]);
+
+        e.length = static_cast<int>(turn1.size());
+        cache.set_live(turn1);
+        cache.save(turn1, h_ab, false, 0);
+
+        // Turn 2 adds a follow-up text + a new audio clip -> still resumes Turn 1 slot
+        auto turn2 = cat(cat(turn1, seq(500, 15)), std::vector<int>(8, 100));
+        turn2 = cat(turn2, seq(600, 10));
+        const size_t aud2_begin = turn1.size() + 15;
+        const std::vector<span_t> m_t2_ok{{0, 20, 32, 0x1111ull}, {1, 32, 42, 0x2222ull}, {1, aud2_begin, aud2_begin + 8, 0x5555ull}};
+        const std::vector<span_t> m_t2_bad_aud{{0, 20, 32, 0x1111ull}, {1, 32, 42, 0x3333ull}, {1, aud2_begin, aud2_begin + 8, 0x5555ull}};
+        const std::vector<span_t> m_t2_bad_img{{0, 20, 32, 0x4444ull}, {1, 32, 42, 0x2222ull}, {1, aud2_begin, aud2_begin + 8, 0x5555ull}};
+        CHECK(resume(cache, turn2, prefix_media_run_hashes(turn2, m_t2_bad_aud, 99, 100)) == 0);
+        CHECK(resume(cache, turn2, prefix_media_run_hashes(turn2, m_t2_bad_img, 99, 100)) == 0);
+        CHECK(resume(cache, turn2, prefix_media_run_hashes(turn2, m_t2_ok, 99, 100)) == turn1.size());
+    }
+
+    // 3. Two unbracketed adjacent audio clips merged into 1 contiguous run (LFM3-Audio-2B pattern)
+    {
+        fake_engine e;
+        PrefixSlotCache cache = make(e);
+        cache.image_token_id = -1;
+        cache.audio_token_id = 100;
+        const auto prompt = cat(cat(seq(1, 10), std::vector<int>(16, 100)), seq(100, 10));
+        const std::vector<span_t> m_ab{{1, 10, 18, 0x1111ull}, {1, 18, 26, 0x2222ull}};
+        const std::vector<span_t> m_ac{{1, 10, 18, 0x1111ull}, {1, 18, 26, 0x3333ull}}; // second clip changed
+        const std::vector<span_t> m_shift{{1, 10, 17, 0x1111ull}, {1, 17, 26, 0x2222ull}}; // boundary shifted
+        const auto h_ab = prefix_media_run_hashes(prompt, m_ab, -1, 100);
+        const auto h_ac = prefix_media_run_hashes(prompt, m_ac, -1, 100);
+        const auto h_shift = prefix_media_run_hashes(prompt, m_shift, -1, 100);
+        CHECK(h_ab.size() == 1 && h_ac.size() == 1 && h_shift.size() == 1);
+        CHECK(h_ab[0] != h_ac[0] && h_ab[0] != h_shift[0]);
+
+        e.length = static_cast<int>(prompt.size());
+        cache.set_live(prompt);
+        cache.save(prompt, h_ab, false, 0);
+        const auto next = cat(prompt, seq(300, 10));
+        CHECK(resume(cache, next, h_ac) == 0);
+        CHECK(resume(cache, next, h_shift) == 0);
+        CHECK(resume(cache, next, h_ab) == prompt.size());
+    }
+}
 } // namespace
 
 int main() {
@@ -660,6 +761,7 @@ int main() {
     test_picture_replaced_keeps_others();
     test_restore_failure_and_off();
     test_report();
+    test_audio_and_omni_media_runs();
     if (failures > 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

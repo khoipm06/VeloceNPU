@@ -374,7 +374,7 @@ protected:
 	/// \param api the library's `<engine>_state_api(engine)`, nullptr if the engine cannot save its context
 	/// \param image_token_id placeholder id of images, -1 for a text-only model
 	/// \note FLM_DISABLE_PREFIX_SLOTS=1 keeps the cache off (single-checkpoint path), to get a reference to compare against
-	void _prefix_attach(void* engine, const flm_state_api* api, int image_token_id = -1);
+	void _prefix_attach(void* engine, const flm_state_api* api, int image_token_id = -1, int audio_token_id = -1);
 
 	/// \brief whether a text-only prompt of `n_tokens` tokens goes through the slots
 	/// \param trim how many generation-prompt tokens the model leaves out of the prefill (it decodes them itself)
