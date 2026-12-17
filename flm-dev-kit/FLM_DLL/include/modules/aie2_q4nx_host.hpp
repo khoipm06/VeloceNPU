@@ -3640,6 +3640,366 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
     }
 }
 
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+/// Grouped-Q shared-KV `L = 1` score computation for `NR` query heads (`1 <= NR <= 4`, `DH == 64` or `128`).
+/// Reads each strided `K[i]` row once across all `NR` query heads sharing the same KV head.
+template <int NR>
+FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void gqa_decode_scores_nq_bf16(float* const dst[NR],
+                                      const uint16_t* const qh[NR],
+                                      const uint16_t* k_base,
+                                      size_t k_stride,
+                                      int count,
+                                      uint32_t DH,
+                                      float scale,
+                                      float mx[NR]) {
+    static_assert(NR >= 1 && NR <= 4, "NR must be in [1, 4]");
+    for (int r = 0; r < NR; ++r) mx[r] = -3.4e38f;
+    if (count <= 0) return;
+    if (DH == 64) {
+        __m512bh q0[NR], q1[NR];
+        for (int r = 0; r < NR; ++r) {
+            q0[r] = loadu_bf16_512(qh[r] + 0);
+            q1[r] = loadu_bf16_512(qh[r] + 32);
+        }
+        for (int i = 0; i < count; ++i) {
+            if (i + 4 < count) {
+                _mm_prefetch(reinterpret_cast<const char*>(k_base + static_cast<size_t>(i + 4) * k_stride), _MM_HINT_T0);
+            }
+            const uint16_t* ki = k_base + static_cast<size_t>(i) * k_stride;
+            const __m512bh k0 = loadu_bf16_512(ki + 0);
+            const __m512bh k1 = loadu_bf16_512(ki + 32);
+            for (int r = 0; r < NR; ++r) {
+                __m512 a = _mm512_dpbf16_ps(_mm512_setzero_ps(), q0[r], k0);
+                a = _mm512_dpbf16_ps(a, q1[r], k1);
+                const float sc = _mm512_reduce_add_ps(a) * scale;
+                dst[r][i] = sc;
+                if (i == 0 || sc > mx[r]) mx[r] = sc;
+            }
+        }
+    } else if (DH == 128) {
+        __m512bh q0[NR], q1[NR], q2[NR], q3[NR];
+        for (int r = 0; r < NR; ++r) {
+            q0[r] = loadu_bf16_512(qh[r] + 0);
+            q1[r] = loadu_bf16_512(qh[r] + 32);
+            q2[r] = loadu_bf16_512(qh[r] + 64);
+            q3[r] = loadu_bf16_512(qh[r] + 96);
+        }
+        for (int i = 0; i < count; ++i) {
+            if (i + 4 < count) {
+                const char* pf = reinterpret_cast<const char*>(k_base + static_cast<size_t>(i + 4) * k_stride);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 128, _MM_HINT_T0);
+            }
+            const uint16_t* ki = k_base + static_cast<size_t>(i) * k_stride;
+            const __m512bh k0 = loadu_bf16_512(ki + 0);
+            const __m512bh k1 = loadu_bf16_512(ki + 32);
+            const __m512bh k2 = loadu_bf16_512(ki + 64);
+            const __m512bh k3 = loadu_bf16_512(ki + 96);
+            for (int r = 0; r < NR; ++r) {
+                __m512 a = _mm512_dpbf16_ps(_mm512_setzero_ps(), q0[r], k0);
+                a = _mm512_dpbf16_ps(a, q1[r], k1);
+                a = _mm512_dpbf16_ps(a, q2[r], k2);
+                a = _mm512_dpbf16_ps(a, q3[r], k3);
+                const float sc = _mm512_reduce_add_ps(a) * scale;
+                dst[r][i] = sc;
+                if (i == 0 || sc > mx[r]) mx[r] = sc;
+            }
+        }
+    }
+}
+
+/// Unnormalized exp(scores[i] - mx) in-place, returning the sum for online-softmax split-K merging.
+FLM_Q4NX_HIDDEN inline float gqa_exp_sum_inplace(float* scores, int count, float mx) {
+    if (count <= 0) return 0.0f;
+    float sum = 0.0f;
+    int i = 0;
+#if FLM_Q4NX_HAS_AVX512
+    const __m512 mx_v = _mm512_set1_ps(mx);
+    __m512 sum_v = _mm512_setzero_ps();
+    for (; i + 16 <= count; i += 16) {
+        __m512 e = exp_ps_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores + i), mx_v));
+        _mm512_storeu_ps(scores + i, e);
+        sum_v = _mm512_add_ps(sum_v, e);
+    }
+    sum = _mm512_reduce_add_ps(sum_v);
+#endif
+    for (; i < count; ++i) {
+        const float e = std::exp(scores[i] - mx);
+        scores[i] = e;
+        sum += e;
+    }
+    return sum;
+}
+
+/// Grouped-Q shared-KV `L = 1` P*V accumulation for `NR` query heads (`1 <= NR <= 4`, `DH == 64` or `128`).
+/// Blocks keys in L2-resident strips of 256 and reads each strided `V[i]` row once across all `NR` heads.
+template <int NR>
+FLM_Q4NX_HIDDEN inline void gqa_decode_v_accum_nq_f32(float* const acc[NR],
+                                                      const float* const probs[NR],
+                                                      const uint16_t* v_base,
+                                                      size_t v_stride,
+                                                      int count,
+                                                      uint32_t DH) {
+    static_assert(NR >= 1 && NR <= 4, "NR must be in [1, 4]");
+    if (count <= 0) return;
+    constexpr int kStrip = 256;
+    for (int i0 = 0; i0 < count; i0 += kStrip) {
+        const int i1 = (i0 + kStrip < count) ? (i0 + kStrip) : count;
+        for (uint32_t d_off = 0; d_off < DH; d_off += 64u) {
+            __m512 a0[NR], a1[NR], a2[NR], a3[NR];
+            for (int r = 0; r < NR; ++r) {
+                a0[r] = _mm512_loadu_ps(acc[r] + d_off + 0);
+                a1[r] = _mm512_loadu_ps(acc[r] + d_off + 16);
+                a2[r] = _mm512_loadu_ps(acc[r] + d_off + 32);
+                a3[r] = _mm512_loadu_ps(acc[r] + d_off + 48);
+            }
+            for (int i = i0; i < i1; ++i) {
+                if (i + 4 < i1) {
+                    _mm_prefetch(reinterpret_cast<const char*>(
+                        v_base + static_cast<size_t>(i + 4) * v_stride + d_off), _MM_HINT_T0);
+                }
+                float psum = 0.0f;
+                for (int r = 0; r < NR; ++r) psum += probs[r][i];
+                if (psum == 0.0f) continue;
+                const uint16_t* vi = v_base + static_cast<size_t>(i) * v_stride + d_off;
+                const __m512 v0 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vi + 0)));
+                const __m512 v1 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vi + 16)));
+                const __m512 v2 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vi + 32)));
+                const __m512 v3 = bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(vi + 48)));
+                for (int r = 0; r < NR; ++r) {
+                    const float p = probs[r][i];
+                    if (p == 0.0f) continue;
+                    const __m512 pv = _mm512_set1_ps(p);
+                    a0[r] = _mm512_fmadd_ps(pv, v0, a0[r]);
+                    a1[r] = _mm512_fmadd_ps(pv, v1, a1[r]);
+                    a2[r] = _mm512_fmadd_ps(pv, v2, a2[r]);
+                    a3[r] = _mm512_fmadd_ps(pv, v3, a3[r]);
+                }
+            }
+            for (int r = 0; r < NR; ++r) {
+                _mm512_storeu_ps(acc[r] + d_off + 0,  a0[r]);
+                _mm512_storeu_ps(acc[r] + d_off + 16, a1[r]);
+                _mm512_storeu_ps(acc[r] + d_off + 32, a2[r]);
+                _mm512_storeu_ps(acc[r] + d_off + 48, a3[r]);
+            }
+        }
+    }
+}
+
+/// Store one head output vector (optionally multiplied by per-head BF16 gate with LFM3 intermediate BF16 rounding).
+FLM_Q4NX_HIDDEN inline void gqa_store_maybe_gated_bf16(uint16_t* dst, const float* acc, uint32_t DH, const uint16_t* gate_ptr) {
+    if (!gate_ptr) {
+        gqa_store_bf16(dst, acc, DH);
+        return;
+    }
+    const float g = bf2f(*gate_ptr);
+    uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+    const __m512 gv = _mm512_set1_ps(g);
+    for (; d + 16u <= DH; d += 16u) {
+        const __m512 abf = bf16_to_f32_512(f2bf_512(_mm512_loadu_ps(acc + d)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + d), f2bf_512(_mm512_mul_ps(abf, gv)));
+    }
+#endif
+    for (; d < DH; ++d) {
+        dst[d] = f2bf(bf2f(f2bf(acc[d])) * g);
+    }
+}
+
+/// Grouped-Q shared-KV split-K `L = 1` decode attention over arbitrary strided KV heads (`DH == 64` or `128`).
+/// Cuts KV-cache memory traffic by up to `min(rep, 4)`x while keeping all `host_threads()` cores saturated via split-K.
+FLM_Q4NX_HIDDEN inline bool gqa_decode_grouped_strided_host(uint16_t* out,
+                                                            const uint16_t* q,
+                                                            const uint16_t* const* k_heads,
+                                                            const uint16_t* const* v_heads,
+                                                            size_t kv_stride,
+                                                            int count,
+                                                            uint32_t num_heads,
+                                                            uint32_t num_kv_heads,
+                                                            uint32_t DH,
+                                                            float scale,
+                                                            const uint16_t* gate = nullptr) {
+    if (!host_has_avx512_bf16() || !out || !q || !k_heads || !v_heads ||
+        count < 64 || (DH != 64u && DH != 128u) ||
+        num_kv_heads == 0u || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u) {
+        return false;
+    }
+    const uint32_t rep = num_heads / num_kv_heads;
+    if (rep < 2u) return false;
+
+    const int nthr = host_threads();
+    const int splits = (count >= 256 && static_cast<int>(num_kv_heads) < nthr)
+        ? std::min(4, (nthr + static_cast<int>(num_kv_heads) - 1) / static_cast<int>(num_kv_heads))
+        : 1;
+
+    auto run_group = [&](int nr, const uint16_t* q_grp, const uint16_t* k_ptr, const uint16_t* v_ptr,
+                         int len, float* s_buf, size_t s_stride, float* acc_out, size_t acc_stride,
+                         float* mx_out, float* sum_out, bool normalize_now) {
+        float* ds[4] = { s_buf, s_buf + s_stride, s_buf + 2 * s_stride, s_buf + 3 * s_stride };
+        const float* ps[4] = { ds[0], ds[1], ds[2], ds[3] };
+        const uint16_t* qs[4] = {
+            q_grp,
+            q_grp + (nr > 1 ? DH : 0),
+            q_grp + (nr > 2 ? 2u * DH : 0),
+            q_grp + (nr > 3 ? 3u * DH : 0)
+        };
+        float* ac[4] = {
+            acc_out,
+            acc_out + (nr > 1 ? acc_stride : 0),
+            acc_out + (nr > 2 ? 2u * acc_stride : 0),
+            acc_out + (nr > 3 ? 3u * acc_stride : 0)
+        };
+        float lmx[4] = { -3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f };
+        switch (nr) {
+            case 4: gqa_decode_scores_nq_bf16<4>(ds, qs, k_ptr, kv_stride, len, DH, scale, lmx); break;
+            case 3: gqa_decode_scores_nq_bf16<3>(ds, qs, k_ptr, kv_stride, len, DH, scale, lmx); break;
+            case 2: gqa_decode_scores_nq_bf16<2>(ds, qs, k_ptr, kv_stride, len, DH, scale, lmx); break;
+            default: gqa_decode_scores_nq_bf16<1>(ds, qs, k_ptr, kv_stride, len, DH, scale, lmx); break;
+        }
+        for (int r = 0; r < nr; ++r) {
+            std::fill_n(ac[r], DH, 0.0f);
+            if (normalize_now) {
+                gqa_softmax_inplace(ds[r], len, lmx[r]);
+            } else {
+                mx_out[r] = lmx[r];
+                sum_out[r] = gqa_exp_sum_inplace(ds[r], len, lmx[r]);
+            }
+        }
+        switch (nr) {
+            case 4: gqa_decode_v_accum_nq_f32<4>(ac, ps, v_ptr, kv_stride, len, DH); break;
+            case 3: gqa_decode_v_accum_nq_f32<3>(ac, ps, v_ptr, kv_stride, len, DH); break;
+            case 2: gqa_decode_v_accum_nq_f32<2>(ac, ps, v_ptr, kv_stride, len, DH); break;
+            default: gqa_decode_v_accum_nq_f32<1>(ac, ps, v_ptr, kv_stride, len, DH); break;
+        }
+    };
+
+    if (splits == 1) {
+        const bool use_omp = (static_cast<size_t>(num_heads) * static_cast<size_t>(count)) >= 1024u;
+        #pragma omp parallel if(use_omp) num_threads(nthr)
+        {
+            static thread_local std::vector<float> s_buf;
+            static thread_local std::vector<float> acc_buf;
+            const size_t s_stride = (static_cast<size_t>(count) + 15u) & ~size_t(15u);
+            if (s_buf.size() < 4u * s_stride) s_buf.resize(4u * s_stride);
+            if (acc_buf.size() < 4u * DH) acc_buf.resize(4u * DH);
+            #pragma omp for schedule(static)
+            for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+                const uint16_t* k_ptr = k_heads[kh];
+                const uint16_t* v_ptr = v_heads[kh];
+                for (uint32_t r0 = 0; r0 < rep; r0 += 4u) {
+                    const int nr = static_cast<int>(std::min<uint32_t>(4u, rep - r0));
+                    const uint32_t hd0 = kh * rep + r0;
+                    run_group(nr, q + static_cast<size_t>(hd0) * DH, k_ptr, v_ptr, count,
+                              s_buf.data(), s_stride, acc_buf.data(), DH, nullptr, nullptr, true);
+                    for (int r = 0; r < nr; ++r) {
+                        const uint32_t hd = hd0 + static_cast<uint32_t>(r);
+                        gqa_store_maybe_gated_bf16(out + static_cast<size_t>(hd) * DH,
+                                                   acc_buf.data() + static_cast<size_t>(r) * DH,
+                                                   DH, gate ? (gate + hd) : nullptr);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Split-K path: `num_kv_heads * splits` parallel tasks across `nthr` cores, followed by exact FP32 LSE merge.
+    const size_t total_slots = static_cast<size_t>(num_heads) * static_cast<size_t>(splits);
+    static thread_local std::vector<float> split_mx;
+    static thread_local std::vector<float> split_sum;
+    static thread_local std::vector<float> split_acc;
+    if (split_mx.size() < total_slots) split_mx.resize(total_slots);
+    if (split_sum.size() < total_slots) split_sum.resize(total_slots);
+    if (split_acc.size() < total_slots * DH) split_acc.resize(total_slots * DH);
+    float* const smx_ptr = split_mx.data();
+    float* const ssum_ptr = split_sum.data();
+    float* const sacc_ptr = split_acc.data();
+    const int max_len = (count + splits - 1) / splits;
+    const size_t s_stride = (static_cast<size_t>(max_len) + 15u) & ~size_t(15u);
+    const int n_tasks = static_cast<int>(num_kv_heads) * splits;
+
+    #pragma omp parallel num_threads(nthr)
+    {
+        static thread_local std::vector<float> s_buf;
+        static thread_local std::vector<float> acc_tmp;
+        if (s_buf.size() < 4u * s_stride) s_buf.resize(4u * s_stride);
+        if (acc_tmp.size() < 4u * DH) acc_tmp.resize(4u * DH);
+        #pragma omp for schedule(static)
+        for (int task = 0; task < n_tasks; ++task) {
+            const uint32_t kh = static_cast<uint32_t>(task / splits);
+            const int s = task % splits;
+            const int j0 = (count * s) / splits;
+            const int j1 = (count * (s + 1)) / splits;
+            const int len = j1 - j0;
+            if (len <= 0) {
+                for (uint32_t r = 0; r < rep; ++r) {
+                    const size_t slot = static_cast<size_t>(kh * rep + r) * static_cast<size_t>(splits) + static_cast<size_t>(s);
+                    smx_ptr[slot] = -3.4e38f;
+                    ssum_ptr[slot] = 0.0f;
+                    std::fill_n(sacc_ptr + slot * DH, DH, 0.0f);
+                }
+                continue;
+            }
+            const uint16_t* k_ptr = k_heads[kh] + static_cast<size_t>(j0) * kv_stride;
+            const uint16_t* v_ptr = v_heads[kh] + static_cast<size_t>(j0) * kv_stride;
+            for (uint32_t r0 = 0; r0 < rep; r0 += 4u) {
+                const int nr = static_cast<int>(std::min<uint32_t>(4u, rep - r0));
+                const uint32_t hd0 = kh * rep + r0;
+                float lmx[4], lsum[4];
+                run_group(nr, q + static_cast<size_t>(hd0) * DH, k_ptr, v_ptr, len,
+                          s_buf.data(), s_stride, acc_tmp.data(), DH, lmx, lsum, false);
+                for (int r = 0; r < nr; ++r) {
+                    const size_t slot = static_cast<size_t>(hd0 + static_cast<uint32_t>(r)) * static_cast<size_t>(splits) + static_cast<size_t>(s);
+                    smx_ptr[slot] = lmx[r];
+                    ssum_ptr[slot] = lsum[r];
+                    std::memcpy(sacc_ptr + slot * DH, acc_tmp.data() + static_cast<size_t>(r) * DH, DH * sizeof(float));
+                }
+            }
+        }
+    }
+
+    float merged[128];
+    for (uint32_t hd = 0; hd < num_heads; ++hd) {
+        const size_t base = static_cast<size_t>(hd) * static_cast<size_t>(splits);
+        float g_mx = -3.4e38f;
+        for (int s = 0; s < splits; ++s) {
+            if (ssum_ptr[base + static_cast<size_t>(s)] > 0.0f && smx_ptr[base + static_cast<size_t>(s)] > g_mx) {
+                g_mx = smx_ptr[base + static_cast<size_t>(s)];
+            }
+        }
+        float g_sum = 0.0f;
+        std::fill_n(merged, DH, 0.0f);
+        for (int s = 0; s < splits; ++s) {
+            const size_t slot = base + static_cast<size_t>(s);
+            if (ssum_ptr[slot] <= 0.0f) continue;
+            const float w = std::exp(smx_ptr[slot] - g_mx);
+            g_sum += ssum_ptr[slot] * w;
+            const float* sa = sacc_ptr + slot * DH;
+            uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+            const __m512 wv = _mm512_set1_ps(w);
+            for (; d + 16u <= DH; d += 16u) {
+                _mm512_storeu_ps(merged + d, _mm512_fmadd_ps(wv, _mm512_loadu_ps(sa + d), _mm512_loadu_ps(merged + d)));
+            }
+#endif
+            for (; d < DH; ++d) merged[d] += sa[d] * w;
+        }
+        const float inv = g_sum > 0.0f ? (1.0f / g_sum) : 0.0f;
+        uint32_t d = 0;
+#if FLM_Q4NX_HAS_AVX512
+        const __m512 iv = _mm512_set1_ps(inv);
+        for (; d + 16u <= DH; d += 16u) {
+            _mm512_storeu_ps(merged + d, _mm512_mul_ps(_mm512_loadu_ps(merged + d), iv));
+        }
+#endif
+        for (; d < DH; ++d) merged[d] *= inv;
+        gqa_store_maybe_gated_bf16(out + static_cast<size_t>(hd) * DH, merged, DH, gate ? (gate + hd) : nullptr);
+    }
+    return true;
+}
+#endif
+
 /// Striped 4-band KV cache element index matching upstream [K03 | K47 | V03 | V47] layout.
 inline size_t striped_kv_index(bool is_v,
                                uint32_t kh,
@@ -3688,67 +4048,166 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
     const size_t score_cap = static_cast<size_t>(static_cast<int64_t>(pos0) + static_cast<int64_t>(n));
 #if FLM_Q4NX_HAS_RUNTIME_BF16
+    if (n == 1 && score_cap >= 64u && num_kv_heads <= 64u && host_has_avx512_bf16() && (DH == 64u || DH == 128u)) {
+        const uint16_t* k_heads[64];
+        const uint16_t* v_heads[64];
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            k_heads[kh] = kv + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+            v_heads[kh] = kv + striped_kv_index(true, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+        }
+        if (gqa_decode_grouped_strided_host(out, q, k_heads, v_heads, kv_stride,
+                                            static_cast<int>(score_cap), num_heads, num_kv_heads, DH, scale)) {
+            return;
+        }
+    }
     if (host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256) &&
-        n >= 16 && score_cap <= 4096 && static_cast<int>(num_kv_heads) >= host_threads()) {
+        n >= 16 && score_cap <= 8192) {
         const int total_keys = static_cast<int>(score_cap);
         const size_t n_pairs = static_cast<size_t>((total_keys + 1) / 2);
-        #pragma omp parallel num_threads(host_threads())
-        {
-            static thread_local std::vector<uint16_t> k_pack, v_pair, p0_bf, p1_bf;
-            static thread_local std::vector<float> s0, s1, acc0, acc1;
-            if (k_pack.size() < score_cap * DH) k_pack.resize(score_cap * DH);
-            if (v_pair.size() < n_pairs * 2u * DH) v_pair.resize(n_pairs * 2u * DH);
-            if (p0_bf.size() < score_cap + 2) p0_bf.resize(score_cap + 2);
-            if (p1_bf.size() < score_cap + 2) p1_bf.resize(score_cap + 2);
-            if (s0.size() < score_cap) s0.resize(score_cap);
-            if (s1.size() < score_cap) s1.resize(score_cap);
-            if (acc0.size() < DH) acc0.resize(DH);
-            if (acc1.size() < DH) acc1.resize(DH);
+        const int nthr = host_threads();
+        if (static_cast<int>(num_kv_heads) >= nthr) {
+            #pragma omp parallel num_threads(nthr)
+            {
+                static thread_local std::vector<uint16_t> k_pack, v_pair, p0_bf, p1_bf;
+                static thread_local std::vector<float> s0, s1, acc0, acc1;
+                if (k_pack.size() < score_cap * DH) k_pack.resize(score_cap * DH);
+                if (v_pair.size() < n_pairs * 2u * DH) v_pair.resize(n_pairs * 2u * DH);
+                if (p0_bf.size() < score_cap + 2) p0_bf.resize(score_cap + 2);
+                if (p1_bf.size() < score_cap + 2) p1_bf.resize(score_cap + 2);
+                if (s0.size() < score_cap) s0.resize(score_cap);
+                if (s1.size() < score_cap) s1.resize(score_cap);
+                if (acc0.size() < DH) acc0.resize(DH);
+                if (acc1.size() < DH) acc1.resize(DH);
 
-            #pragma omp for schedule(dynamic, 1)
-            for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
-                const uint16_t* k_base = kv + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
-                const uint16_t* v_base = kv + striped_kv_index(true, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
-                for (int j = 0; j < total_keys; ++j) {
-                    std::memcpy(k_pack.data() + static_cast<size_t>(j) * DH,
-                                k_base + static_cast<size_t>(j) * kv_stride, DH * sizeof(uint16_t));
-                }
-                gqa_pack_v_pair_bf16(v_pair.data(), v_base, kv_stride, total_keys, DH);
+                #pragma omp for schedule(dynamic, 1)
+                for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+                    const uint16_t* k_base = kv + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+                    const uint16_t* v_base = kv + striped_kv_index(true, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+                    for (int j = 0; j < total_keys; ++j) {
+                        std::memcpy(k_pack.data() + static_cast<size_t>(j) * DH,
+                                    k_base + static_cast<size_t>(j) * kv_stride, DH * sizeof(uint16_t));
+                    }
+                    gqa_pack_v_pair_bf16(v_pair.data(), v_base, kv_stride, total_keys, DH);
 
-                for (uint32_t r = 0; r < rep; ++r) {
-                    const uint32_t hd = kh * rep + r;
-                    int t = 0;
-                    if (DH == 64 || DH == 128) {
-                        for (; t + 2 <= n; t += 2) {
-                            const int c0 = pos0 + t + 1;
-                            const int c1 = c0 + 1;
-                            const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
-                            const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
-                            float mx0 = -3.4e38f, mx1 = -3.4e38f;
-                            gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, k_pack.data(), c0, DH, scale, mx0, mx1);
-                            const float sc_extra = bf16_dot_bf16_f32_avx512bf16(qh1, k_pack.data() + static_cast<size_t>(c0) * DH, static_cast<int>(DH)) * scale;
-                            s1[c0] = sc_extra;
-                            if (sc_extra > mx1) mx1 = sc_extra;
-                            gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
-                            p0_bf[c0] = 0;
-                            if (c1 & 1) p0_bf[c1] = 0;
-                            gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                    for (uint32_t r = 0; r < rep; ++r) {
+                        const uint32_t hd = kh * rep + r;
+                        int t = 0;
+                        if (DH == 64 || DH == 128) {
+                            for (; t + 2 <= n; t += 2) {
+                                const int c0 = pos0 + t + 1;
+                                const int c1 = c0 + 1;
+                                const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                                const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                                float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                                gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, k_pack.data(), c0, DH, scale, mx0, mx1);
+                                const float sc_extra = bf16_dot_bf16_f32_avx512bf16(qh1, k_pack.data() + static_cast<size_t>(c0) * DH, static_cast<int>(DH)) * scale;
+                                s1[c0] = sc_extra;
+                                if (sc_extra > mx1) mx1 = sc_extra;
+                                gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
+                                p0_bf[c0] = 0;
+                                if (c1 & 1) p0_bf[c1] = 0;
+                                gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                                std::fill_n(acc0.data(), DH, 0.0f);
+                                std::fill_n(acc1.data(), DH, 0.0f);
+                                gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
+                                                          v_pair.data(), (c1 + 1) / 2, DH);
+                                gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                                gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                            }
+                        }
+                        for (; t < n; ++t) {
+                            const int count = pos0 + t + 1;
+                            const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                            float mx = -3.4e38f;
+                            gqa_scores_strided_run_bf16(s0.data(), qh, k_pack.data(), DH, count, DH, scale, mx, true);
+                            gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
                             std::fill_n(acc0.data(), DH, 0.0f);
-                            std::fill_n(acc1.data(), DH, 0.0f);
-                            gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
-                                                      v_pair.data(), (c1 + 1) / 2, DH);
-                            gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
-                            gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                            gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), v_pair.data(), (count + 1) / 2, DH);
+                            gqa_store_bf16(out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
                         }
                     }
-                    for (; t < n; ++t) {
+                }
+            }
+            return;
+        }
+        // Few KV heads relative to CPU cores (e.g. 12/16-core Ryzen AI CPUs or nkv=4): pack each KV head
+        // in parallel across `nthr`, then distribute `(r, tb)` across all cores.
+        static thread_local std::vector<uint16_t> shared_k_pack;
+        static thread_local std::vector<uint16_t> shared_v_pair;
+        if (shared_k_pack.size() < score_cap * DH) shared_k_pack.resize(score_cap * DH);
+        if (shared_v_pair.size() < n_pairs * 2u * DH) shared_v_pair.resize(n_pairs * 2u * DH);
+        uint16_t* const kp_dst = shared_k_pack.data();
+        uint16_t* const vp_dst = shared_v_pair.data();
+        const int n_full_pairs = total_keys / 2;
+        const int n_t2 = (DH == 64 || DH == 128) ? (n / 2) : 0;
+        const int t_start = n_t2 * 2;
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            const uint16_t* k_base = kv + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+            const uint16_t* v_base = kv + striped_kv_index(true, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
+            #pragma omp parallel num_threads(nthr)
+            {
+                #pragma omp for schedule(static) nowait
+                for (int j = 0; j < total_keys; ++j) {
+                    std::memcpy(kp_dst + static_cast<size_t>(j) * DH,
+                                k_base + static_cast<size_t>(j) * kv_stride, DH * sizeof(uint16_t));
+                }
+                #pragma omp for schedule(static)
+                for (int p = 0; p < n_full_pairs; ++p) {
+                    gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(p) * (2u * DH),
+                                         v_base + static_cast<size_t>(2 * p) * kv_stride, kv_stride, 2, DH);
+                }
+                #pragma omp single
+                {
+                    if (total_keys & 1) {
+                        gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(n_full_pairs) * (2u * DH),
+                                             v_base + static_cast<size_t>(total_keys - 1) * kv_stride, kv_stride, 1, DH);
+                    }
+                }
+                static thread_local std::vector<float> s0, s1, acc0, acc1;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf;
+                if (s0.size() < score_cap) s0.resize(score_cap);
+                if (s1.size() < score_cap) s1.resize(score_cap);
+                if (p0_bf.size() < score_cap + 2) p0_bf.resize(score_cap + 2);
+                if (p1_bf.size() < score_cap + 2) p1_bf.resize(score_cap + 2);
+                if (acc0.size() < DH) acc0.resize(DH);
+                if (acc1.size() < DH) acc1.resize(DH);
+                #pragma omp for schedule(dynamic, 4) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int tb = 0; tb < n_t2; ++tb) {
+                        const uint32_t hd = kh * rep + r;
+                        const int t = tb * 2;
+                        const int c0 = pos0 + t + 1;
+                        const int c1 = c0 + 1;
+                        const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                        float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                        gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, kp_dst, c0, DH, scale, mx0, mx1);
+                        const float sc_extra = bf16_dot_bf16_f32_avx512bf16(qh1, kp_dst + static_cast<size_t>(c0) * DH, static_cast<int>(DH)) * scale;
+                        s1[c0] = sc_extra;
+                        if (sc_extra > mx1) mx1 = sc_extra;
+                        gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
+                        p0_bf[c0] = 0;
+                        if (c1 & 1) p0_bf[c1] = 0;
+                        gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                        std::fill_n(acc0.data(), DH, 0.0f);
+                        std::fill_n(acc1.data(), DH, 0.0f);
+                        gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
+                                                  vp_dst, (c1 + 1) / 2, DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                    }
+                }
+                #pragma omp for schedule(dynamic, 8) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int t = t_start; t < n; ++t) {
+                        const uint32_t hd = kh * rep + r;
                         const int count = pos0 + t + 1;
                         const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
                         float mx = -3.4e38f;
-                        gqa_scores_strided_run_bf16(s0.data(), qh, k_pack.data(), DH, count, DH, scale, mx, true);
+                        gqa_scores_strided_run_bf16(s0.data(), qh, kp_dst, DH, count, DH, scale, mx, true);
                         gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
                         std::fill_n(acc0.data(), DH, 0.0f);
-                        gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), v_pair.data(), (count + 1) / 2, DH);
+                        gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), vp_dst, (count + 1) / 2, DH);
                         gqa_store_bf16(out + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
                     }
                 }
@@ -3888,8 +4347,21 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
         ? static_cast<size_t>(std::min<int64_t>(total_len, window_size))
         : static_cast<size_t>(total_len);
 #if FLM_Q4NX_HAS_RUNTIME_BF16
+    if (n == 1 && window_size <= 0 && max_keys >= 64u && num_kv_heads <= 64u &&
+        host_has_avx512_bf16() && (DH == 64u || DH == 128u)) {
+        const uint16_t* k_heads[64];
+        const uint16_t* v_heads[64];
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            k_heads[kh] = k_cache + static_cast<size_t>(kh) * DH;
+            v_heads[kh] = v_cache + static_cast<size_t>(kh) * DH;
+        }
+        if (gqa_decode_grouped_strided_host(out, q, k_heads, v_heads, DK,
+                                            static_cast<int>(max_keys), num_heads, num_kv_heads, DH, scale)) {
+            return;
+        }
+    }
     if (window_size <= 0 && host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256) &&
-        n >= 16 && max_keys <= 4096) {
+        n >= 16 && max_keys <= 8192) {
         const int total_keys = static_cast<int>(max_keys);
         const size_t n_pairs = static_cast<size_t>((total_keys + 1) / 2);
         const int nthr = host_threads();

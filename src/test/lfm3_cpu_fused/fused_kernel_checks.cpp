@@ -455,12 +455,154 @@ void test_lfm3_dspark_primitives() {
     }
 }
 
+void test_gqa_decode_grouped_and_prefill() {
+    auto scalar_gqa_ref = [](std::vector<uint16_t>& out,
+                             const std::vector<uint16_t>& q,
+                             const std::vector<const uint16_t*>& k_heads,
+                             const std::vector<const uint16_t*>& v_heads,
+                             size_t kv_stride,
+                             int count,
+                             uint32_t nh,
+                             uint32_t nkv,
+                             uint32_t DH,
+                             float scale,
+                             const uint16_t* gate) {
+        const uint32_t rep = nh / nkv;
+        out.assign(static_cast<size_t>(nh) * DH, 0);
+        std::vector<float> scores(static_cast<size_t>(count));
+        std::vector<float> acc(DH);
+        for (uint32_t hd = 0; hd < nh; ++hd) {
+            const uint32_t kh = hd / rep;
+            const uint16_t* qh = q.data() + static_cast<size_t>(hd) * DH;
+            float mx = -3.4e38f;
+            for (int i = 0; i < count; ++i) {
+                const uint16_t* ki = k_heads[kh] + static_cast<size_t>(i) * kv_stride;
+                float s = 0.0f;
+                for (uint32_t d = 0; d < DH; ++d) s += bf2f(qh[d]) * bf2f(ki[d]);
+                s *= scale;
+                scores[static_cast<size_t>(i)] = s;
+                if (s > mx) mx = s;
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                scores[static_cast<size_t>(i)] = std::exp(scores[static_cast<size_t>(i)] - mx);
+                sum += scores[static_cast<size_t>(i)];
+            }
+            const float inv = 1.0f / sum;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (int i = 0; i < count; ++i) {
+                const float p = scores[static_cast<size_t>(i)] * inv;
+                const uint16_t* vi = v_heads[kh] + static_cast<size_t>(i) * kv_stride;
+                for (uint32_t d = 0; d < DH; ++d) acc[d] += p * bf2f(vi[d]);
+            }
+            const float g = gate ? bf2f(gate[hd]) : 1.0f;
+            for (uint32_t d = 0; d < DH; ++d) {
+                const uint16_t a = f2bf(acc[d]);
+                out[static_cast<size_t>(hd) * DH + d] = gate ? f2bf(bf2f(a) * g) : a;
+            }
+        }
+    };
+
+    struct DecodeCase {
+        uint32_t nh, nkv, DH;
+        int count;
+        bool gated;
+        const char* name;
+    };
+    const DecodeCase cases[] = {
+        {16, 4, 128, 301, true,  "lfm3_nkv4_rep4_dh128_splitk_gated"},
+        {14, 2, 128, 263, false, "qwen2_nkv2_rep7_dh128_splitk"},
+        {32, 8,  64, 129, false, "lfm2_nkv8_rep4_dh64"},
+        {24, 8, 128,  97, false, "phi4_nkv8_rep3_dh128"},
+        { 8, 4,  64,  64, true,  "edge_nkv4_rep2_dh64_c64_gated"},
+    };
+    std::mt19937 rng(0x67716131u);
+    std::normal_distribution<float> dist(0.0f, 0.45f);
+    std::uniform_real_distribution<float> gdist(0.05f, 0.95f);
+
+    for (const auto& tc : cases) {
+        const size_t kv_stride = static_cast<size_t>(tc.nkv) * tc.DH + 16u;
+        std::vector<uint16_t> q(static_cast<size_t>(tc.nh) * tc.DH);
+        std::vector<uint16_t> k_buf(static_cast<size_t>(tc.count) * kv_stride);
+        std::vector<uint16_t> v_buf(static_cast<size_t>(tc.count) * kv_stride);
+        std::vector<uint16_t> gate(tc.nh);
+        for (auto& e : q) e = f2bf(dist(rng));
+        for (auto& e : k_buf) e = f2bf(dist(rng));
+        for (auto& e : v_buf) e = f2bf(dist(rng));
+        for (auto& e : gate) e = f2bf(gdist(rng));
+
+        std::vector<const uint16_t*> k_heads(tc.nkv), v_heads(tc.nkv);
+        for (uint32_t kh = 0; kh < tc.nkv; ++kh) {
+            k_heads[kh] = k_buf.data() + static_cast<size_t>(kh) * tc.DH;
+            v_heads[kh] = v_buf.data() + static_cast<size_t>(kh) * tc.DH;
+        }
+        const float scale = 1.0f / std::sqrt(static_cast<float>(tc.DH));
+        std::vector<uint16_t> ref;
+        scalar_gqa_ref(ref, q, k_heads, v_heads, kv_stride, tc.count, tc.nh, tc.nkv, tc.DH, scale,
+                       tc.gated ? gate.data() : nullptr);
+
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+        if (flm::q4nx::host_has_avx512_bf16()) {
+            std::vector<uint16_t> got(static_cast<size_t>(tc.nh) * tc.DH, 0);
+            const bool ran = flm::q4nx::gqa_decode_grouped_strided_host(
+                got.data(), q.data(), k_heads.data(), v_heads.data(), kv_stride,
+                tc.count, tc.nh, tc.nkv, tc.DH, scale, tc.gated ? gate.data() : nullptr);
+            check_true(ran, std::string("gqa_decode_grouped_strided_host ran: ") + tc.name);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                const double a = bf2f(got[i]), b = bf2f(ref[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.99999, std::string("gqa_decode_grouped_strided_host cosine >= 0.99999: ") + tc.name);
+        }
+#endif
+    }
+
+    // Verify gqa_attention_host nkv < host_threads() prefill path (nkv=2, nh=8, DH=64, pos0=17, n=19).
+    {
+        constexpr uint32_t nh = 8, nkv = 2, DH = 64, ML = 64;
+        constexpr int pos0 = 17, n = 19, total = pos0 + n;
+        const size_t band_elems = static_cast<size_t>(ML) * (nkv / 2) * DH;
+        const size_t K03 = 0, K47 = band_elems, V03 = 2 * band_elems, V47 = 3 * band_elems;
+        std::vector<uint16_t> kv(4 * band_elems);
+        std::vector<uint16_t> q(static_cast<size_t>(n) * nh * DH);
+        for (auto& e : kv) e = f2bf(dist(rng));
+        for (auto& e : q) e = f2bf(dist(rng));
+        std::vector<uint16_t> got(static_cast<size_t>(n) * nh * DH, 0);
+        flm::q4nx::gqa_attention_host(got.data(), q.data(), kv.data(), n, pos0, nh, nkv, DH, K03, K47, V03, V47);
+
+        const size_t kv_stride = static_cast<size_t>(nkv / 2) * DH;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+        std::vector<const uint16_t*> kh_p(nkv), vh_p(nkv);
+        for (uint32_t kh = 0; kh < nkv; ++kh) {
+            kh_p[kh] = kv.data() + flm::q4nx::striped_kv_index(false, kh, 0, 0, nkv, DH, K03, K47, V03, V47);
+            vh_p[kh] = kv.data() + flm::q4nx::striped_kv_index(true, kh, 0, 0, nkv, DH, K03, K47, V03, V47);
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int t = 0; t < n; ++t) {
+            std::vector<uint16_t> q_row(q.begin() + static_cast<size_t>(t) * nh * DH,
+                                        q.begin() + static_cast<size_t>(t + 1) * nh * DH);
+            std::vector<uint16_t> ref_row;
+            scalar_gqa_ref(ref_row, q_row, kh_p, vh_p, kv_stride, pos0 + t + 1, nh, nkv, DH, scale, nullptr);
+            for (size_t i = 0; i < ref_row.size(); ++i) {
+                const double a = bf2f(got[static_cast<size_t>(t) * nh * DH + i]);
+                const double b = bf2f(ref_row[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        check_true(cos >= 0.9999, "gqa_attention_host nkv=2 packed prefill cosine >= 0.9999");
+    }
+}
+
 } // namespace
 
 int run_lfm3_fused_avx512_tests() {
     test_f2bf_512_edge_bits();
     test_lfm3_rmsnorm_and_elemwise();
     test_lfm3_dspark_primitives();
+    test_gqa_decode_grouped_and_prefill();
     verify_qmat_case(256, 512, true, 2, 0, "q4_0_interleaved_v2");
     verify_qmat_case(512, 1024, true, 2, 16, "q4_0_upgate_sliced");
     verify_qmat_case(256, 512, false, 1, 0, "q4_1_lm_head_plain");

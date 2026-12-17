@@ -310,6 +310,24 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
     };
 
 #if FLM_Q4NX_HAS_RUNTIME_BF16
+    if (n == 1 && nkv <= 64 && flm::q4nx::host_has_avx512_bf16() && (DH == 64 || DH == 128)) {
+        const int lo = sliding ? std::max(0, pos0 - sw + 1) : 0;
+        const int count = pos0 - lo + 1;
+        if (count >= 64) {
+            const uint16_t* k_heads[64];
+            const uint16_t* v_heads[64];
+            for (int kh = 0; kh < nkv; ++kh) {
+                k_heads[kh] = kv + self.desc.kv_index(false, kh, lo, 0, ML);
+                v_heads[kh] = kv + self.desc.kv_index(true, kh, lo, 0, ML);
+            }
+            if (flm::q4nx::gqa_decode_grouped_strided_host(
+                    o, q, k_heads, v_heads, kv_stride, count,
+                    static_cast<uint32_t>(nh), static_cast<uint32_t>(nkv),
+                    static_cast<uint32_t>(DH), scale, gate)) {
+                return;
+            }
+        }
+    }
     // L2-packed per-KV-head contiguous K + paired V_pair with 2-query AVX-512 BF16 (`_mm512_dpbf16_ps`)
     // for prefill chunks, avoiding repeated strided KV-cache walks across GQA query heads.
     const int lo_min = sliding ? std::max(0, pos0 - sw + 1) : 0;
