@@ -381,9 +381,13 @@ buffer<bf16> qwen2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
         }
 
         const auto& pbo = s.proj_bos[li];
-        s.runner->linear_bo(sc.q.data(), DQ, lv.q_proj, pbo, wd.attn_q.offset, sc.h_buf.data(), D, n, "q_proj");
-        s.runner->linear_bo(sc.k.data(), DK, lv.k_proj, pbo, wd.attn_k.offset, sc.h_buf.data(), D, n, "k_proj");
-        s.runner->linear_bo(sc.v.data(), DK, lv.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
+        {
+            auto shared_a = (n > 1) ? s.runner->share_input_a(sc.h_buf.data(), n, D, D)
+                                    : flm::aie2::GemmEngine::SharedAGuard{};
+            s.runner->linear_bo(sc.q.data(), DQ, lv.q_proj, pbo, wd.attn_q.offset, sc.h_buf.data(), D, n, "q_proj");
+            s.runner->linear_bo(sc.k.data(), DK, lv.k_proj, pbo, wd.attn_k.offset, sc.h_buf.data(), D, n, "k_proj");
+            s.runner->linear_bo(sc.v.data(), DK, lv.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
+        }
 
         add_bias_rows_bf16(sc.q.data(), DQ, q_bias, n, DQ);
         add_bias_rows_bf16(sc.k.data(), DK, k_bias, n, DK);

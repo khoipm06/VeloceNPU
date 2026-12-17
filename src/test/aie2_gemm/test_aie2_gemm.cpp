@@ -711,6 +711,58 @@ void test_live_silicon() {
         check_true(cos >= 0.99995, "10-strip A-BO pool eviction cosine=" + std::to_string(cos));
     }
 
+    // Shared-A reuse across consecutive calls (e.g. ffn_up/ffn_gate, q/k/v) + invalidation after scope exit.
+    {
+        const int M = 512, K = 2048, N = 512;
+        std::mt19937 rng(0x5A1ED0A1u);
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+        std::vector<uint16_t> X(static_cast<size_t>(M) * K);
+        std::vector<uint16_t> B1(static_cast<size_t>(N) * K);
+        std::vector<uint16_t> B2(static_cast<size_t>(N) * K);
+        for (auto& v : X) v = float_to_bf16_rne_scalar(dist(rng));
+        for (auto& v : B1) v = float_to_bf16_rne_scalar(dist(rng));
+        for (auto& v : B2) v = float_to_bf16_rne_scalar(dist(rng));
+        std::vector<uint16_t> Y1(static_cast<size_t>(M) * N, 0);
+        std::vector<uint16_t> Y2(static_cast<size_t>(M) * N, 0);
+        std::vector<uint16_t> Y3(static_cast<size_t>(M) * N, 0);
+        {
+            auto guard = eng.share_input_a(X.data(), M, K, K);
+            // Nested call must be an inert no-op and must not prematurely clear the outer scope.
+            {
+                auto nested = eng.share_input_a(X.data(), M, K, K);
+            }
+            check_true(eng.gemm_bf16(M, K, N, X.data(), K, B1.data(), K, Y1.data(), N), "shared_a call 1 ok");
+            check_true(eng.gemm_bf16(M, K, N, X.data(), K, B2.data(), K, Y2.data(), N), "shared_a call 2 ok");
+        }
+        // Mutate X in-place after guard destruction: next call MUST re-upload X (zero stale cache).
+        for (auto& v : X) v = float_to_bf16_rne_scalar(-bf16_to_float_scalar(v) + 0.125f);
+        check_true(eng.gemm_bf16(M, K, N, X.data(), K, B2.data(), K, Y3.data(), N), "post-shared_a mutated X ok");
+
+        auto check_mat = [&](const std::vector<uint16_t>& Y, const std::vector<uint16_t>& Xin,
+                             const std::vector<uint16_t>& Bin, const std::string& label) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int r : {0, 127, 256, 511}) {
+                for (int n = 0; n < N; n += 17) {
+                    float ref_f = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        ref_f += bf16_to_float_scalar(Xin[static_cast<size_t>(r) * K + k]) *
+                                 bf16_to_float_scalar(Bin[static_cast<size_t>(n) * K + k]);
+                    }
+                    const double a = bf16_to_float_scalar(Y[static_cast<size_t>(r) * N + n]);
+                    const double b = bf16_to_float_scalar(float_to_bf16_rne_scalar(ref_f));
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.99995, label + " cosine=" + std::to_string(cos));
+        };
+        check_mat(Y3, X, B2, "post-shared_a mutated X");
+        // Restore original X to check Y1/Y2 against original X.
+        for (auto& v : X) v = float_to_bf16_rne_scalar(-(bf16_to_float_scalar(v) - 0.125f));
+        check_mat(Y1, X, B1, "shared_a Y1");
+        check_mat(Y2, X, B2, "shared_a Y2");
+    }
+
     if (active_before >= 0 && active_after >= 0) {
         std::cout << "  NPU runtime_active_time delta: " << (active_after - active_before) << " ms\n";
         check_true(active_after > active_before, "NPU runtime_active_time increased during GEMM");

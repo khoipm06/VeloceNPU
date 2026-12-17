@@ -5201,6 +5201,12 @@ public:
         linear(y, ldy, W, x, ldx, n, tag, min_tokens_override);
     }
 
+    /// \brief Open a shared-A reuse scope on the underlying GemmEngine when active.
+    [[nodiscard]] flm::aie2::GemmEngine::SharedAGuard share_input_a(const uint16_t* x, int M, int K, int ldx) {
+        return (engine_ && engine_->ready()) ? engine_->share_input_a(x, M, K, ldx)
+                                             : flm::aie2::GemmEngine::SharedAGuard{};
+    }
+
     /// SwiGLU MLP up+gate projection: out = bf16(bf16(silu(bf16(x @ W_gate^T))) * bf16(x @ W_up^T)).
     /// Uses single-pass fused AVX-512 matmul_vec_swiglu_fused when decoding a single token on host,
     /// and dispatches to 16-core AIE2 GemmEngine during prefill.
@@ -5211,6 +5217,7 @@ public:
             matmul_vec_swiglu_fused(out, W_up, W_gate, x);
             return;
         }
+        auto shared_a = use_npu ? engine_->share_input_a(x, n, D, D) : flm::aie2::GemmEngine::SharedAGuard{};
         linear(up_scratch, I, W_up, x, D, n, "ffn_up");
         linear(out, I, W_gate, x, D, n, "ffn_gate");
         swiglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
@@ -5224,6 +5231,7 @@ public:
             matmul_vec_geglu_fused(out, W_up, W_gate, x);
             return;
         }
+        auto shared_a = use_npu ? engine_->share_input_a(x, n, D, D) : flm::aie2::GemmEngine::SharedAGuard{};
         linear(up_scratch, I, W_up, x, D, n, "ffn_up");
         linear(out, I, W_gate, x, D, n, "ffn_gate");
         geglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));

@@ -515,9 +515,13 @@ void lfm3_npu::Impl::aie2_state::attention_block(Impl& self, int layer, const lf
     auto& v = scratch.attn_v;
     auto& g = scratch.attn_g;
     auto& o = scratch.attn_o;
-    linear_proj_bo(self, q.data(), DQ, w.q_proj, pbo, self.desc.q_off(), h, D, n, "q_proj");
-    linear_proj_bo(self, k.data(), DK, w.k_proj, pbo, self.desc.k_off(), h, D, n, "k_proj");
-    linear_proj_bo(self, v.data(), DK, w.v_proj, pbo, self.desc.v_off(), h, D, n, "v_proj");
+    {
+        auto shared_a = (self.aie2->runner && n > 1) ? self.aie2->runner->share_input_a(h, n, D, D)
+                                                     : flm::aie2::GemmEngine::SharedAGuard{};
+        linear_proj_bo(self, q.data(), DQ, w.q_proj, pbo, self.desc.q_off(), h, D, n, "q_proj");
+        linear_proj_bo(self, k.data(), DK, w.k_proj, pbo, self.desc.k_off(), h, D, n, "k_proj");
+        linear_proj_bo(self, v.data(), DK, w.v_proj, pbo, self.desc.v_off(), h, D, n, "v_proj");
+    }
     {
         static const float nqk = std::getenv("LFM3_NOISE_QK") ? static_cast<float>(std::atof(std::getenv("LFM3_NOISE_QK"))) : 0.0f;
         static const float nv = std::getenv("LFM3_NOISE_V") ? static_cast<float>(std::atof(std::getenv("LFM3_NOISE_V"))) : 0.0f;

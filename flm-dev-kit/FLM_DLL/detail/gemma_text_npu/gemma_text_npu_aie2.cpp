@@ -421,9 +421,13 @@ buffer<bf16> gemma_text_npu::Impl::_aie2_run(const int* ids, int n, bool want_lo
             }
         }
 
-        s.runner->linear_bo(sc.q.data(), dq, lv.q_proj, pbo, off.q_off, sc.h_pad.data(), pd, n, "q_proj");
-        s.runner->linear_bo(sc.k.data(), dk, lv.k_proj, pbo, off.k_off, sc.h_pad.data(), pd, n, "k_proj");
-        s.runner->linear_bo(sc.v.data(), dk, lv.v_proj, pbo, off.v_off, sc.h_pad.data(), pd, n, "v_proj");
+        {
+            auto shared_a = (n > 1) ? s.runner->share_input_a(sc.h_pad.data(), n, pd, pd)
+                                    : flm::aie2::GemmEngine::SharedAGuard{};
+            s.runner->linear_bo(sc.q.data(), dq, lv.q_proj, pbo, off.q_off, sc.h_pad.data(), pd, n, "q_proj");
+            s.runner->linear_bo(sc.k.data(), dk, lv.k_proj, pbo, off.k_off, sc.h_pad.data(), pd, n, "k_proj");
+            s.runner->linear_bo(sc.v.data(), dk, lv.v_proj, pbo, off.v_off, sc.h_pad.data(), pd, n, "v_proj");
+        }
 
         const float* const rope_cos_ptr = sliding ? rope_cos_loc_ptr : rope_cos_glob_ptr;
         const float* const rope_sin_ptr = sliding ? rope_sin_loc_ptr : rope_sin_glob_ptr;

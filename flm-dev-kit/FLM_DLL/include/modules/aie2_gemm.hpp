@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -559,6 +560,63 @@ public:
     GemmEngine(const GemmEngine&) = delete;
     GemmEngine& operator=(const GemmEngine&) = delete;
 
+    /// \brief RAII scope allowing consecutive GEMM calls on the same immutable input activation
+    /// matrix `X[M, K]` (row stride `ldx`) — e.g. `ffn_up`/`ffn_gate` or `q_proj`/`k_proj`/`v_proj` —
+    /// to reuse already-copied & cache-flushed `A` BO slots across calls without redundant memcpy/CLFLUSH.
+    class SharedAGuard {
+    public:
+        SharedAGuard() = default;
+        SharedAGuard(const SharedAGuard&) = delete;
+        SharedAGuard& operator=(const SharedAGuard&) = delete;
+        SharedAGuard(SharedAGuard&& o) noexcept : eng_(o.eng_) { o.eng_ = nullptr; }
+        SharedAGuard& operator=(SharedAGuard&& o) noexcept {
+            if (this != &o) {
+                reset();
+                eng_ = o.eng_;
+                o.eng_ = nullptr;
+            }
+            return *this;
+        }
+        ~SharedAGuard() noexcept { reset(); }
+
+        void reset() noexcept {
+            if (eng_) {
+                eng_->end_shared_a();
+                eng_ = nullptr;
+            }
+        }
+
+    private:
+        friend class GemmEngine;
+        explicit SharedAGuard(GemmEngine* eng) noexcept : eng_(eng) {}
+        GemmEngine* eng_ = nullptr;
+    };
+
+    /// \brief Open a shared-input-A reuse scope for immutable `X[M, K]` (stride `ldx`) on this thread.
+    /// Returns an inert guard if another shared-A scope is already active or inputs are invalid.
+    [[nodiscard]] SharedAGuard share_input_a(const uint16_t* X, int M, int K, int ldx) {
+#if FLM_AIE2_HAS_XRT
+        if (!X || M <= 0 || K <= 0 || ldx < K) {
+            return SharedAGuard{};
+        }
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (shared_a_active_ || overlays_.empty()) {
+            return SharedAGuard{};
+        }
+        invalidate_all_a_caches_unlocked();
+        shared_a_x_ = X;
+        shared_a_M_ = M;
+        shared_a_K_ = K;
+        shared_a_ldx_ = ldx;
+        shared_a_owner_ = std::this_thread::get_id();
+        shared_a_active_ = true;
+        return SharedAGuard(this);
+#else
+        (void)X; (void)M; (void)K; (void)ldx;
+        return SharedAGuard{};
+#endif
+    }
+
     bool ready() const {
         std::lock_guard<std::mutex> lock(mtx_);
         return !shapes_.empty();
@@ -701,6 +759,11 @@ public:
             }
         }
 
+        const bool reuse_a = shared_a_active_ &&
+                             shared_a_owner_ == std::this_thread::get_id() &&
+                             X == shared_a_x_ && M == shared_a_M_ &&
+                             K == shared_a_K_ && ldx == shared_a_ldx_;
+
         // Execute contiguous runs of jobs that share the same overlay with double-buffered overlap.
         size_t i = 0;
         while (i < jobs.size()) {
@@ -709,9 +772,11 @@ public:
             while (j < jobs.size() && jobs[j].overlay_idx == oi) {
                 ++j;
             }
-            if (!run_overlay_batch(*overlays_[oi], jobs, k_roles, i, j, X, ldx, Y, ldy, N, fill_b)) {
+            if (!run_overlay_batch(*overlays_[oi], jobs, k_roles, i, j, X, ldx, Y, ldy, N, reuse_a, fill_b)) {
+                if (!reuse_a) overlays_[oi]->a_cache.reset();
                 return false;
             }
+            if (!reuse_a) overlays_[oi]->a_cache.reset();
             i = j;
         }
 
@@ -795,6 +860,31 @@ public:
 private:
     static constexpr int kMaxAPoolSlots = 16;
 
+    struct ACache {
+        int a_m0[kMaxAPoolSlots];
+        int a_mv[kMaxAPoolSlots];
+        int a_k0[kMaxAPoolSlots];
+        int a_kv[kMaxAPoolSlots];
+        int a_next_evict = 0;
+        ACache() { reset(); }
+        void reset() noexcept {
+            for (int i = 0; i < kMaxAPoolSlots; ++i) {
+                a_m0[i] = -1;
+                a_mv[i] = -1;
+                a_k0[i] = -1;
+                a_kv[i] = -1;
+            }
+            a_next_evict = 0;
+        }
+    };
+
+    struct BCache {
+        int b_k0[2] = {-1, -1};
+        int b_kv[2] = {-1, -1};
+        int b_n0[2] = {-1, -1};
+        int b_nv[2] = {-1, -1};
+    };
+
     struct OverlayRuntime {
         OverlayShape shape;
         xrt::hw_context hw_ctx;
@@ -811,7 +901,27 @@ private:
         xrt::run run[2];
         int bound_a[2] = {0, 1};
         int bound_b[2] = {0, 1};
+        ACache a_cache;
     };
+
+    void invalidate_all_a_caches_unlocked() noexcept {
+        for (auto& ov : overlays_) {
+            if (ov) ov->a_cache.reset();
+        }
+    }
+
+    void end_shared_a() noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mtx_);
+            shared_a_active_ = false;
+            shared_a_x_ = nullptr;
+            shared_a_M_ = 0;
+            shared_a_K_ = 0;
+            shared_a_ldx_ = 0;
+            invalidate_all_a_caches_unlocked();
+        } catch (...) {
+        }
+    }
 
     bool load_overlay(OverlayRuntime& rt,
                       const std::filesystem::path& xclbin_p,
@@ -880,30 +990,11 @@ private:
         return true;
     }
 
-    struct SlotCache {
-        int a_m0[kMaxAPoolSlots];
-        int a_mv[kMaxAPoolSlots];
-        int a_k0[kMaxAPoolSlots];
-        int a_kv[kMaxAPoolSlots];
-        int a_next_evict = 0;
-        int b_k0[2] = {-1, -1};
-        int b_kv[2] = {-1, -1};
-        int b_n0[2] = {-1, -1};
-        int b_nv[2] = {-1, -1};
-        SlotCache() {
-            for (int i = 0; i < kMaxAPoolSlots; ++i) {
-                a_m0[i] = -1;
-                a_mv[i] = -1;
-                a_k0[i] = -1;
-                a_kv[i] = -1;
-            }
-        }
-    };
-
     std::pair<int, int> prepare_slot(OverlayRuntime& rt,
                                      int slot,
                                      const TileJob& job,
-                                     SlotCache& cache,
+                                     ACache& a_cache,
+                                     BCache& b_cache,
                                      int in_flight_a,
                                      int in_flight_b,
                                      const uint16_t* X,
@@ -914,18 +1005,18 @@ private:
         const int a_slots = rt.a_pool_slots;
         int target_a = -1;
         for (int as = 0; as < a_slots; ++as) {
-            if (cache.a_m0[as] == job.m0 && cache.a_mv[as] == job.m_valid &&
-                cache.a_k0[as] == job.k0 && cache.a_kv[as] == job.k_valid) {
+            if (a_cache.a_m0[as] == job.m0 && a_cache.a_mv[as] == job.m_valid &&
+                a_cache.a_k0[as] == job.k0 && a_cache.a_kv[as] == job.k_valid) {
                 target_a = as;
                 break;
             }
         }
         if (target_a < 0) {
-            target_a = cache.a_next_evict;
+            target_a = a_cache.a_next_evict;
             if (target_a == in_flight_a) {
                 target_a = (target_a + 1) % a_slots;
             }
-            cache.a_next_evict = (target_a + 1) % a_slots;
+            a_cache.a_next_evict = (target_a + 1) % a_slots;
             uint16_t* a_dst = rt.a_map[target_a];
             const size_t valid_a_bytes =
                 static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
@@ -946,10 +1037,10 @@ private:
             }
             // Rows [m_valid, rt.shape.M) only affect output rows >= m_valid, which are never synced or read.
             rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_a_bytes, 0);
-            cache.a_m0[target_a] = job.m0;
-            cache.a_mv[target_a] = job.m_valid;
-            cache.a_k0[target_a] = job.k0;
-            cache.a_kv[target_a] = job.k_valid;
+            a_cache.a_m0[target_a] = job.m0;
+            a_cache.a_mv[target_a] = job.m_valid;
+            a_cache.a_k0[target_a] = job.k0;
+            a_cache.a_kv[target_a] = job.k_valid;
         }
         if (rt.bound_a[slot] != target_a) {
             rt.run[slot].set_arg(3, rt.a_bo[target_a]);
@@ -958,8 +1049,8 @@ private:
 
         int target_b = -1;
         for (int bs = 0; bs < 2; ++bs) {
-            if (cache.b_k0[bs] == job.k0 && cache.b_kv[bs] == job.k_valid &&
-                cache.b_n0[bs] == job.n0 && cache.b_nv[bs] == job.n_valid) {
+            if (b_cache.b_k0[bs] == job.k0 && b_cache.b_kv[bs] == job.k_valid &&
+                b_cache.b_n0[bs] == job.n0 && b_cache.b_nv[bs] == job.n_valid) {
                 target_b = bs;
                 break;
             }
@@ -978,10 +1069,10 @@ private:
             const size_t valid_b_bytes =
                 static_cast<size_t>(job.n_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
             rt.b_bo[target_b].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes, 0);
-            cache.b_k0[target_b] = job.k0;
-            cache.b_kv[target_b] = job.k_valid;
-            cache.b_n0[target_b] = job.n0;
-            cache.b_nv[target_b] = job.n_valid;
+            b_cache.b_k0[target_b] = job.k0;
+            b_cache.b_kv[target_b] = job.k_valid;
+            b_cache.b_n0[target_b] = job.n0;
+            b_cache.b_nv[target_b] = job.n_valid;
         }
         if (rt.bound_b[slot] != target_b) {
             rt.run[slot].set_arg(4, rt.b_bo[target_b]);
@@ -1003,8 +1094,12 @@ private:
                            uint16_t* Y,
                            int ldy,
                            int N_total,
+                           bool reuse_a,
                            const TileBFillerStrided& fill_b) {
-        SlotCache cache;
+        if (!reuse_a) {
+            rt.a_cache.reset();
+        }
+        BCache b_cache;
 
         struct InFlightRunGuard {
             xrt::run* run = nullptr;
@@ -1020,7 +1115,7 @@ private:
             }
         } in_flight;
 
-        auto [cur_a, cur_b] = prepare_slot(rt, 0, jobs[begin], cache, -1, -1, X, ldx, fill_b);
+        auto [cur_a, cur_b] = prepare_slot(rt, 0, jobs[begin], rt.a_cache, b_cache, -1, -1, X, ldx, fill_b);
         rt.run[0].start();
         in_flight.arm(&rt.run[0]);
 
@@ -1032,7 +1127,7 @@ private:
             int next_a = -1;
             int next_b = -1;
             if (has_next) {
-                const auto next_ab = prepare_slot(rt, nxt, jobs[idx + 1], cache, cur_a, cur_b, X, ldx, fill_b);
+                const auto next_ab = prepare_slot(rt, nxt, jobs[idx + 1], rt.a_cache, b_cache, cur_a, cur_b, X, ldx, fill_b);
                 next_a = next_ab.first;
                 next_b = next_ab.second;
             }
@@ -1114,7 +1209,15 @@ private:
     xrt::device* device_ = nullptr;
     std::vector<std::unique_ptr<OverlayRuntime>> overlays_;
     std::vector<float> accum_buf_;
+    bool shared_a_active_ = false;
+    const uint16_t* shared_a_x_ = nullptr;
+    int shared_a_M_ = 0;
+    int shared_a_K_ = 0;
+    int shared_a_ldx_ = 0;
+    std::thread::id shared_a_owner_{};
 #else
+    void end_shared_a() noexcept {}
+
     template <typename DeviceT>
     bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0, int = 0, bool = false) {
         return false;
