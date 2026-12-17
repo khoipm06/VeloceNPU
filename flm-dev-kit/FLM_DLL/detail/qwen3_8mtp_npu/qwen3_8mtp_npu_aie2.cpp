@@ -548,15 +548,53 @@ private:
 namespace flm::qwen3_8mtp_aie2 {
 
 struct Aie2Bridge::Impl {
+    struct CachedQ4Mv {
+        flm::aie2::Q4MvWeightBo bo;
+        int K = 0;
+        int N = 0;
+        bool valid = false;
+    };
+    static constexpr size_t kMaxCacheBytes = 1536ull * 1024ull * 1024ull;
+
+    // runner MUST precede q4mv_cache so Q4MvWeightBo handles destroy before XRT hw_context.
     flm::q4nx::Aie2LinearRunner runner;
+    std::unordered_map<const uint8_t*, CachedQ4Mv> q4mv_cache;
+    size_t q4mv_cache_bytes = 0;
     bool ok = false;
+
+    const CachedQ4Mv* get_or_repack_q4k(const uint8_t* w, int K, int N) {
+        if (!w || !runner.decode_ready() || !flm::aie2::q4mv_supports_shape(N, K)) {
+            return nullptr;
+        }
+        auto it = q4mv_cache.find(w);
+        if (it != q4mv_cache.end()) {
+            return (it->second.valid && it->second.K == K && it->second.N == N) ? &it->second : nullptr;
+        }
+        const uint64_t bytes = flm::aie2::q4mv_weight_bytes(N, K);
+        if (bytes == 0 || q4mv_cache_bytes + bytes > kMaxCacheBytes) {
+            return nullptr;
+        }
+        CachedQ4Mv entry;
+        entry.bo = runner.alloc_weight_bo(static_cast<size_t>(bytes));
+        if (!entry.bo.valid() ||
+            !flm::aie2::repack_q4k_4736_to_q4mv_5120(entry.bo.ptr, w, N, K, /*src_vblocks=*/1, /*src_streams=*/1)) {
+            return nullptr;
+        }
+        entry.bo.sync_to_device();
+        entry.K = K;
+        entry.N = N;
+        entry.valid = true;
+        q4mv_cache_bytes += static_cast<size_t>(bytes);
+        auto [ins, ins_ok] = q4mv_cache.emplace(w, std::move(entry));
+        return ins_ok ? &ins->second : nullptr;
+    }
 };
 
 Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, int max_k, int max_n)
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        impl_->ok = impl_->runner.init(npu, exec_path, "qwen3_8mtp_npu", 96, max_k, max_n, nullptr, false);
+        impl_->ok = impl_->runner.init(npu, exec_path, "qwen3_8mtp_npu", 96, max_k, max_n, nullptr, true);
     }
 #else
     (void)npu;
@@ -595,6 +633,20 @@ void Aie2Bridge::q4nx_mm_f32(const uint8_t* blocks,
     }
     const int K = ncb * 256;
     const int N = nrb * 32;
+
+    if (impl_ && L == 1 && fmt == Q4nxFmt::Q4K) {
+        if (const auto* cached = impl_->get_or_repack_q4k(blocks, K, N)) {
+            static thread_local std::vector<uint16_t> x_bf16_l1;
+            static thread_local std::vector<uint16_t> y_bf16_l1;
+            if (x_bf16_l1.size() < static_cast<size_t>(K)) x_bf16_l1.resize(static_cast<size_t>(K));
+            if (y_bf16_l1.size() < static_cast<size_t>(N)) y_bf16_l1.resize(static_cast<size_t>(N));
+            for (int k = 0; k < K; ++k) x_bf16_l1[k] = f32_to_bf16_rne(x[k]);
+            flm::q4nx::qmat qm{cached->bo.ptr, N, K, /*is_signed=*/false, /*vblocks=*/2, 0, 0};
+            impl_->runner.linear_bo(y_bf16_l1.data(), N, qm, cached->bo, 0, x_bf16_l1.data(), K, 1, "qwen3_8mtp_q41");
+            for (int n = 0; n < N; ++n) out[n] = bf16_to_f32_scalar(y_bf16_l1[n]);
+            return;
+        }
+    }
 
     bool ran_npu = false;
     flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;

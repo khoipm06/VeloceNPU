@@ -470,6 +470,51 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
         header_print_g("Linux", "NPU platform: " << validation_json["npu_platform"].get<std::string>());
     }
 
+    if (utils::get_device() == utils::npu_platform::aie2) {
+        std::filesystem::path ov_dir;
+        try {
+            const std::string exec_dir = utils::find_xclbin_path();
+            ov_dir = std::filesystem::path(exec_dir) / "xclbins_aie2";
+        } catch (...) {
+        }
+        if (ov_dir.empty() || !std::filesystem::exists(ov_dir)) {
+            if (std::filesystem::exists("xclbins_aie2")) {
+                ov_dir = std::filesystem::path("xclbins_aie2");
+            }
+        }
+        int gemm_overlays = 0;
+        bool has_q4mv = false;
+        if (std::filesystem::is_directory(ov_dir)) {
+            for (const auto& entry : std::filesystem::directory_iterator(ov_dir)) {
+                if (!entry.is_regular_file()) continue;
+                const std::string fname = entry.path().filename().string();
+                if (fname == "q4nx_matvec_4col.xclbin") {
+                    has_q4mv = std::filesystem::exists(ov_dir / "q4nx_matvec_4col.bin");
+                } else if (fname.rfind("gemm_bf16_", 0) == 0 &&
+                           fname.size() > 7 &&
+                           fname.compare(fname.size() - 7, 7, ".xclbin") == 0) {
+                    const std::string stem = fname.substr(0, fname.size() - 7);
+                    if (std::filesystem::exists(ov_dir / (stem + ".bin"))) {
+                        ++gemm_overlays;
+                    }
+                }
+            }
+        }
+        validation_json["aie2_overlays"] = {
+            {"dir", ov_dir.string()},
+            {"gemm_overlays", gemm_overlays},
+            {"q4mv_overlay", has_q4mv}
+        };
+        if (print_human) {
+            if (gemm_overlays > 0 && has_q4mv) {
+                header_print_g("Linux", "XDNA 1 overlays: " << gemm_overlays << " GEMM + Q4NX matvec (" << ov_dir.string() << ")");
+            } else {
+                header_print_r("WARN", "XDNA 1 overlays incomplete in " << ov_dir.string()
+                               << " (gemm=" << gemm_overlays << ", q4mv=" << (has_q4mv ? "yes" : "no") << ")");
+            }
+        }
+    }
+
     bool overall_ok = amd_device_found && kernel_ok && all_fw_ok && enough_cols && memlock_ok;
     validation_json["ready"] = overall_ok;
     if (json_output) {

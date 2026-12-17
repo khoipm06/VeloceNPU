@@ -517,6 +517,7 @@ inline bool repack_q40_16x256_v2_to_q4mv_5120(uint8_t* dst_vblocks2,
 struct Q4MvWeightBo {
     uint8_t* ptr = nullptr;
     size_t bytes = 0;
+    uint64_t bo_id = 0;
 #if FLM_AIE2_HAS_XRT
     xrt::bo bo;
 #endif
@@ -526,24 +527,27 @@ struct Q4MvWeightBo {
     Q4MvWeightBo& operator=(const Q4MvWeightBo&) = delete;
 
     Q4MvWeightBo(Q4MvWeightBo&& other) noexcept
-        : ptr(other.ptr), bytes(other.bytes)
+        : ptr(other.ptr), bytes(other.bytes), bo_id(other.bo_id)
 #if FLM_AIE2_HAS_XRT
           , bo(std::move(other.bo))
 #endif
     {
         other.ptr = nullptr;
         other.bytes = 0;
+        other.bo_id = 0;
     }
 
     Q4MvWeightBo& operator=(Q4MvWeightBo&& other) noexcept {
         if (this != &other) {
             ptr = other.ptr;
             bytes = other.bytes;
+            bo_id = other.bo_id;
 #if FLM_AIE2_HAS_XRT
             bo = std::move(other.bo);
 #endif
             other.ptr = nullptr;
             other.bytes = 0;
+            other.bo_id = 0;
         }
         return *this;
     }
@@ -734,6 +738,7 @@ public:
                 out = Q4MvWeightBo{};
             } else {
                 out.bytes = aligned;
+                out.bo_id = ++next_bo_id_;
             }
         } catch (const std::exception&) {
             out = Q4MvWeightBo{};
@@ -769,8 +774,14 @@ public:
         }
         sync_x_bo_unlocked(K, is_signed, /*header_only=*/false);
 
-        run_.set_arg(1, *instr_bo);
-        run_.set_arg(3, w_bo.bo);
+        if (instr_bo != last_instr_bo_) {
+            run_.set_arg(1, *instr_bo);
+            last_instr_bo_ = instr_bo;
+        }
+        if (w_bo.bo_id == 0 || w_bo.bo_id != last_w_bo_id_) {
+            run_.set_arg(3, w_bo.bo);
+            last_w_bo_id_ = w_bo.bo_id;
+        }
         run_.start();
         const auto t_sub1 = std::chrono::steady_clock::now();
 
@@ -865,7 +876,7 @@ public:
     }
 
 private:
-    void sync_x_bo_unlocked(int K, bool is_signed, bool header_only) {
+    void sync_x_bo_unlocked(int /*K*/, bool /*is_signed*/, bool header_only) {
         // Header words [4352..4360] occupy 36 bytes at 64-byte-aligned offset 17408.
         constexpr size_t kHdrOffBytes = static_cast<size_t>(kQ4MvHdrWordOff) * sizeof(int32_t);
         constexpr size_t kHdrSyncBytes = 64u;
@@ -873,18 +884,9 @@ private:
             x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, kHdrSyncBytes, kHdrOffBytes);
             return;
         }
-        if (K >= kQ4MvMaxK) {
-            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-            return;
-        }
-        const size_t x_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
-        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, x_bytes, 0);
-        if (!is_signed) {
-            constexpr size_t kGsumOffBytes = static_cast<size_t>(kQ4MvXGsumWordOff) * sizeof(int32_t);
-            const size_t gsum_bytes = static_cast<size_t>(K / kQ4MvGroupCols) * sizeof(float);
-            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, gsum_bytes, kGsumOffBytes);
-        }
-        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, kHdrSyncBytes, kHdrOffBytes);
+        // Single ioctl sync across the 17.5 KB X+gsum+header buffer eliminates 1-2 extra
+        // amdxdna ioctl round-trips per decode dispatch compared to split range syncs.
+        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
 
     bool finish_async_impl(AsyncOp& op, float* y_f32_out, uint16_t* y_bf16_out) {
@@ -957,7 +959,10 @@ private:
         const auto t_start = std::chrono::steady_clock::now();
         const uint64_t bytes_per_64_rows = q4mv_weight_bytes(kQ4MvRowGroup, K);
         double wait_accum_ms = 0.0;
-        run_.set_arg(3, w_bo.bo);
+        if (w_bo.bo_id == 0 || w_bo.bo_id != last_w_bo_id_) {
+            run_.set_arg(3, w_bo.bo);
+            last_w_bo_id_ = w_bo.bo_id;
+        }
         int prev_rows = -1;
 
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
@@ -981,7 +986,10 @@ private:
                 prev_rows = rows;
             }
 
-            run_.set_arg(1, *instr_bo);
+            if (instr_bo != last_instr_bo_) {
+                run_.set_arg(1, *instr_bo);
+                last_instr_bo_ = instr_bo;
+            }
             run_.start();
             const auto tw0 = std::chrono::steady_clock::now();
             const ert_cmd_state state = run_.wait();
@@ -1041,6 +1049,7 @@ private:
         }
         if (instr_cache_.size() >= kQ4MvMaxInstrCache) {
             instr_cache_.clear();
+            last_instr_bo_ = nullptr;
         }
         std::vector<uint32_t> patched;
         if (!patch_q4mv_insts(tpl_words_, patch_table_, N, K, w_off, y_off, patched)) {
@@ -1068,6 +1077,8 @@ private:
         patch_table_ = Q4MvPatchTable{};
         run_ = xrt::run{};
         instr_cache_.clear();
+        last_instr_bo_ = nullptr;
+        last_w_bo_id_ = 0;
         x_bo_ = xrt::bo{};
         y_bo_ = xrt::bo{};
         kernel_ = xrt::kernel{};
@@ -1083,6 +1094,9 @@ private:
     std::unordered_map<InstrKey, xrt::bo, InstrKeyHash> instr_cache_;
     // Declared after BOs and instr_cache_ so run_ is destroyed before the BOs it references.
     xrt::run run_;
+    xrt::bo* last_instr_bo_ = nullptr;
+    uint64_t last_w_bo_id_ = 0;
+    uint64_t next_bo_id_ = 0;
     int32_t* x_map_ = nullptr;
     float* y_map_ = nullptr;
     uint32_t ninstr_ = 0;
