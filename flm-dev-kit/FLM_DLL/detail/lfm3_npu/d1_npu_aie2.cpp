@@ -290,8 +290,10 @@ void Aie2Bridge::attention(uint16_t* o,
     #pragma omp parallel num_threads(nt)
     {
         static thread_local std::vector<float> scores;
+        static thread_local std::vector<int> allowed_ki;
         const size_t need_scores = static_cast<size_t>(std::max(1, active_k));
         if (scores.size() < need_scores) scores.resize(need_scores);
+        if (allowed_ki.size() < need_scores) allowed_ki.resize(need_scores);
         #pragma omp for schedule(static)
         for (int qi = 0; qi < Lq; ++qi) {
             uint16_t* orow = o + static_cast<size_t>(qi) * kHeads * kDH;
@@ -307,11 +309,11 @@ void Aie2Bridge::attention(uint16_t* o,
             __m512 qv[8];
             for (int i = 0; i < 8; ++i) qv[i] = load_bf16_as_f32_512(qh + i * 16);
 
-            float mx = -INFINITY;
+            float mx = -3.4e38f;
             int count = 0;
+            bool nonfinite = false;
             for (int ki = 0; ki < active_k; ++ki) {
                 if (!d1_attn_allows(qi, ki, mask)) {
-                    scores[static_cast<size_t>(ki)] = -INFINITY;
                     continue;
                 }
                 const uint16_t* kh = k + (static_cast<size_t>(ki) * kKvHeads + static_cast<size_t>(kv_h)) * kDH;
@@ -322,22 +324,28 @@ void Aie2Bridge::attention(uint16_t* o,
                     s1 = _mm512_fmadd_ps(qv[i + 1], load_bf16_as_f32_512(kh + (i + 1) * 16), s1);
                 }
                 const float s = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1)) * kScale;
-                scores[static_cast<size_t>(ki)] = s;
-                if (s > mx) mx = s;
+                if (!d1_is_finite_f32(s)) {
+                    nonfinite = true;
+                    break;
+                }
+                scores[static_cast<size_t>(count)] = s;
+                allowed_ki[static_cast<size_t>(count)] = ki;
+                if (count == 0 || s > mx) mx = s;
                 ++count;
             }
             uint16_t* oh = orow + static_cast<size_t>(h) * kDH;
-            if (count == 0 || !std::isfinite(mx)) {
+            if (count == 0 || nonfinite || !d1_is_finite_f32(mx)) {
                 std::memset(oh, 0, static_cast<size_t>(kDH) * sizeof(uint16_t));
                 continue;
             }
-            flm::q4nx::gqa_softmax_inplace(scores.data(), active_k, mx);
+            flm::q4nx::gqa_softmax_inplace(scores.data(), count, mx);
             __m512 acc[8];
             for (int i = 0; i < 8; ++i) acc[i] = _mm512_setzero_ps();
-            for (int ki = 0; ki < active_k; ++ki) {
-                const float p = scores[static_cast<size_t>(ki)];
+            for (int ci = 0; ci < count; ++ci) {
+                const float p = scores[static_cast<size_t>(ci)];
                 if (p == 0.0f) continue;
                 const __m512 pv = _mm512_set1_ps(p);
+                const int ki = allowed_ki[static_cast<size_t>(ci)];
                 const uint16_t* vh = v + (static_cast<size_t>(ki) * kKvHeads + static_cast<size_t>(kv_h)) * kDH;
                 for (int i = 0; i < 8; ++i) {
                     acc[i] = _mm512_fmadd_ps(pv, load_bf16_as_f32_512(vh + i * 16), acc[i]);

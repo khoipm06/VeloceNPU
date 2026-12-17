@@ -1227,6 +1227,13 @@ int main() {
                    "striped_kv_index rejects num_kv_heads < 2");
 
         // Bitwise finiteness helper must reject NaN/Inf even under -ffast-math.
+        check_true(host_is_finite_f32(0.42f), "host_is_finite_f32 accepts finite float");
+        check_true(!host_is_finite_f32(std::numeric_limits<float>::quiet_NaN()),
+                   "host_is_finite_f32 rejects NaN");
+        check_true(!host_is_finite_f32(std::numeric_limits<float>::infinity()),
+                   "host_is_finite_f32 rejects +Inf");
+        check_true(!host_is_finite_f32(-std::numeric_limits<float>::infinity()),
+                   "host_is_finite_f32 rejects -Inf");
         check_true(host_is_finite_f64(0.42), "host_is_finite_f64 accepts finite double");
         check_true(!host_is_finite_f64(std::numeric_limits<double>::quiet_NaN()),
                    "host_is_finite_f64 rejects NaN");

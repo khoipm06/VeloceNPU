@@ -692,9 +692,10 @@ int run_aie2_q4nx_avx512_tests() {
         std::mt19937 rng(202607);
         std::normal_distribution<float> dist(0.0f, 0.4f);
 
-        // 1. Bidirectional full (nkv=16 >= nthr, DH=64, odd L=23) and sliding-window (nkv=1 < nthr, DH=256, L=21, radius=4)
+        // 1. Bidirectional full & sliding-window across DH={64,128,256,512}, bulk_kv & shared-pack, rad={0,1,3,4,5}
         for (const auto& cfg : std::vector<std::array<int, 5>>{
-                 {23, 16, 16, 64, 0}, {19, 16, 8, 128, 0}, {21, 3, 1, 256, 4}, {18, 4, 2, 64, 3}}) {
+                 {23, 16, 16, 64, 0}, {19, 16, 8, 128, 0}, {21, 3, 1, 256, 4}, {18, 4, 2, 64, 3},
+                 {19, 16, 16, 64, 1}, {21, 8, 1, 128, 1}, {23, 4, 1, 512, 5}}) {
             const int L = cfg[0], rad = cfg[4];
             const uint32_t nh = static_cast<uint32_t>(cfg[1]);
             const uint32_t nkv = static_cast<uint32_t>(cfg[2]);
@@ -745,24 +746,37 @@ int run_aie2_q4nx_avx512_tests() {
                        "avx512 packed gqa_bidirectional L=" + std::to_string(L) + " dh=" + std::to_string(dh) +
                        " rad=" + std::to_string(rad) + " cos=" + std::to_string(cos));
             if (rad > 0) {
-                // Out-of-window NaN poisoning must not leak through paired v_pair slots.
+                // Out-of-window NaN poisoning at tail must not leak into rows [0, 1] (exercising 2q window step).
                 auto k_p = k, v_p = v;
                 std::fill_n(k_p.data() + static_cast<size_t>(L - 1) * nkv * dh, nkv * dh, 0x7FC0u);
                 std::fill_n(v_p.data() + static_cast<size_t>(L - 1) * nkv * dh, nkv * dh, 0x7FC0u);
                 std::vector<uint16_t> out_p(q.size(), 0);
                 gqa_bidirectional_attention_host(out_p.data(), q.data(), k_p.data(), v_p.data(), L, nh, nkv, dh, scale, rad);
-                bool row0_ok = true;
-                for (uint32_t c = 0; c < nh * dh; ++c) {
-                    if (out_p[c] != out[c]) { row0_ok = false; break; }
+                bool head_ok = true;
+                for (uint32_t c = 0; c < 2u * nh * dh; ++c) {
+                    if (out_p[c] != out[c]) { head_ok = false; break; }
                 }
-                check_true(row0_ok, "avx512 packed sliding bidirectional row0 immune to out-of-window NaN");
+                check_true(head_ok, "avx512 packed sliding bidirectional rows 0..1 immune to tail out-of-window NaN");
+                // Symmetric poisoning at k=0 must not leak into the final two rows [L-2, L-1].
+                auto k_p0 = k, v_p0 = v;
+                std::fill_n(k_p0.data(), nkv * dh, 0x7FC0u);
+                std::fill_n(v_p0.data(), nkv * dh, 0x7FC0u);
+                std::vector<uint16_t> out_p0(q.size(), 0);
+                gqa_bidirectional_attention_host(out_p0.data(), q.data(), k_p0.data(), v_p0.data(), L, nh, nkv, dh, scale, rad);
+                bool tail_ok = true;
+                const size_t tail_off = static_cast<size_t>(L - 2) * nh * dh;
+                for (size_t c = tail_off; c < out.size(); ++c) {
+                    if (out_p0[c] != out[c]) { tail_ok = false; break; }
+                }
+                check_true(tail_ok, "avx512 packed sliding bidirectional rows L-2..L-1 immune to head out-of-window NaN");
             }
         }
 
-        // 2. Striped causal GQA fast path (n=19, pos0=5, 16Q/8KV, DH=64 & DH=128) + future NaN poisoning
-        for (uint32_t dh : {64u, 128u}) {
-            const uint32_t nh = 16, nkv = 8, max_l = 32;
-            const int pos0 = 5, n = 19, total = pos0 + n;
+        // 2. Striped causal GQA fast path (4q DH=64 bulk & shared-pack + 2q DH=128) + future NaN poisoning
+        for (const auto& scfg : std::vector<std::array<uint32_t, 3>>{
+                 {16u, 8u, 64u}, {8u, 2u, 64u}, {16u, 8u, 128u}}) {
+            const uint32_t nh = scfg[0], nkv = scfg[1], dh = scfg[2], max_l = 32;
+            const int pos0 = 5, n = 23, total = pos0 + n;
             const uint32_t dq = nh * dh, dk = nkv * dh;
             const size_t band = static_cast<size_t>(max_l) * (dk / 2);
             const size_t k03 = 0, k47 = band, v03 = 2 * band, v47 = 3 * band;
@@ -817,10 +831,10 @@ int run_aie2_q4nx_avx512_tests() {
                        "avx512 packed gqa_attention_host dh=" + std::to_string(dh) + " cos=" + std::to_string(cos));
         }
 
-        // 3. Linear global GQA fast path (n=19, pos0=4, 16Q/2KV, DH=128, odd total=23)
-        {
-            const uint32_t nh = 16, nkv = 2, dh = 128;
-            const int pos0 = 4, n = 19, total = pos0 + n;
+        // 3. Linear global GQA fast path (4q DH=64 + 2q DH=128, n=23, pos0=4, odd total=27)
+        for (uint32_t dh : {64u, 128u}) {
+            const uint32_t nh = 16, nkv = 2;
+            const int pos0 = 4, n = 23, total = pos0 + n;
             const uint32_t dq = nh * dh, dk = nkv * dh;
             const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
             std::vector<uint16_t> q(static_cast<size_t>(n) * dq);

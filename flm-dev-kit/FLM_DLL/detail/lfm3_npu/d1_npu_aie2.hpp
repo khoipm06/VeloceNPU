@@ -43,6 +43,10 @@ inline float bf16_to_f32(uint16_t b) {
     return std::bit_cast<float>(static_cast<uint32_t>(b) << 16);
 }
 
+inline bool d1_is_finite_f32(float f) noexcept {
+    return (std::bit_cast<uint32_t>(f) & 0x7F800000U) != 0x7F800000U;
+}
+
 inline uint16_t f32_to_bf16(float f) {
     uint32_t u = std::bit_cast<uint32_t>(f);
     if ((u & 0x7fffffffU) > 0x7f800000U) {
@@ -323,11 +327,12 @@ inline void d1_attention_scalar(uint16_t* o,
         for (int h = 0; h < kHeads; ++h) {
             const int kv_h = h / kGroup;
             const uint16_t* qh = qrow + static_cast<size_t>(h) * kDH;
-            float mx = -INFINITY;
+            float mx = -3.4e38f;
             int count = 0;
+            bool nonfinite = false;
             for (int ki = 0; ki < active_k; ++ki) {
                 if (!d1_attn_allows(qi, ki, mask)) {
-                    scores[static_cast<size_t>(ki)] = -INFINITY;
+                    scores[static_cast<size_t>(ki)] = 0.0f;
                     continue;
                 }
                 const uint16_t* kh = k + (static_cast<size_t>(ki) * kKvHeads + static_cast<size_t>(kv_h)) * kDH;
@@ -336,18 +341,22 @@ inline void d1_attention_scalar(uint16_t* o,
                     dot += bf16_to_f32(qh[d]) * bf16_to_f32(kh[d]);
                 }
                 const float s = dot * kScale;
+                if (!d1_is_finite_f32(s)) {
+                    nonfinite = true;
+                    break;
+                }
                 scores[static_cast<size_t>(ki)] = s;
-                if (s > mx) mx = s;
+                if (count == 0 || s > mx) mx = s;
                 ++count;
             }
             uint16_t* oh = orow + static_cast<size_t>(h) * kDH;
-            if (count == 0 || !std::isfinite(mx)) {
+            if (count == 0 || nonfinite || !d1_is_finite_f32(mx)) {
                 std::memset(oh, 0, static_cast<size_t>(kDH) * sizeof(uint16_t));
                 continue;
             }
             float sum = 0.0f;
             for (int ki = 0; ki < active_k; ++ki) {
-                if (scores[static_cast<size_t>(ki)] == -INFINITY) {
+                if (!d1_attn_allows(qi, ki, mask)) {
                     scores[static_cast<size_t>(ki)] = 0.0f;
                 } else {
                     const float p = std::exp(scores[static_cast<size_t>(ki)] - mx);

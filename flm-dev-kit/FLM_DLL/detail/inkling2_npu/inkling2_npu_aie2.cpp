@@ -373,8 +373,8 @@ public:
                     for (int j = 0; j < L; ++j) sc[j] += qd * kd[j];
 #endif
                 }
-                float mx = -INFINITY;
-                for (int j = 0; j < L; ++j) mx = std::max(mx, sc[j]);
+                float mx = sc[0];
+                for (int j = 1; j < L; ++j) mx = std::max(mx, sc[j]);
                 flm::q4nx::gqa_softmax_inplace(sc.data(), L, mx);
                 const float* V = vv.data() + static_cast<size_t>(hd) * L * HDIM;
                 float* o = att.data() + static_cast<size_t>(t) * DIM + hd * HDIM;

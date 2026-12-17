@@ -2120,6 +2120,19 @@ void test_d1_bfp16_w16_q4k_and_attn_masks_scalar() {
         v[4 * 4 * 128 + 0] = f32_to_bf16(3.0f);
         d1_attention_scalar(o.data(), q.data(), k.data(), v.data(), 6, 6, treem);
         check_true(std::fabs(bf16_to_f32(o[4 * 16 * 128 + 0]) - 2.0f) < 1e-2f, "d1 tree attention masks sibling branch");
+
+        // Bitwise IEEE-754 finiteness guard immune to -ffast-math / -ffinite-math-only.
+        check_true(d1_is_finite_f32(0.0f) && d1_is_finite_f32(-3.4e38f), "d1_is_finite_f32 accepts finite floats");
+        check_true(!d1_is_finite_f32(std::bit_cast<float>(0x7FC00000U)), "d1_is_finite_f32 rejects qNaN");
+        check_true(!d1_is_finite_f32(std::bit_cast<float>(0x7F800000U)), "d1_is_finite_f32 rejects +Inf");
+        check_true(!d1_is_finite_f32(std::bit_cast<float>(0xFF800000U)), "d1_is_finite_f32 rejects -Inf");
+
+        // Non-finite score in an allowed key must zero the head output cleanly instead of propagating NaN.
+        std::vector<uint16_t> q_nan = q, k_nan = k, o_nan(6 * 16 * 128, 0xFFFF);
+        k_nan[0 * 4 * 128 + 0] = 0x7FC0u;
+        q_nan[4 * 16 * 128 + 0] = f32_to_bf16(1.0f);
+        d1_attention_scalar(o_nan.data(), q_nan.data(), k_nan.data(), v.data(), 6, 6, treem);
+        check_true(o_nan[4 * 16 * 128 + 0] == 0u, "d1_attention_scalar zeroes output on non-finite score");
     }
 
     // 5. Tanh-GELU check (SigLIP2 V_FC1).
