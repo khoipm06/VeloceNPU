@@ -23,6 +23,7 @@
 #include "eg2_launch.hpp"
 #include "eg2_swa.hpp"
 #include "eg2_vision.hpp"
+#include "embedding_gemma2_npu_aie2.hpp"
 #include "tensor_utils/safe_tensors.hpp"
 #include "utils/utils.hpp"
 #include <algorithm>
@@ -119,8 +120,13 @@ struct embedding_gemma2_npu::Impl {
     eg2_tower::eg2_tower_cfg tower_cfg;
     std::unique_ptr<eg2_tower::EG2_VisionTower> vision;
     std::unique_ptr<eg2_tower::EG2_AudioTower> audio;
+    std::unique_ptr<eg2_aie2::Aie2Engine> aie2;
 
     Impl(LM_Config c, npu_xclbin_manager* n) : config(c), npu(n) {
+        if (npu && npu->get_device_gen() == npu_device::device_npu1) {
+            aie2 = std::make_unique<eg2_aie2::Aie2Engine>(config, npu);
+            return;
+        }
         const nlohmann::json& tc = config.sub("text_config");
         L = cfg_get<uint32_t>(tc, "num_hidden_layers", 0);
         eps = cfg_get<float>(tc, "rms_norm_eps", 1e-6f);
@@ -221,6 +227,7 @@ struct embedding_gemma2_npu::Impl {
     }
 
     void load_weights(Q4NX& q4nx) {
+        if (aie2) { aie2->load_weights(q4nx); return; }
         check_tensor(q4nx, "model.embed_tokens.weight", "BF16", (size_t)cfg_get<uint32_t>(config.sub("text_config"), "vocab_size", 0) * D * 2);
         q4nx.load_weights(emb, "model.embed_tokens.weight");
         final_norm = load_f32(q4nx, "model.norm.weight", D);
@@ -313,6 +320,7 @@ struct embedding_gemma2_npu::Impl {
     }
 
     std::vector<float> encode_images(const eg2_image_payload_t& p) {
+        if (aie2) return aie2->encode_images(p);
         if (!vision) throw std::runtime_error("embedding_gemma2: the package has no vision tower");
         if (p.num_images == 0) return {};
         if (p.pixel_values.size() != p.num_images || p.valid_patch_size_per_image.size() != p.num_images ||
@@ -332,6 +340,7 @@ struct embedding_gemma2_npu::Impl {
     }
 
     std::vector<float> encode_audios(const eg2_audio_payload_t& p) {
+        if (aie2) return aie2->encode_audios(p);
         if (!audio) throw std::runtime_error("embedding_gemma2: the package has no audio tower");
         if (p.num_audios == 0) return {};
         if (p.mel_spectrograms.size() != p.num_audios || p.mel_spectrogram_frames_per_audio.size() != p.num_audios ||
@@ -733,6 +742,7 @@ struct embedding_gemma2_npu::Impl {
 
     std::vector<float> run(const std::vector<int>& ids, const std::vector<eg2_embed_span>& spans,
                            std::vector<std::vector<float>>* hidden) {
+        if (aie2) return aie2->run(ids, spans, hidden);
         const int n = (int)ids.size();
         if (n < 1 || n > MAX_TOKENS) throw std::invalid_argument("embedding_gemma2: input length out of range");
         const uint32_t vocab = (uint32_t)(emb.size() / D);
@@ -1036,8 +1046,8 @@ std::vector<float> embedding_gemma2_npu::encode_images(const eg2_image_payload_t
 
 std::vector<float> embedding_gemma2_npu::encode_audios(const eg2_audio_payload_t& audios) { return _impl->encode_audios(audios); }
 
-bool embedding_gemma2_npu::has_vision() const { return _impl->vision != nullptr; }
+bool embedding_gemma2_npu::has_vision() const { return _impl->aie2 ? _impl->aie2->has_vision() : (_impl->vision != nullptr); }
 
-bool embedding_gemma2_npu::has_audio() const { return _impl->audio != nullptr; }
+bool embedding_gemma2_npu::has_audio() const { return _impl->aie2 ? _impl->aie2->has_audio() : (_impl->audio != nullptr); }
 
 int embedding_gemma2_npu::embedding_dim() const { return (int)OUT_DIM; }

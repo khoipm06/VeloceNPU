@@ -657,10 +657,11 @@ private:
         const size_t b_bytes = static_cast<size_t>(rt.shape.N) * rt.shape.K * sizeof(uint16_t);
         const size_t c_bytes = static_cast<size_t>(rt.shape.M) * rt.shape.N * sizeof(float);
 
-        // Use 16 A-pool slots for small-A overlays (<= 256 KiB/slot, e.g. 128x512, 256x512)
-        // so 9..16 M-strip GEMMs (Whisper M=1500, EmbedGemma M=2048) retain 100% A-tile reuse
+        // Use 16 A-pool slots for overlays up to 1 MiB/slot (all 5 compiled overlays: up to
+        // 256x2048 BF16 = 1 MiB, max 16 MiB per overlay) so 9..16 M-strip GEMMs (Whisper M=1500,
+        // EmbedGemma/Vision M=2048..2304, long LFM3 prefill M<=4096) retain 100% A-tile reuse
         // across N tiles instead of FIFO-thrashing an 8-slot pool.
-        rt.a_pool_slots = (a_bytes <= 256u * 1024u) ? kMaxAPoolSlots : 8;
+        rt.a_pool_slots = (a_bytes <= 1024u * 1024u) ? kMaxAPoolSlots : 8;
         for (int as = 0; as < rt.a_pool_slots; ++as) {
             rt.a_bo[as] = xrt::bo(*device_, a_bytes, xrt::bo::flags::host_only, rt.kernel.group_id(3));
             rt.a_map[as] = rt.a_bo[as].map<uint16_t*>();
