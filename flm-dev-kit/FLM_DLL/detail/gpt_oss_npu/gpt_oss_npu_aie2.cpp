@@ -354,20 +354,16 @@ void mxfp4_host_matmul(uint16_t* y,
     }
 }
 
-void apply_yarn_rope(uint16_t* x, int L, int L_begin, int num_heads, int head_dim, const float* inv_freq) {
+void apply_yarn_rope(uint16_t* x, int L, int num_heads, int head_dim,
+                     const float* rope_cos_ptr, const float* rope_sin_ptr) {
     const int half    = head_dim / 2;
     const int stride  = num_heads * head_dim;
     const int threads = flm::q4nx::host_threads();
 
     #pragma omp parallel for num_threads(threads) schedule(static) if (L >= 4)
     for (int l = 0; l < L; ++l) {
-        const int pos = L_begin + l;
-        float cos_v[32], sin_v[32];
-        for (int i = 0; i < half; ++i) {
-            const float ang = inv_freq[i] * static_cast<float>(pos);
-            cos_v[i]        = std::cos(ang) * GPTOSS_ROPE_SCALING;
-            sin_v[i]        = std::sin(ang) * GPTOSS_ROPE_SCALING;
-        }
+        const float* cos_v = rope_cos_ptr + static_cast<size_t>(l) * half;
+        const float* sin_v = rope_sin_ptr + static_cast<size_t>(l) * half;
         uint16_t* row = x + static_cast<size_t>(l) * stride;
         for (int h = 0; h < num_heads; ++h) {
             uint16_t* xl = row + h * head_dim;
@@ -412,7 +408,7 @@ void gqa_with_sinks_and_window(uint16_t* attn_out,
 
     #pragma omp parallel num_threads(threads)
     {
-        std::vector<float> scores;
+        static thread_local std::vector<float> scores;
         alignas(64) float acc[64];
 
         #pragma omp for schedule(dynamic, 1)
@@ -445,7 +441,18 @@ void gqa_with_sinks_and_window(uint16_t* attn_out,
             }
 
             float sum = std::exp(sink_v - mx);
-            for (int ki = 0; ki < k_len; ++ki) {
+            int ki = 0;
+#if FLM_Q4NX_HAS_AVX512
+            const __m512 mx_v = _mm512_set1_ps(mx);
+            __m512 sv = _mm512_setzero_ps();
+            for (; ki + 16 <= k_len; ki += 16) {
+                const __m512 ev = flm::q4nx::exp_ps_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores.data() + ki), mx_v));
+                _mm512_storeu_ps(scores.data() + ki, ev);
+                sv = _mm512_add_ps(sv, ev);
+            }
+            sum += _mm512_reduce_add_ps(sv);
+#endif
+            for (; ki < k_len; ++ki) {
                 const float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
                 scores[static_cast<size_t>(ki)] = e;
                 sum += e;
@@ -603,20 +610,21 @@ void Aie2Bridge::forward_layers(bf16* x_seq,
 
     auto* x_u16 = reinterpret_cast<uint16_t*>(x_seq);
 
-    std::vector<uint16_t> x_norm(static_cast<size_t>(L) * D_pad, 0);
-    std::vector<uint16_t> q_buf(static_cast<size_t>(L) * dq, 0);
-    std::vector<uint16_t> k_buf(static_cast<size_t>(L) * dk, 0);
-    std::vector<uint16_t> v_buf(static_cast<size_t>(L) * dv, 0);
-    std::vector<uint16_t> attn_out(static_cast<size_t>(L) * dq, 0);
-    std::vector<uint16_t> o_buf(static_cast<size_t>(L) * D_real, 0);
-    std::vector<float>    mlp_acc(static_cast<size_t>(L) * D_real, 0.0f);
+    static thread_local std::vector<uint16_t> x_norm, q_buf, k_buf, v_buf, attn_out, o_buf;
+    static thread_local std::vector<float>    mlp_acc;
+    static thread_local std::vector<uint16_t> slide_k, slide_v, exp_x, exp_g, exp_u, exp_d;
+    auto ensure_u16 = [](std::vector<uint16_t>& b, size_t n) { if (b.size() < n) b.resize(n); };
+    ensure_u16(x_norm, static_cast<size_t>(L) * D_pad);
+    ensure_u16(q_buf, static_cast<size_t>(L) * dq);
+    ensure_u16(k_buf, static_cast<size_t>(L) * dk);
+    ensure_u16(v_buf, static_cast<size_t>(L) * dv);
+    ensure_u16(attn_out, static_cast<size_t>(L) * dq);
+    ensure_u16(o_buf, static_cast<size_t>(L) * D_real);
+    if (mlp_acc.size() < static_cast<size_t>(L) * D_real) mlp_acc.resize(static_cast<size_t>(L) * D_real);
 
-    std::vector<uint16_t> slide_k;
-    std::vector<uint16_t> slide_v;
-    std::vector<uint16_t> exp_x;
-    std::vector<uint16_t> exp_g;
-    std::vector<uint16_t> exp_u;
-    std::vector<uint16_t> exp_d;
+    static thread_local std::vector<float> rope_cos, rope_sin;
+    flm::q4nx::fill_rope_tables(rope_cos, rope_sin, inv_freq, static_cast<int>(GPTOSS_HEAD_DIM) / 2,
+                                L_begin, L, GPTOSS_ROPE_SCALING);
 
     const int threads = flm::q4nx::host_threads();
 
@@ -643,9 +651,9 @@ void Aie2Bridge::forward_layers(bf16* x_seq,
         impl_->q41_mm(k_buf.data(), dk, x_norm.data(), D_pad, w_k, k_bias, L, D_pad, dk, dk, 4);
         impl_->q41_mm(v_buf.data(), dv, x_norm.data(), D_pad, w_v, v_bias, L, D_pad, dv, dv, 4);
 
-        // 3. YaRN RoPE on Q and K
-        apply_yarn_rope(q_buf.data(), L, L_begin, NUM_ATTN_HEADS, static_cast<int>(GPTOSS_HEAD_DIM), inv_freq);
-        apply_yarn_rope(k_buf.data(), L, L_begin, NUM_KV_HEADS,   static_cast<int>(GPTOSS_HEAD_DIM), inv_freq);
+        // 3. YaRN RoPE on Q and K (using precomputed per-chunk tables)
+        apply_yarn_rope(q_buf.data(), L, NUM_ATTN_HEADS, static_cast<int>(GPTOSS_HEAD_DIM), rope_cos.data(), rope_sin.data());
+        apply_yarn_rope(k_buf.data(), L, NUM_KV_HEADS,   static_cast<int>(GPTOSS_HEAD_DIM), rope_cos.data(), rope_sin.data());
 
         // 4. KV cache update + Causal GQA with Attention Sinks & Sliding Window
         auto* kv_u16 = reinterpret_cast<uint16_t*>(lw.kv_cache);
@@ -653,8 +661,10 @@ void Aie2Bridge::forward_layers(bf16* x_seq,
             const int hist_start = std::max(0, L_begin - SLIDING_WINDOW);
             const int hist_len   = L_begin - hist_start;
             const int total_keys = hist_len + L;
-            slide_k.resize(static_cast<size_t>(total_keys) * dk);
-            slide_v.resize(static_cast<size_t>(total_keys) * dv);
+            const size_t need_sk = static_cast<size_t>(total_keys) * dk;
+            const size_t need_sv = static_cast<size_t>(total_keys) * dv;
+            if (slide_k.size() < need_sk) slide_k.resize(need_sk);
+            if (slide_v.size() < need_sv) slide_v.resize(need_sv);
 
             const uint16_t* sk03 = kv_u16 + s_K03_off;
             const uint16_t* sk47 = kv_u16 + s_K47_off;
@@ -766,7 +776,7 @@ void Aie2Bridge::forward_layers(bf16* x_seq,
         }
 
         // 8. MXFP4 MoE experts + GPT-OSS QuickGELU-GLU + weighted accumulation
-        std::memset(mlp_acc.data(), 0, mlp_acc.size() * sizeof(float));
+        std::memset(mlp_acc.data(), 0, static_cast<size_t>(L) * D_real * sizeof(float));
         const auto* gate_b_all = reinterpret_cast<const uint16_t*>(lw.host_gate_bias);
         const auto* up_b_all   = reinterpret_cast<const uint16_t*>(lw.host_up_bias);
         const auto* down_b_all = reinterpret_cast<const uint16_t*>(lw.host_down_bias);

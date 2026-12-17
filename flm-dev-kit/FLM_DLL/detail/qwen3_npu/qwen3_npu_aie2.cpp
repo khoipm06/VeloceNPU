@@ -451,7 +451,8 @@ buffer<bf16> qwen3_npu::Impl::_aie2_prefill(std::vector<int>& ids) {
 
 buffer<bf16> qwen3_npu::Impl::_aie2_get_logits(buffer<bf16>& predict) {
     auto& st = *this->aie2;
-    std::vector<uint16_t> last(desc.D);
+    auto& last = st.scratch.last;
+    if (last.size() < static_cast<size_t>(desc.D)) last.resize(static_cast<size_t>(desc.D));
     flm::q4nx::rms_norm_vec(last.data(), flm::q4nx::u16p(predict.data()),
                             flm::q4nx::u16p(final_rms_weight.data()),
                             static_cast<int>(desc.D), st.rms_eps);

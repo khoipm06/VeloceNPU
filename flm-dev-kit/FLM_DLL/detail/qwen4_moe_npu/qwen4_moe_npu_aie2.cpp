@@ -349,10 +349,21 @@ void Aie2MmBackend::hc(int il, int mixer, const float* xn, int T, float* gate) {
     const q4m::hc_mixer& m = (mixer == 2 || il >= q4m::NL)
                                  ? w_.hc_head
                                  : (mixer == 0 ? w_.layer[il].hc_attn : w_.layer[il].hc_ffn);
-    std::vector<float> lo(static_cast<size_t>(T) * q4m::HC_RANK);
+    const size_t lo_sz = static_cast<size_t>(T) * q4m::HC_RANK;
+    static thread_local std::vector<float> lo;
+    if (lo.size() < lo_sz) lo.resize(lo_sz);
     bridge_.qmat_mm(m.down, xn, T, lo.data(), q4m::HC_RANK);
-    for (float& v : lo) {
-        v = silu_f32(v / static_cast<float>(q4m::HC));
+    const float inv_hc = 1.0f / static_cast<float>(q4m::HC);
+    size_t i = 0;
+#if FLM_Q4NX_HAS_AVX512
+    const __m512 scale_v = _mm512_set1_ps(inv_hc);
+    for (; i + 16 <= lo_sz; i += 16) {
+        const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(lo.data() + i), scale_v);
+        _mm512_storeu_ps(lo.data() + i, flm::q4nx::silu_ps_avx512(v));
+    }
+#endif
+    for (; i < lo_sz; ++i) {
+        lo[i] = silu_f32(lo[i] * inv_hc);
     }
     bridge_.qmat_mm(m.up, lo.data(), T, gate, q4m::HCD);
 }
@@ -387,19 +398,33 @@ void Aie2MmBackend::moe(int il,
     const int threads           = flm::q4nx::host_threads();
 
     // Shared expert (Q8_0): 16-core AIE2 GEMM for T >= prefill_min
-    std::vector<float> sg(static_cast<size_t>(T) * q4m::SFF);
-    std::vector<float> su(static_cast<size_t>(T) * q4m::SFF);
-    std::vector<float> sd(static_cast<size_t>(T) * q4m::D);
+    const size_t sh_ff = static_cast<size_t>(T) * q4m::SFF;
+    const size_t sh_d  = static_cast<size_t>(T) * q4m::D;
+    static thread_local std::vector<float> sg, su, sd, routed, xe, g, u, dn;
+    if (sg.size() < sh_ff) sg.resize(sh_ff);
+    if (su.size() < sh_ff) su.resize(sh_ff);
+    if (sd.size() < sh_d)  sd.resize(sh_d);
     bridge_.qmat_mm(L.sh_gate, x, T, sg.data(), q4m::SFF);
     bridge_.qmat_mm(L.sh_up, x, T, su.data(), q4m::SFF);
-    for (size_t i = 0; i < sg.size(); ++i) {
-        sg[i] = silu_f32(sg[i]) * su[i];
-    }
+    auto swiglu_f32_inplace = [](float* gp, const float* up, size_t cnt) {
+        size_t i = 0;
+#if FLM_Q4NX_HAS_AVX512
+        for (; i + 16 <= cnt; i += 16) {
+            const __m512 gv = _mm512_loadu_ps(gp + i);
+            const __m512 uv = _mm512_loadu_ps(up + i);
+            _mm512_storeu_ps(gp + i, _mm512_mul_ps(flm::q4nx::silu_ps_avx512(gv), uv));
+        }
+#endif
+        for (; i < cnt; ++i) {
+            gp[i] = silu_f32(gp[i]) * up[i];
+        }
+    };
+    swiglu_f32_inplace(sg.data(), su.data(), sh_ff);
     bridge_.qmat_mm(L.sh_down, sg.data(), T, sd.data(), q4m::D);
 
     // Pre-quantized VNNI host-MoE path (qwen4-lowmem:35b-a3b)
     if (L.host_moe.valid()) {
-        std::vector<float> routed(static_cast<size_t>(T) * q4m::D);
+        if (routed.size() < sh_d) routed.resize(sh_d);
         q4m::vnni::eval_host_moe_batch(
             routed.data(), x, top, topw, L.host_moe, T, q4m::D, q4m::FF, q4m::NE, q4m::TOPK);
         #pragma omp parallel for num_threads(threads) schedule(static) if (T >= 4)
@@ -426,10 +451,12 @@ void Aie2MmBackend::moe(int il,
     }
 
     const int R = T * q4m::TOPK;
-    std::vector<float> xe(static_cast<size_t>(R) * q4m::D);
-    std::vector<float> g(static_cast<size_t>(R) * q4m::FF);
-    std::vector<float> u(static_cast<size_t>(R) * q4m::FF);
-    std::vector<float> dn(static_cast<size_t>(R) * q4m::D);
+    const size_t r_d  = static_cast<size_t>(R) * q4m::D;
+    const size_t r_ff = static_cast<size_t>(R) * q4m::FF;
+    if (xe.size() < r_d)  xe.resize(r_d);
+    if (g.size()  < r_ff) g.resize(r_ff);
+    if (u.size()  < r_ff) u.resize(r_ff);
+    if (dn.size() < r_d)  dn.resize(r_d);
 
     #pragma omp parallel for num_threads(threads) schedule(static) if (R >= 16)
     for (int i = 0; i < R; ++i) {
@@ -449,9 +476,7 @@ void Aie2MmBackend::moe(int il,
         float* gr       = g.data() + r0 * q4m::FF;
         const float* ur = u.data() + r0 * q4m::FF;
         const size_t sz = static_cast<size_t>(n) * q4m::FF;
-        for (size_t i = 0; i < sz; ++i) {
-            gr[i] = silu_f32(gr[i]) * ur[i];
-        }
+        swiglu_f32_inplace(gr, ur, sz);
         bridge_.qmat_mm(L.down_exps.rows(e * q4m::D / q4m::QROWS, q4m::D),
                         gr, n, dn.data() + r0 * q4m::D, q4m::D);
     }

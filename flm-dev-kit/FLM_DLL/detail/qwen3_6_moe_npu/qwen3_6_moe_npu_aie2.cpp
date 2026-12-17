@@ -165,7 +165,16 @@ void rope_rms_batch_bf16(uint16_t* tensor, int D, const std::vector<int>& input_
     const int threads   = flm::q4nx::host_threads();
     #pragma omp parallel for num_threads(threads) schedule(static) if (L >= 4)
     for (int ll = 0; ll < L; ++ll) {
-        std::vector<float> lc(half_rope), ls(half_rope);
+        float lc_stack[128], ls_stack[128];
+        std::vector<float> lc_dyn, ls_dyn;
+        float* lc = lc_stack;
+        float* ls = ls_stack;
+        if (half_rope > 128) {
+            lc_dyn.resize(static_cast<size_t>(half_rope));
+            ls_dyn.resize(static_cast<size_t>(half_rope));
+            lc = lc_dyn.data();
+            ls = ls_dyn.data();
+        }
         const int idxs[3] = {input_idx[ll * 3 + 0], input_idx[ll * 3 + 1], input_idx[ll * 3 + 2]};
         int r3 = 0;
         for (int j = 0; j < half_rope; ++j) {
@@ -191,8 +200,8 @@ void rope_rms_batch_bf16(uint16_t* tensor, int D, const std::vector<int>& input_
             for (; j + 16 <= half_rope; j += 16) {
                 const __m512 lv = load_bf16_as_f32_512(xl + j);
                 const __m512 rv = load_bf16_as_f32_512(xr + j);
-                const __m512 cv = _mm512_loadu_ps(lc.data() + j);
-                const __m512 sv = _mm512_loadu_ps(ls.data() + j);
+                const __m512 cv = _mm512_loadu_ps(lc + j);
+                const __m512 sv = _mm512_loadu_ps(ls + j);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(xl + j), f32_to_bf16_rne_512(_mm512_sub_ps(_mm512_mul_ps(lv, cv), _mm512_mul_ps(rv, sv))));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(xr + j), f32_to_bf16_rne_512(_mm512_add_ps(_mm512_mul_ps(lv, sv), _mm512_mul_ps(rv, cv))));
             }
