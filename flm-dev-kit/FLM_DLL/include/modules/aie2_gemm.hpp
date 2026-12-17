@@ -109,13 +109,16 @@ struct GemmStats {
 /// \brief Canonical catalog of compiled 16-core AIE2 overlays.
 /// Index 0 (`128x512x512`) is the mandatory universal base tile; remaining entries are
 /// opportunistic high-throughput tiles loaded in priority order as hw_context slots permit.
+/// The three M=256 tiles (`256x2048x2048`, `256x2048x512`, `256x512x2048`) precede
+/// `128x2048x2048` so 4-overlay chat budgets (4 GEMM + 1 Q4MV + 1 spare slot <= 6) retain both
+/// N-tail and K-tail high-throughput overlays for non-2048-multiple dims (e.g. K=1024, 3072, 7680, 11008).
 inline std::vector<OverlayShape> default_overlay_catalog() {
     return {
         {128, 512, 512, 0.148},
         {256, 2048, 2048, 1.056},
-        {128, 2048, 2048, 0.594},
         {256, 2048, 512, 0.368},
         {256, 512, 2048, 0.370},
+        {128, 2048, 2048, 0.594},
     };
 }
 
@@ -479,6 +482,7 @@ inline std::vector<TileJob> plan_gemm_tiles(
         const int cost_m = uniform_m256 ? 256 : strip_m;
 
         std::vector<TileJob> strip_jobs;
+        int primary_oi = -1;
         for (const auto& [k0, k_blk] : k_blocks) {
             for (const auto& [n0, n_blk] : n_blocks) {
                 int best_idx = -1;
@@ -495,11 +499,21 @@ inline std::vector<TileJob> plan_gemm_tiles(
                     const int64_t n_iters = (static_cast<int64_t>(n_blk) + ov.N - 1) / ov.N;
                     const int64_t m_iters = (static_cast<int64_t>(cost_m) + ov.M - 1) / ov.M;
                     const bool kn_padded = ((k_blk % ov.K) != 0) || ((n_blk % ov.N) != 0);
-                    // Prefer exact non-padded tiles when estimated time is close (e.g. 1536 -> 3x512 vs 1x2048),
-                    // while allowing padded large tiles to replace fragmented multi-dispatch 128x512x512 tilings.
-                    const double pad_factor = kn_padded ? 1.10 : 1.0;
+                    // Account for real AIE2 host/runtime costs alongside raw NPU kernel time:
+                    // 1) Mild tie-break (3%) favoring exact tiles when costs are virtually equal.
+                    // 2) Extra FP32 c_bo FROM_DEVICE CLFLUSH + accum_buf_ RMW per additional K-tile
+                    //    within a block (~0.10 ms per MiB of FP32 c_bo: +0.20 ms for 256x2048).
+                    // 3) Amortized XRT hw_context switch cost (~0.16 ms/block) when mixing a second
+                    //    overlay alongside the strip's primary overlay.
+                    const double pad_factor = kn_padded ? 1.03 : 1.0;
+                    const double c_bo_mb =
+                        (static_cast<double>(ov.M) * static_cast<double>(ov.N) * 4.0) / (1024.0 * 1024.0);
+                    const double extra_k_cbo_ms =
+                        static_cast<double>(k_iters - 1) * static_cast<double>(m_iters * n_iters) * (0.10 * c_bo_mb);
+                    const double ctx_switch_ms = (primary_oi >= 0 && oi != primary_oi) ? 0.16 : 0.0;
                     const double cost = static_cast<double>(m_iters) * static_cast<double>(k_iters) *
-                                        static_cast<double>(n_iters) * ov.est_ms * pad_factor;
+                                        static_cast<double>(n_iters) * ov.est_ms * pad_factor +
+                                        extra_k_cbo_ms + ctx_switch_ms;
                     if (best_idx < 0 || cost < best_cost) {
                         best_cost = cost;
                         best_idx = oi;
@@ -507,6 +521,9 @@ inline std::vector<TileJob> plan_gemm_tiles(
                 }
                 if (best_idx < 0) {
                     return {};
+                }
+                if (primary_oi < 0) {
+                    primary_oi = best_idx;
                 }
                 const auto& ov = overlays[best_idx];
                 for (int64_t dm = 0; dm < strip_m; dm += ov.M) {

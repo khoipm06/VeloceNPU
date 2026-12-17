@@ -135,9 +135,18 @@ void test_tile_planner() {
     check_true(single_128.size() == 1 && full_catalog[single_128[0].overlay_idx].M == 128,
                "128x2048x2048 picks 1x 128x2048x2048 overlay");
 
-    // 256x7680x2048 (LFM3 down_proj) must dispatch 6 jobs (3x 256x2048x2048 + 3x 256x512x2048).
+    // 256x7680x2048 (LFM3 down_proj) must stay on 4x 256x2048x2048 (avoiding 3x 256x512x2048
+    // extra c_bo flushes and an XRT hw_context switch on the K=1536 tail).
     const auto lfm3_down = plan_gemm_tiles(256, 7680, 2048, full_catalog);
-    check_true(lfm3_down.size() == 6, "256x7680x2048 dispatches 6 jobs");
+    check_true(lfm3_down.size() == 4, "256x7680x2048 dispatches 4 homogeneous 256x2048x2048 jobs");
+
+    // 256x2560x2048 (K=2048+512) uses 1x 256x2048x2048 + 1x 256x512x2048 (2 jobs, no wasted 1536-K zero pad).
+    const auto k2560_plan = plan_gemm_tiles(256, 2560, 2048, full_catalog);
+    check_true(k2560_plan.size() == 2 &&
+                   full_catalog[k2560_plan[0].overlay_idx].K == 2048 &&
+                   full_catalog[k2560_plan[1].overlay_idx].K == 512 &&
+                   full_catalog[k2560_plan[1].overlay_idx].N == 2048,
+               "256x2560x2048 dispatches 1x 256x2048x2048 + 1x 256x512x2048");
 
     // Non-512-multiple fast paths: 256x2048x256 (Qwen2.5 k/v) uses 1x 256x2048x512 with n_valid=256.
     const auto qwen_kv = plan_gemm_tiles(256, 2048, 256, full_catalog);
@@ -165,6 +174,21 @@ void test_tile_planner() {
     {
         const auto all = select_overlays_for_dims(0, 0);
         check_true(all.size() == 5, "select_overlays_for_dims(0, 0) keeps all 5 overlays");
+        // The first 4 entries (the default 4-overlay chat budget alongside Q4MatvecEngine) must
+        // retain both 256x2048x512 (N-tail) and 256x512x2048 (K-tail) ahead of 128x2048x2048 so
+        // K=1024 (Qwen3-0.6B) and K=2560 (Qwen3-4B/Gemma3-4B) projections avoid zero-padded K MACs.
+        const std::vector<OverlayShape> budget4(all.begin(), all.begin() + 4);
+        const auto qwen06_up = plan_gemm_tiles(256, 1024, 2048, budget4);
+        check_true(qwen06_up.size() == 2 &&
+                       budget4[qwen06_up[0].overlay_idx].K == 512 &&
+                       budget4[qwen06_up[0].overlay_idx].N == 2048,
+                   "4-overlay chat budget plans 256x1024x2048 as 2x 256x512x2048");
+        const auto k2560_b4 = plan_gemm_tiles(256, 2560, 2048, budget4);
+        check_true(k2560_b4.size() == 2 &&
+                       budget4[k2560_b4[0].overlay_idx].K == 2048 &&
+                       budget4[k2560_b4[1].overlay_idx].K == 512 &&
+                       budget4[k2560_b4[1].overlay_idx].N == 2048,
+                   "4-overlay chat budget plans 256x2560x2048 as 1x 256x2048x2048 + 1x 256x512x2048");
         const auto gemma_emb = select_overlays_for_dims(1152, 2304);
         check_true(gemma_emb.size() == 2 && gemma_emb[0].M == 128 && gemma_emb[0].K == 512 && gemma_emb[0].N == 512 &&
                        gemma_emb[1].M == 256 && gemma_emb[1].K == 512 && gemma_emb[1].N == 2048,
@@ -328,10 +352,13 @@ void test_bf16_conversion_and_accum() {
         const auto odd_same_n = plan_gemm_tiles(73, 5000, 512, full_catalog);
         check_true(plan_k_tile_roles(odd_same_n, 5000, roles), "plan_k_tile_roles odd 73x5000x512 fused");
 
-        // 73x5000x700 splits N=700 as [0,700) on 128x2048x2048 vs [0,512)+[512,700) on 128x512x512,
-        // so plan_k_tile_roles must detect the mismatched rectangles and safely fall back to AccumLegacy.
-        const auto odd_mixed_n = plan_gemm_tiles(73, 5000, 700, full_catalog);
-        check_true(!plan_k_tile_roles(odd_mixed_n, 5000, roles), "plan_k_tile_roles odd 73x5000x700 mixed-N legacy fallback");
+        // 73x5000x700 stays homogeneous on 128x2048x2048 (fused zero-memset mode), while 73x4500x700
+        // (K tail = 404 <= 512) splits N=700 as [0,700) on 128x2048x2048 vs [0,512)+[512,700) on
+        // 128x512x512, so plan_k_tile_roles must detect the mismatched rectangles and safely fall back.
+        const auto odd_73x5000 = plan_gemm_tiles(73, 5000, 700, full_catalog);
+        check_true(plan_k_tile_roles(odd_73x5000, 5000, roles), "plan_k_tile_roles odd 73x5000x700 fused");
+        const auto odd_mixed_n = plan_gemm_tiles(73, 4500, 700, full_catalog);
+        check_true(!plan_k_tile_roles(odd_mixed_n, 4500, roles), "plan_k_tile_roles odd 73x4500x700 mixed-N legacy fallback");
 
         // Synthetic mismatched rectangle split across K must safely fall back to AccumLegacy.
         std::vector<TileJob> mixed = {
