@@ -145,51 +145,17 @@ void siglip_mha_host(uint16_t* out,
                      int stride,
                      int num_heads,
                      int head_dim) {
-    using namespace flm::q4nx;
+    if (num_images <= 0 || seq_len <= 0 || stride <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    std::vector<int> starts(static_cast<size_t>(num_images));
+    std::vector<int> lens(static_cast<size_t>(num_images), seq_len);
+    for (int img = 0; img < num_images; ++img) {
+        starts[static_cast<size_t>(img)] = img * seq_len;
+    }
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const int valid_hidden = num_heads * head_dim;
-    const int total_tasks = num_images * num_heads * seq_len;
-
-    #pragma omp parallel num_threads(host_threads())
-    {
-        static thread_local std::vector<float> acc;
-        static thread_local std::vector<float> scores;
-        if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
-        if (scores.size() < static_cast<size_t>(seq_len)) scores.resize(static_cast<size_t>(seq_len));
-
-        #pragma omp for schedule(static)
-        for (int task = 0; task < total_tasks; ++task) {
-            const int img = task / (num_heads * seq_len);
-            const int rem = task % (num_heads * seq_len);
-            const int h = rem / seq_len;
-            const int qi = rem % seq_len;
-
-            const size_t img_base = static_cast<size_t>(img) * seq_len * stride;
-            const int h_off = h * head_dim;
-            const uint16_t* q_row = q + img_base + static_cast<size_t>(qi) * stride + h_off;
-            const uint16_t* k_base = k + img_base + h_off;
-            const uint16_t* v_base = v + img_base + h_off;
-
-            float max_s = -3.4e38f;
-            gqa_scores_strided_run(scores.data(), q_row, k_base, static_cast<size_t>(stride),
-                                   seq_len, static_cast<uint32_t>(head_dim), scale, max_s, true);
-            gqa_softmax_inplace(scores.data(), seq_len, max_s);
-            std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
-            gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(stride),
-                                    seq_len, static_cast<uint32_t>(head_dim));
-            gqa_store_bf16(out + img_base + static_cast<size_t>(qi) * stride + h_off,
-                           acc.data(), static_cast<uint32_t>(head_dim));
-        }
-    }
-
-    if (valid_hidden < stride) {
-        const int total_rows = num_images * seq_len;
-        const size_t tail = static_cast<size_t>(stride - valid_hidden) * sizeof(uint16_t);
-        #pragma omp parallel for num_threads(host_threads()) schedule(static)
-        for (int r = 0; r < total_rows; ++r) {
-            std::memset(out + static_cast<size_t>(r) * stride + valid_hidden, 0, tail);
-        }
-    }
+    const size_t ld = static_cast<size_t>(stride);
+    flm::q4nx::gqa_bidirectional_segmented_strided_host(
+        out, ld, q, ld, k, ld, v, ld,
+        starts.data(), lens.data(), num_images, num_heads, head_dim, scale, true);
 }
 
 }  // namespace

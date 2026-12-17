@@ -269,40 +269,24 @@ void Aie2Bridge::vision_mha(void* out_bf16,
                             const std::vector<std::vector<int>>& grid_thw,
                             int num_heads,
                             int head_dim) {
-    const auto* qkv = static_cast<const uint16_t*>(qkv_bf16);
-    auto* out = static_cast<uint16_t*>(out_bf16);
+    if (!out_bf16 || !qkv_bf16 || out_stride <= 0 || qkv_stride <= 0 ||
+        num_heads <= 0 || head_dim <= 0 || grid_thw.empty()) {
+        return;
+    }
     const int H_real = num_heads * head_dim;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<int> cu_seqlens;
+    cu_seqlens.reserve(grid_thw.size() + 1);
     int row0 = 0;
+    cu_seqlens.push_back(0);
     for (const auto& g : grid_thw) {
         const int n = g[0] * g[1] * g[2];
-        if (n <= 0) continue;
-        #pragma omp parallel num_threads(flm::q4nx::host_threads())
-        {
-            static thread_local std::vector<float> scores;
-            static thread_local std::vector<float> acc;
-            if (scores.size() < static_cast<size_t>(n)) scores.resize(static_cast<size_t>(n));
-            if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
-            #pragma omp for collapse(2) schedule(dynamic, 8)
-            for (int h = 0; h < num_heads; ++h) {
-                for (int qi = 0; qi < n; ++qi) {
-                    const uint16_t* qp = qkv + static_cast<size_t>(row0 + qi) * qkv_stride + h * head_dim;
-                    const uint16_t* kp = qkv + static_cast<size_t>(row0) * qkv_stride + H_real + h * head_dim;
-                    const uint16_t* vp = qkv + static_cast<size_t>(row0) * qkv_stride + 2 * H_real + h * head_dim;
-                    float max_s = -3.4e38f;
-                    flm::q4nx::gqa_scores_strided_run(scores.data(), qp, kp, static_cast<size_t>(qkv_stride),
-                                                      n, static_cast<uint32_t>(head_dim), scale, max_s, true);
-                    flm::q4nx::gqa_softmax_inplace(scores.data(), n, max_s);
-                    std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
-                    flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), vp, static_cast<size_t>(qkv_stride),
-                                                       n, static_cast<uint32_t>(head_dim));
-                    flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(row0 + qi) * out_stride + h * head_dim,
-                                              acc.data(), static_cast<uint32_t>(head_dim));
-                }
-            }
-        }
-        row0 += n;
+        row0 += std::max(0, n);
+        cu_seqlens.push_back(row0);
     }
+    flm::q4nx::gqa_bidirectional_qkv_strided_host(
+        static_cast<uint16_t*>(out_bf16), static_cast<size_t>(out_stride),
+        static_cast<const uint16_t*>(qkv_bf16), static_cast<size_t>(qkv_stride),
+        cu_seqlens, num_heads, head_dim, H_real, false);
 }
 
 void Aie2Bridge::flush_profile() {

@@ -203,42 +203,17 @@ void Aie2Bridge::vision_mha(void* out_bf16,
                             int padded_hidden,
                             int num_heads,
                             int head_dim) {
-    auto* out = static_cast<uint16_t*>(out_bf16);
-    const auto* q = static_cast<const uint16_t*>(q_bf16);
-    const auto* k = static_cast<const uint16_t*>(k_bf16);
-    const auto* v = static_cast<const uint16_t*>(v_bf16);
-
-    for (size_t img = 0; img < seq_len_per_image.size(); ++img) {
-        const int n = seq_len_per_image[img];
-        const int row0 = start_idx_per_image[img];
-        if (n <= 0) continue;
-
-        #pragma omp parallel num_threads(flm::q4nx::host_threads())
-        {
-            static thread_local std::vector<float> scores;
-            static thread_local std::vector<float> acc;
-            if (scores.size() < static_cast<size_t>(n)) scores.resize(static_cast<size_t>(n));
-            if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
-            #pragma omp for collapse(2) schedule(dynamic, 8)
-            for (int h = 0; h < num_heads; ++h) {
-                for (int qi = 0; qi < n; ++qi) {
-                    const uint16_t* qp = q + static_cast<size_t>(row0 + qi) * padded_hidden + h * head_dim;
-                    const uint16_t* kp = k + static_cast<size_t>(row0) * padded_hidden + h * head_dim;
-                    const uint16_t* vp = v + static_cast<size_t>(row0) * padded_hidden + h * head_dim;
-                    // Gemma4 vision attention applies Q/K/V RMSNorm with scale = 1.0.
-                    float max_s = -3.4e38f;
-                    flm::q4nx::gqa_scores_strided_run(scores.data(), qp, kp, static_cast<size_t>(padded_hidden),
-                                                      n, static_cast<uint32_t>(head_dim), 1.0f, max_s, true);
-                    flm::q4nx::gqa_softmax_inplace(scores.data(), n, max_s);
-                    std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
-                    flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), vp, static_cast<size_t>(padded_hidden),
-                                                       n, static_cast<uint32_t>(head_dim));
-                    flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(row0 + qi) * padded_hidden + h * head_dim,
-                                              acc.data(), static_cast<uint32_t>(head_dim));
-                }
-            }
-        }
-    }
+    const size_t n_imgs = std::min(seq_len_per_image.size(), start_idx_per_image.size());
+    if (n_imgs == 0 || padded_hidden <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    const size_t ld = static_cast<size_t>(padded_hidden);
+    // Gemma4 vision attention applies Q/K/V RMSNorm with scale = 1.0.
+    flm::q4nx::gqa_bidirectional_segmented_strided_host(
+        static_cast<uint16_t*>(out_bf16), ld,
+        static_cast<const uint16_t*>(q_bf16), ld,
+        static_cast<const uint16_t*>(k_bf16), ld,
+        static_cast<const uint16_t*>(v_bf16), ld,
+        start_idx_per_image.data(), seq_len_per_image.data(),
+        static_cast<int>(n_imgs), num_heads, head_dim, 1.0f, false);
 }
 
 void Aie2Bridge::llm_attention(void* out_bf16,
@@ -262,6 +237,16 @@ void Aie2Bridge::llm_attention(void* out_bf16,
     const auto* q = static_cast<const uint16_t*>(q_bf16);
     const auto* kc = static_cast<const uint16_t*>(k_cache);
     const auto* vc = static_cast<const uint16_t*>(v_cache);
+    const int dq_packed = num_heads * DH;
+    const int dk_packed = num_kv_heads * DH;
+    if ((sliding_window <= 0 || L_q == 1) && (num_heads % num_kv_heads) == 0 &&
+        ldo == dq_packed && ldq == dq_packed && DK == dk_packed && DV == dk_packed) {
+        flm::q4nx::gqa_attention_linear_host(
+            out, q, kc, vc, L_q, q_pos_begin,
+            static_cast<uint32_t>(num_heads), static_cast<uint32_t>(num_kv_heads),
+            static_cast<uint32_t>(DH), 1.0f, sliding_window);
+        return;
+    }
     const int groups = num_heads / num_kv_heads;
     const size_t max_keys = (sliding_window > 0)
         ? static_cast<size_t>(std::min(q_pos_begin + L_q, sliding_window))

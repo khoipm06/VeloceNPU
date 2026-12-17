@@ -127,51 +127,19 @@ void vision_segmented_mha_host(uint16_t* out,
                                const std::vector<int>& cu_seqlens,
                                int num_heads,
                                int head_dim) {
-    const int hidden = num_heads * head_dim;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const int num_segs = static_cast<int>(cu_seqlens.size()) - 1;
-    if (num_segs <= 0) return;
-
-    struct Task { int s0, s1, h; };
-    std::vector<Task> tasks;
-    tasks.reserve(static_cast<size_t>(num_segs) * num_heads);
+    if (num_segs <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    const size_t hidden = static_cast<size_t>(num_heads) * static_cast<size_t>(head_dim);
+    std::vector<int> starts(static_cast<size_t>(num_segs));
+    std::vector<int> lens(static_cast<size_t>(num_segs));
     for (int seg = 0; seg < num_segs; ++seg) {
-        const int s0 = cu_seqlens[static_cast<size_t>(seg)];
-        const int s1 = cu_seqlens[static_cast<size_t>(seg + 1)];
-        if (s1 <= s0) continue;
-        for (int h = 0; h < num_heads; ++h) {
-            tasks.push_back(Task{s0, s1, h});
-        }
+        starts[static_cast<size_t>(seg)] = cu_seqlens[static_cast<size_t>(seg)];
+        lens[static_cast<size_t>(seg)] = cu_seqlens[static_cast<size_t>(seg + 1)] - cu_seqlens[static_cast<size_t>(seg)];
     }
-
-    #pragma omp parallel num_threads(flm::q4nx::host_threads())
-    {
-        std::vector<float> scores;
-        std::vector<float> acc(static_cast<size_t>(head_dim));
-        #pragma omp for schedule(dynamic, 1)
-        for (int ti = 0; ti < static_cast<int>(tasks.size()); ++ti) {
-            const int s0 = tasks[static_cast<size_t>(ti)].s0;
-            const int s1 = tasks[static_cast<size_t>(ti)].s1;
-            const int h = tasks[static_cast<size_t>(ti)].h;
-            const int len = s1 - s0;
-            if (static_cast<int>(scores.size()) < len) scores.resize(static_cast<size_t>(len));
-
-            const uint16_t* k_base = k + static_cast<size_t>(s0) * hidden + static_cast<size_t>(h) * head_dim;
-            const uint16_t* v_base = v + static_cast<size_t>(s0) * hidden + static_cast<size_t>(h) * head_dim;
-            for (int qi = 0; qi < len; ++qi) {
-                const uint16_t* qh = q + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim;
-                float mx = -3.4e38f;
-                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k_base, static_cast<size_t>(hidden),
-                                                  len, static_cast<uint32_t>(head_dim), scale, mx, true);
-                flm::q4nx::gqa_softmax_inplace(scores.data(), len, mx);
-                std::fill(acc.begin(), acc.end(), 0.0f);
-                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(hidden),
-                                                   len, static_cast<uint32_t>(head_dim));
-                flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim,
-                                          acc.data(), static_cast<uint32_t>(head_dim));
-            }
-        }
-    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    flm::q4nx::gqa_bidirectional_segmented_strided_host(
+        out, hidden, q, hidden, k, hidden, v, hidden,
+        starts.data(), lens.data(), num_segs, num_heads, head_dim, scale, false);
 }
 
 void vision_host_blocked_matmul(uint16_t* y,
