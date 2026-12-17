@@ -159,6 +159,7 @@ jobs:
           set -euo pipefail
           ccache --zero-stats >/dev/null
           suites=(
+            async_console
             model_residency
             auto_route
             http_session
