@@ -373,17 +373,102 @@ void lfm3_npu::Impl::aie2_state::attn_host_core(Impl& self, int layer, const lfm
                     }
                 }
 
-                static thread_local std::vector<float> s0, s1, acc0, acc1;
-                static thread_local std::vector<uint16_t> p0_bf, p1_bf;
+                static thread_local std::vector<float> s0, s1, s2, s3, acc0, acc1, acc2, acc3;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf, p2_bf, p3_bf;
                 const size_t s_need = static_cast<size_t>(span_total);
                 if (s0.size() < s_need) s0.resize(s_need);
                 if (s1.size() < s_need) s1.resize(s_need);
-                if (p0_bf.size() < s_need + 2u) p0_bf.resize(s_need + 2u);
-                if (p1_bf.size() < s_need + 2u) p1_bf.resize(s_need + 2u);
+                if (s2.size() < s_need) s2.resize(s_need);
+                if (s3.size() < s_need) s3.resize(s_need);
+                if (p0_bf.size() < s_need + 4u) p0_bf.resize(s_need + 4u);
+                if (p1_bf.size() < s_need + 4u) p1_bf.resize(s_need + 4u);
+                if (p2_bf.size() < s_need + 4u) p2_bf.resize(s_need + 4u);
+                if (p3_bf.size() < s_need + 4u) p3_bf.resize(s_need + 4u);
                 if (acc0.size() < static_cast<size_t>(DH)) acc0.resize(static_cast<size_t>(DH));
                 if (acc1.size() < static_cast<size_t>(DH)) acc1.resize(static_cast<size_t>(DH));
+                if (acc2.size() < static_cast<size_t>(DH)) acc2.resize(static_cast<size_t>(DH));
+                if (acc3.size() < static_cast<size_t>(DH)) acc3.resize(static_cast<size_t>(DH));
 
-                if (!sliding && (DH == 64 || DH == 128)) {
+                if (!sliding && DH == 64) {
+                    const int n_t4 = n / 4;
+                    #pragma omp for schedule(dynamic, 2) collapse(2)
+                    for (int r = 0; r < rep; ++r) {
+                        for (int tb = 0; tb < n_t4; ++tb) {
+                            const int hd = kh * rep + r;
+                            const int t = tb * 4;
+                            const int c0 = pos0 + t + 1;
+                            const int c1 = c0 + 1;
+                            const int c2 = c0 + 2;
+                            const int c3 = c0 + 3;
+                            const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * 64;
+                            const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * 64;
+                            const uint16_t* qh2 = q + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * 64;
+                            const uint16_t* qh3 = q + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * 64;
+                            float mx0 = -3.4e38f, mx1 = -3.4e38f, mx2 = -3.4e38f, mx3 = -3.4e38f;
+                            flm::q4nx::gqa_scores_4q_packed_bf16(s0.data(), s1.data(), s2.data(), s3.data(),
+                                                                 qh0, qh1, qh2, qh3, kp_dst, c0, scale,
+                                                                 mx0, mx1, mx2, mx3);
+                            // Triangular causal tail for keys [c0, c0+1, c0+2].
+                            auto add_tail = [&](float* sc, float& mx, const uint16_t* qh, int k_idx) {
+                                const float v = flm::q4nx::bf16_dot_bf16_f32_avx512bf16(
+                                    qh, kp_dst + static_cast<size_t>(k_idx) * 64u, 64) * scale;
+                                sc[k_idx] = v;
+                                if (v > mx) mx = v;
+                            };
+                            add_tail(s1.data(), mx1, qh1, c0);
+                            add_tail(s2.data(), mx2, qh2, c0);
+                            add_tail(s2.data(), mx2, qh2, c1);
+                            add_tail(s3.data(), mx3, qh3, c0);
+                            add_tail(s3.data(), mx3, qh3, c1);
+                            add_tail(s3.data(), mx3, qh3, c2);
+
+                            const int np3 = (c3 + 1) / 2;
+                            const int pad_end = np3 * 2;
+                            flm::q4nx::gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
+                            for (int z = c0; z < pad_end; ++z) p0_bf[z] = 0;
+                            flm::q4nx::gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                            for (int z = c1; z < pad_end; ++z) p1_bf[z] = 0;
+                            flm::q4nx::gqa_softmax_to_bf16(p2_bf.data(), s2.data(), c2, mx2);
+                            for (int z = c2; z < pad_end; ++z) p2_bf[z] = 0;
+                            flm::q4nx::gqa_softmax_to_bf16(p3_bf.data(), s3.data(), c3, mx3);
+                            for (int z = c3; z < pad_end; ++z) p3_bf[z] = 0;
+
+                            std::fill_n(acc0.data(), 64, 0.0f);
+                            std::fill_n(acc1.data(), 64, 0.0f);
+                            std::fill_n(acc2.data(), 64, 0.0f);
+                            std::fill_n(acc3.data(), 64, 0.0f);
+                            flm::q4nx::gqa_v_accum_4q_pairs_bf16(acc0.data(), acc1.data(), acc2.data(), acc3.data(),
+                                                                 p0_bf.data(), p1_bf.data(), p2_bf.data(), p3_bf.data(),
+                                                                 vp_dst, np3);
+                            store_gated(o + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * 64,
+                                        acc0.data(), 64, bf2f(gate[static_cast<size_t>(t + 0) * nh + hd]));
+                            store_gated(o + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * 64,
+                                        acc1.data(), 64, bf2f(gate[static_cast<size_t>(t + 1) * nh + hd]));
+                            store_gated(o + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * 64,
+                                        acc2.data(), 64, bf2f(gate[static_cast<size_t>(t + 2) * nh + hd]));
+                            store_gated(o + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * 64,
+                                        acc3.data(), 64, bf2f(gate[static_cast<size_t>(t + 3) * nh + hd]));
+                        }
+                    }
+                    const int t_rem0 = n_t4 * 4;
+                    if (t_rem0 < n) {
+                        #pragma omp for schedule(static) collapse(2)
+                        for (int r = 0; r < rep; ++r) {
+                            for (int t = t_rem0; t < n; ++t) {
+                                const int hd = kh * rep + r;
+                                const int count = pos0 + t + 1;
+                                const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * 64;
+                                float mx = -3.4e38f;
+                                flm::q4nx::gqa_scores_strided_run_bf16(s0.data(), qh, kp_dst, 64, count, 64, scale, mx, true);
+                                flm::q4nx::gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
+                                std::fill_n(acc0.data(), 64, 0.0f);
+                                flm::q4nx::gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), vp_dst, (count + 1) / 2, 64);
+                                store_gated(o + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * 64,
+                                            acc0.data(), 64, bf2f(gate[static_cast<size_t>(t) * nh + hd]));
+                            }
+                        }
+                    }
+                } else if (!sliding && (DH == 64 || DH == 128)) {
                     const int n_t2 = n / 2;
                     #pragma omp for schedule(dynamic, 4) collapse(2)
                     for (int r = 0; r < rep; ++r) {

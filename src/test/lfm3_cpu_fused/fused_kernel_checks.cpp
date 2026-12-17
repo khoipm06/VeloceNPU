@@ -689,6 +689,43 @@ void test_gqa_decode_grouped_and_prefill() {
         }
     }
 
+    // Verify DH=64 4-query BF16 bidirectional attention across both bulk + remainder KV heads
+    // (Whisper geometry: nh=20, nkv=20, L=263 >= 256 so 16 bulk + 4 remainder heads exercise both paths).
+    {
+        constexpr uint32_t nh = 20, nkv = 20, DH = 64;
+        constexpr int L = 263;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+        std::vector<uint16_t> q(static_cast<size_t>(L) * nh * DH);
+        std::vector<uint16_t> k(static_cast<size_t>(L) * nkv * DH);
+        std::vector<uint16_t> v(static_cast<size_t>(L) * nkv * DH);
+        for (auto& e : q) e = f2bf(dist(rng));
+        for (auto& e : k) e = f2bf(dist(rng));
+        for (auto& e : v) e = f2bf(dist(rng));
+
+        std::vector<uint16_t> got(static_cast<size_t>(L) * nh * DH, 0);
+        flm::q4nx::gqa_bidirectional_attention_host(got.data(), q.data(), k.data(), v.data(),
+                                                    L, nh, nkv, DH, scale, /*window_radius=*/0);
+        std::vector<const uint16_t*> kh_p(nkv), vh_p(nkv);
+        for (uint32_t kh = 0; kh < nkv; ++kh) {
+            kh_p[kh] = k.data() + static_cast<size_t>(kh) * DH;
+            vh_p[kh] = v.data() + static_cast<size_t>(kh) * DH;
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int t : {0, 1, 2, 3, 127, 259, 260, 261, 262}) {
+            std::vector<uint16_t> q_row(q.begin() + static_cast<size_t>(t) * nh * DH,
+                                        q.begin() + static_cast<size_t>(t + 1) * nh * DH);
+            std::vector<uint16_t> ref_row;
+            scalar_gqa_ref(ref_row, q_row, kh_p, vh_p, nkv * DH, L, nh, nkv, DH, scale, nullptr);
+            for (size_t i = 0; i < ref_row.size(); ++i) {
+                const double a = bf2f(got[static_cast<size_t>(t) * nh * DH + i]);
+                const double b = bf2f(ref_row[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+        }
+        const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+        check_true(cos >= 0.9999, "gqa_bidirectional_attention_host DH=64 nh=nkv=20 L=263 (4q + remainder) cosine >= 0.9999");
+    }
+
     // Verify flm::q4nx::choose_npu_prefix_rows boundary logic.
     {
         using flm::q4nx::choose_npu_prefix_rows;

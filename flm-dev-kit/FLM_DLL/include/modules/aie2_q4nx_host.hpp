@@ -3495,6 +3495,101 @@ inline void gqa_scores_2q_packed_bf16(float* dst0, float* dst1,
     mx1 = lmx1;
 }
 
+/// 4-query simultaneous Q*K^T over contiguous packed K (`DH == 64`), sharing each 128-byte K row
+/// across 4 queries in registers (14 ZMM regs, zero spills).
+FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void gqa_scores_4q_packed_bf16(float* dst0, float* dst1, float* dst2, float* dst3,
+                                      const uint16_t* qh0, const uint16_t* qh1,
+                                      const uint16_t* qh2, const uint16_t* qh3,
+                                      const uint16_t* k_pack, int count,
+                                      float scale, float& mx0, float& mx1, float& mx2, float& mx3) {
+    float lmx0 = -3.4e38f, lmx1 = -3.4e38f, lmx2 = -3.4e38f, lmx3 = -3.4e38f;
+    const __m512bh q00 = loadu_bf16_512(qh0 + 0), q01 = loadu_bf16_512(qh0 + 32);
+    const __m512bh q10 = loadu_bf16_512(qh1 + 0), q11 = loadu_bf16_512(qh1 + 32);
+    const __m512bh q20 = loadu_bf16_512(qh2 + 0), q21 = loadu_bf16_512(qh2 + 32);
+    const __m512bh q30 = loadu_bf16_512(qh3 + 0), q31 = loadu_bf16_512(qh3 + 32);
+    for (int i = 0; i < count; ++i) {
+        const uint16_t* ki = k_pack + static_cast<size_t>(i) * 64u;
+        const __m512bh k0 = loadu_bf16_512(ki + 0), k1 = loadu_bf16_512(ki + 32);
+        const __m512 a0 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q00, k0), q01, k1);
+        const __m512 a1 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q10, k0), q11, k1);
+        const __m512 a2 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q20, k0), q21, k1);
+        const __m512 a3 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q30, k0), q31, k1);
+        const float s0 = _mm512_reduce_add_ps(a0) * scale;
+        const float s1 = _mm512_reduce_add_ps(a1) * scale;
+        const float s2 = _mm512_reduce_add_ps(a2) * scale;
+        const float s3 = _mm512_reduce_add_ps(a3) * scale;
+        dst0[i] = s0; dst1[i] = s1; dst2[i] = s2; dst3[i] = s3;
+        if (i == 0 || s0 > lmx0) lmx0 = s0;
+        if (i == 0 || s1 > lmx1) lmx1 = s1;
+        if (i == 0 || s2 > lmx2) lmx2 = s2;
+        if (i == 0 || s3 > lmx3) lmx3 = s3;
+    }
+    mx0 = lmx0; mx1 = lmx1; mx2 = lmx2; mx3 = lmx3;
+}
+
+/// 4-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (`DH == 64`, 21 ZMM regs, zero spills).
+FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
+inline void gqa_v_accum_4q_pairs_bf16(float* acc0, float* acc1, float* acc2, float* acc3,
+                                      const uint16_t* p0_bf, const uint16_t* p1_bf,
+                                      const uint16_t* p2_bf, const uint16_t* p3_bf,
+                                      const uint16_t* v_pair, int n_pairs) {
+    if (n_pairs <= 0) return;
+    __m512 a00 = _mm512_loadu_ps(acc0 + 0),  a01 = _mm512_loadu_ps(acc0 + 16);
+    __m512 a02 = _mm512_loadu_ps(acc0 + 32), a03 = _mm512_loadu_ps(acc0 + 48);
+    __m512 a10 = _mm512_loadu_ps(acc1 + 0),  a11 = _mm512_loadu_ps(acc1 + 16);
+    __m512 a12 = _mm512_loadu_ps(acc1 + 32), a13 = _mm512_loadu_ps(acc1 + 48);
+    __m512 a20 = _mm512_loadu_ps(acc2 + 0),  a21 = _mm512_loadu_ps(acc2 + 16);
+    __m512 a22 = _mm512_loadu_ps(acc2 + 32), a23 = _mm512_loadu_ps(acc2 + 48);
+    __m512 a30 = _mm512_loadu_ps(acc3 + 0),  a31 = _mm512_loadu_ps(acc3 + 16);
+    __m512 a32 = _mm512_loadu_ps(acc3 + 32), a33 = _mm512_loadu_ps(acc3 + 48);
+    for (int p = 0; p < n_pairs; ++p) {
+        uint32_t b0, b1, b2, b3;
+        std::memcpy(&b0, p0_bf + 2 * p, sizeof(b0));
+        std::memcpy(&b1, p1_bf + 2 * p, sizeof(b1));
+        std::memcpy(&b2, p2_bf + 2 * p, sizeof(b2));
+        std::memcpy(&b3, p3_bf + 2 * p, sizeof(b3));
+        if ((b0 | b1 | b2 | b3) == 0u) continue;
+        const uint16_t* vp = v_pair + static_cast<size_t>(p) * 128u;
+        const __m512bh v0 = loadu_bf16_512(vp + 0);
+        const __m512bh v1 = loadu_bf16_512(vp + 32);
+        const __m512bh v2 = loadu_bf16_512(vp + 64);
+        const __m512bh v3 = loadu_bf16_512(vp + 96);
+        if (b0 != 0u) {
+            const __m512i pi = _mm512_set1_epi32(static_cast<int>(b0));
+            __m512bh pb; std::memcpy(&pb, &pi, sizeof(pb));
+            a00 = _mm512_dpbf16_ps(a00, pb, v0); a01 = _mm512_dpbf16_ps(a01, pb, v1);
+            a02 = _mm512_dpbf16_ps(a02, pb, v2); a03 = _mm512_dpbf16_ps(a03, pb, v3);
+        }
+        if (b1 != 0u) {
+            const __m512i pi = _mm512_set1_epi32(static_cast<int>(b1));
+            __m512bh pb; std::memcpy(&pb, &pi, sizeof(pb));
+            a10 = _mm512_dpbf16_ps(a10, pb, v0); a11 = _mm512_dpbf16_ps(a11, pb, v1);
+            a12 = _mm512_dpbf16_ps(a12, pb, v2); a13 = _mm512_dpbf16_ps(a13, pb, v3);
+        }
+        if (b2 != 0u) {
+            const __m512i pi = _mm512_set1_epi32(static_cast<int>(b2));
+            __m512bh pb; std::memcpy(&pb, &pi, sizeof(pb));
+            a20 = _mm512_dpbf16_ps(a20, pb, v0); a21 = _mm512_dpbf16_ps(a21, pb, v1);
+            a22 = _mm512_dpbf16_ps(a22, pb, v2); a23 = _mm512_dpbf16_ps(a23, pb, v3);
+        }
+        if (b3 != 0u) {
+            const __m512i pi = _mm512_set1_epi32(static_cast<int>(b3));
+            __m512bh pb; std::memcpy(&pb, &pi, sizeof(pb));
+            a30 = _mm512_dpbf16_ps(a30, pb, v0); a31 = _mm512_dpbf16_ps(a31, pb, v1);
+            a32 = _mm512_dpbf16_ps(a32, pb, v2); a33 = _mm512_dpbf16_ps(a33, pb, v3);
+        }
+    }
+    _mm512_storeu_ps(acc0 + 0, a00);  _mm512_storeu_ps(acc0 + 16, a01);
+    _mm512_storeu_ps(acc0 + 32, a02); _mm512_storeu_ps(acc0 + 48, a03);
+    _mm512_storeu_ps(acc1 + 0, a10);  _mm512_storeu_ps(acc1 + 16, a11);
+    _mm512_storeu_ps(acc1 + 32, a12); _mm512_storeu_ps(acc1 + 48, a13);
+    _mm512_storeu_ps(acc2 + 0, a20);  _mm512_storeu_ps(acc2 + 16, a21);
+    _mm512_storeu_ps(acc2 + 32, a22); _mm512_storeu_ps(acc2 + 48, a23);
+    _mm512_storeu_ps(acc3 + 0, a30);  _mm512_storeu_ps(acc3 + 16, a31);
+    _mm512_storeu_ps(acc3 + 32, a32); _mm512_storeu_ps(acc3 + 48, a33);
+}
+
 /// 2-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (DH == 64, 128, 256, or 512).
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
 inline void gqa_v_accum_2q_pairs_bf16(float* acc0, float* acc1,
@@ -3662,22 +3757,34 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
     if (host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256 || DH == 512) && L >= 16 && L <= 8192) {
         const size_t n_pairs = static_cast<size_t>((L + 1) / 2);
         const int nthr = host_threads();
-        if (static_cast<int>(num_kv_heads) >= nthr) {
+        // When num_kv_heads >= nthr and L is large enough, process full nthr-wide waves per KV head
+        // (zero barrier overhead) and hand any remainder KV heads (e.g. Whisper's 20 = 16 + 4 heads
+        // on 8 cores) to the shared-pack all-cores path so no cores idle on the final wave.
+        const uint32_t bulk_kv = (static_cast<int>(num_kv_heads) >= nthr)
+            ? ((L >= 256) ? (num_kv_heads - (num_kv_heads % static_cast<uint32_t>(nthr))) : num_kv_heads)
+            : 0u;
+        if (bulk_kv > 0) {
             #pragma omp parallel num_threads(nthr)
             {
-                static thread_local std::vector<uint16_t> k_pack, v_pair, p0_bf, p1_bf;
-                static thread_local std::vector<float> s0, s1, acc0, acc1;
+                static thread_local std::vector<uint16_t> k_pack, v_pair, p0_bf, p1_bf, p2_bf, p3_bf;
+                static thread_local std::vector<float> s0, s1, s2, s3, acc0, acc1, acc2, acc3;
                 if (k_pack.size() < static_cast<size_t>(L) * DH) k_pack.resize(static_cast<size_t>(L) * DH);
                 if (v_pair.size() < n_pairs * 2u * DH) v_pair.resize(n_pairs * 2u * DH);
                 if (p0_bf.size() < static_cast<size_t>(L + 2)) p0_bf.resize(static_cast<size_t>(L + 2));
                 if (p1_bf.size() < static_cast<size_t>(L + 2)) p1_bf.resize(static_cast<size_t>(L + 2));
+                if (p2_bf.size() < static_cast<size_t>(L + 2)) p2_bf.resize(static_cast<size_t>(L + 2));
+                if (p3_bf.size() < static_cast<size_t>(L + 2)) p3_bf.resize(static_cast<size_t>(L + 2));
                 if (s0.size() < static_cast<size_t>(L)) s0.resize(static_cast<size_t>(L));
                 if (s1.size() < static_cast<size_t>(L)) s1.resize(static_cast<size_t>(L));
+                if (s2.size() < static_cast<size_t>(L)) s2.resize(static_cast<size_t>(L));
+                if (s3.size() < static_cast<size_t>(L)) s3.resize(static_cast<size_t>(L));
                 if (acc0.size() < DH) acc0.resize(DH);
                 if (acc1.size() < DH) acc1.resize(DH);
+                if (acc2.size() < DH) acc2.resize(DH);
+                if (acc3.size() < DH) acc3.resize(DH);
 
                 #pragma omp for schedule(dynamic, 1)
-                for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+                for (uint32_t kh = 0; kh < bulk_kv; ++kh) {
                     const uint16_t* k_head = k + static_cast<size_t>(kh) * DH;
                     const uint16_t* v_head = v + static_cast<size_t>(kh) * DH;
                     for (int j = 0; j < L; ++j) {
@@ -3688,6 +3795,33 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                     for (uint32_t r = 0; r < rep; ++r) {
                         const uint32_t hd = kh * rep + r;
                         int t = 0;
+                        if (window_radius <= 0 && DH == 64) {
+                            for (; t + 4 <= L; t += 4) {
+                                const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                                const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                                const uint16_t* qh2 = q + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * DH;
+                                const uint16_t* qh3 = q + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * DH;
+                                float mx0 = -3.4e38f, mx1 = -3.4e38f, mx2 = -3.4e38f, mx3 = -3.4e38f;
+                                gqa_scores_4q_packed_bf16(s0.data(), s1.data(), s2.data(), s3.data(),
+                                                          qh0, qh1, qh2, qh3, k_pack.data(), L, scale,
+                                                          mx0, mx1, mx2, mx3);
+                                gqa_softmax_to_bf16(p0_bf.data(), s0.data(), L, mx0);
+                                gqa_softmax_to_bf16(p1_bf.data(), s1.data(), L, mx1);
+                                gqa_softmax_to_bf16(p2_bf.data(), s2.data(), L, mx2);
+                                gqa_softmax_to_bf16(p3_bf.data(), s3.data(), L, mx3);
+                                std::fill_n(acc0.data(), 64, 0.0f);
+                                std::fill_n(acc1.data(), 64, 0.0f);
+                                std::fill_n(acc2.data(), 64, 0.0f);
+                                std::fill_n(acc3.data(), 64, 0.0f);
+                                gqa_v_accum_4q_pairs_bf16(acc0.data(), acc1.data(), acc2.data(), acc3.data(),
+                                                          p0_bf.data(), p1_bf.data(), p2_bf.data(), p3_bf.data(),
+                                                          v_pair.data(), static_cast<int>(n_pairs));
+                                gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                                gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                                gqa_store_bf16(out + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * DH, acc2.data(), DH);
+                                gqa_store_bf16(out + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * DH, acc3.data(), DH);
+                            }
+                        }
                         if (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256 || DH == 512)) {
                             for (; t + 2 <= L; t += 2) {
                                 const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
@@ -3723,9 +3857,12 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                     }
                 }
             }
-            return;
+            if (bulk_kv == num_kv_heads) {
+                return;
+            }
         }
-        // Few KV heads (e.g. EmbedGemma nkv=1, Qwen2.5 nkv=2): pack once per KV head, then parallelize across all (hd, t).
+        // Few KV heads (e.g. EmbedGemma nkv=1, Qwen2.5 nkv=2) or remainder KV heads (e.g. Whisper's
+        // final 4 of 20 heads on 8 cores): pack once per KV head, then parallelize across all (hd, t).
         static thread_local std::vector<uint16_t> shared_k_pack;
         static thread_local std::vector<uint16_t> shared_v_pair;
         const bool need_k_pack = (num_kv_heads > 1);
@@ -3737,7 +3874,7 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
         }
         uint16_t* const kp_dst = need_k_pack ? shared_k_pack.data() : nullptr;
         uint16_t* const vp_dst = shared_v_pair.data();
-        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+        for (uint32_t kh = bulk_kv; kh < num_kv_heads; ++kh) {
             const uint16_t* k_head = k + static_cast<size_t>(kh) * DH;
             const uint16_t* v_head = v + static_cast<size_t>(kh) * DH;
             if (need_k_pack) {
@@ -3760,23 +3897,62 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                                      v_head + static_cast<size_t>(L - 1) * DK, DK, 1, DH);
             }
             const uint16_t* vp_ptr = vp_dst;
-            const int n_t2 = (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256 || DH == 512)) ? (L / 2) : 0;
-            const int t_start = n_t2 * 2;
+            const int n_t4 = (window_radius <= 0 && DH == 64) ? (L / 4) : 0;
+            const int t_after4 = n_t4 * 4;
+            const int n_t2 = (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256 || DH == 512))
+                ? ((L - t_after4) / 2) : 0;
+            const int t_start = t_after4 + n_t2 * 2;
             #pragma omp parallel num_threads(nthr)
             {
-                static thread_local std::vector<float> s0, s1, acc0, acc1;
-                static thread_local std::vector<uint16_t> p0_bf, p1_bf;
+                static thread_local std::vector<float> s0, s1, s2, s3, acc0, acc1, acc2, acc3;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf, p2_bf, p3_bf;
                 if (s0.size() < static_cast<size_t>(L)) s0.resize(static_cast<size_t>(L));
                 if (s1.size() < static_cast<size_t>(L)) s1.resize(static_cast<size_t>(L));
+                if (s2.size() < static_cast<size_t>(L)) s2.resize(static_cast<size_t>(L));
+                if (s3.size() < static_cast<size_t>(L)) s3.resize(static_cast<size_t>(L));
                 if (p0_bf.size() < static_cast<size_t>(L + 2)) p0_bf.resize(static_cast<size_t>(L + 2));
                 if (p1_bf.size() < static_cast<size_t>(L + 2)) p1_bf.resize(static_cast<size_t>(L + 2));
+                if (p2_bf.size() < static_cast<size_t>(L + 2)) p2_bf.resize(static_cast<size_t>(L + 2));
+                if (p3_bf.size() < static_cast<size_t>(L + 2)) p3_bf.resize(static_cast<size_t>(L + 2));
                 if (acc0.size() < DH) acc0.resize(DH);
                 if (acc1.size() < DH) acc1.resize(DH);
+                if (acc2.size() < DH) acc2.resize(DH);
+                if (acc3.size() < DH) acc3.resize(DH);
+                #pragma omp for schedule(dynamic, 4) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int tb = 0; tb < n_t4; ++tb) {
+                        const uint32_t hd = kh * rep + r;
+                        const int t = tb * 4;
+                        const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh2 = q + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh3 = q + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * DH;
+                        float mx0 = -3.4e38f, mx1 = -3.4e38f, mx2 = -3.4e38f, mx3 = -3.4e38f;
+                        gqa_scores_4q_packed_bf16(s0.data(), s1.data(), s2.data(), s3.data(),
+                                                  qh0, qh1, qh2, qh3, kp_ptr, L, scale,
+                                                  mx0, mx1, mx2, mx3);
+                        gqa_softmax_to_bf16(p0_bf.data(), s0.data(), L, mx0);
+                        gqa_softmax_to_bf16(p1_bf.data(), s1.data(), L, mx1);
+                        gqa_softmax_to_bf16(p2_bf.data(), s2.data(), L, mx2);
+                        gqa_softmax_to_bf16(p3_bf.data(), s3.data(), L, mx3);
+                        std::fill_n(acc0.data(), 64, 0.0f);
+                        std::fill_n(acc1.data(), 64, 0.0f);
+                        std::fill_n(acc2.data(), 64, 0.0f);
+                        std::fill_n(acc3.data(), 64, 0.0f);
+                        gqa_v_accum_4q_pairs_bf16(acc0.data(), acc1.data(), acc2.data(), acc3.data(),
+                                                  p0_bf.data(), p1_bf.data(), p2_bf.data(), p3_bf.data(),
+                                                  vp_ptr, static_cast<int>(n_pairs));
+                        gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 2) * DQ + static_cast<size_t>(hd) * DH, acc2.data(), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 3) * DQ + static_cast<size_t>(hd) * DH, acc3.data(), DH);
+                    }
+                }
                 #pragma omp for schedule(dynamic, 8) collapse(2)
                 for (uint32_t r = 0; r < rep; ++r) {
                     for (int tb = 0; tb < n_t2; ++tb) {
                         const uint32_t hd = kh * rep + r;
-                        const int t = tb * 2;
+                        const int t = t_after4 + tb * 2;
                         const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
                         const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
                         float mx0 = -3.4e38f, mx1 = -3.4e38f;
