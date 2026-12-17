@@ -560,8 +560,6 @@ jobs:
             model_list_aie2.json \
             model_info.json \
             model_info_aie2.json \
-            LICENSE_RUNTIME.txt \
-            LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
 
           tar tzf "${tarball}" | grep "libxrt" >/dev/null
@@ -734,8 +732,6 @@ jobs:
             model_list_aie2.json \
             model_info.json \
             model_info_aie2.json \
-            LICENSE_RUNTIME.txt \
-            LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
 
           tar tzf "${tarball}" | grep "libhrx" >/dev/null
@@ -795,8 +791,6 @@ jobs:
           Copy-Item -Path "src\model_list_aie2.json" -Destination "$dist\" -Force
           Copy-Item -Path "src\model_info.json" -Destination "$dist\" -Force
           Copy-Item -Path "src\model_info_aie2.json" -Destination "$dist\" -Force
-          Copy-Item -Path "LICENSE_RUNTIME.txt" -Destination "$dist\" -Force
-          Copy-Item -Path "LICENSE_BINARY.txt" -Destination "$dist\" -Force
           Copy-Item -Path "THIRD_PARTY_NOTICES.txt" -Destination "$dist\" -Force
           Copy-Item -Path "src\lib\xrt\*.dll" -Destination "$dist\" -Force
           Copy-Item -Path "src\lib\*.dll" -Destination "$dist\" -Force

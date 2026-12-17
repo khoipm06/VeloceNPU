@@ -111,6 +111,4 @@ First load of `lfm3-vl:2b`, `lfm3-audio:2b`, or `lfm3-omni:2b` atomically conver
 
 ## License
 
-- Runtime orchestration, CLI, REST server, and `flm-dev-kit/` sources: [LICENSE_RUNTIME.txt](LICENSE_RUNTIME.txt) (MIT)
-- Prebuilt NPU binaries and kernel packages: [LICENSE_BINARY.txt](LICENSE_BINARY.txt)
-- Third-party notices: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+VeloceNPU (including runtime sources, `flm-dev-kit/`, AIE2 kernel generators, and NPU kernel binaries) is licensed under the MIT License. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for the full MIT notice and third-party component licenses.
