@@ -393,28 +393,14 @@ void lfm3_npu::Impl::aie2_state::attention_block(Impl& self, int layer, const lf
 void lfm3_npu::Impl::aie2_state::host_layer(Impl& self, uint32_t li, uint16_t* x, uint16_t* h, uint16_t* mix, int n, int pos0) {
     const int D = self.desc.D;
     const lfm3_layer_weights& w = self.layers[li];
-    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-    for (int t = 0; t < n; t++) {
-        rms_norm_vec(&h[static_cast<size_t>(t) * D], &x[static_cast<size_t>(t) * D], u16p(w.operator_norm.data()), D, self.desc.eps);
-    }
+    rms_norm_rows(h, x, u16p(w.operator_norm.data()), n, D, self.desc.eps);
     if (w.is_attn()) attention_block(self, static_cast<int>(li), w, h, mix, n, pos0);
     else conv_block(self, static_cast<int>(li), w, h, mix, n);
-    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-    for (int t = 0; t < n; t++) {
-        rms_norm_vec(&mix[static_cast<size_t>(t) * D], &mix[static_cast<size_t>(t) * D], u16p(w.post_operator_norm.data()), D, self.desc.eps);
-    }
-    residual_add(x, mix, static_cast<size_t>(n) * D);
+    rms_norm_residual_rows(x, mix, u16p(w.post_operator_norm.data()), n, D, self.desc.eps);
 
-    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-    for (int t = 0; t < n; t++) {
-        rms_norm_vec(&h[static_cast<size_t>(t) * D], &x[static_cast<size_t>(t) * D], u16p(w.ffn_norm.data()), D, self.desc.eps);
-    }
+    rms_norm_rows(h, x, u16p(w.ffn_norm.data()), n, D, self.desc.eps);
     ffn_block(self, li, w, h, mix, n);
-    #pragma omp parallel for if(n >= 16) num_threads(host_threads()) schedule(static)
-    for (int t = 0; t < n; t++) {
-        rms_norm_vec(&mix[static_cast<size_t>(t) * D], &mix[static_cast<size_t>(t) * D], u16p(w.post_ffn_norm.data()), D, self.desc.eps);
-    }
-    residual_add(x, mix, static_cast<size_t>(n) * D);
+    rms_norm_residual_rows(x, mix, u16p(w.post_ffn_norm.data()), n, D, self.desc.eps);
 }
 
 buffer<bf16> lfm3_npu::Impl::aie2_state::run_embeds(Impl& self, const uint16_t* embeds, int n, bool want_logits) {
