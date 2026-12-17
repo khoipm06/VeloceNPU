@@ -599,12 +599,29 @@ void Aie2Bridge::q4nx_mm_f32(const uint8_t* blocks,
     bool ran_npu = false;
     flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
     if (eng && eng->ready() && L >= 16) {
-        std::vector<uint16_t> x_bf16(static_cast<size_t>(L) * K);
-        std::vector<uint16_t> y_bf16(static_cast<size_t>(L) * N);
-#pragma omp parallel for schedule(static) if (L * K >= 16384)
-        for (size_t i = 0; i < x_bf16.size(); ++i) {
+        const size_t x_cnt = static_cast<size_t>(L) * K;
+        const size_t y_cnt = static_cast<size_t>(L) * N;
+        static thread_local std::vector<uint16_t> x_bf16;
+        static thread_local std::vector<uint16_t> y_bf16;
+        if (x_bf16.size() < x_cnt) x_bf16.resize(x_cnt);
+        if (y_bf16.size() < y_cnt) y_bf16.resize(y_cnt);
+#if FLM_Q4NX_HAS_AVX512
+        const int64_t xnvec = static_cast<int64_t>(x_cnt / 16);
+#pragma omp parallel for schedule(static) if (x_cnt >= 16384)
+        for (int64_t v = 0; v < xnvec; ++v) {
+            const size_t i = static_cast<size_t>(v) * 16;
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(x_bf16.data() + i),
+                                flm::q4nx::f2bf_512(_mm512_loadu_ps(x + i)));
+        }
+        for (size_t i = static_cast<size_t>(xnvec) * 16; i < x_cnt; ++i) {
             x_bf16[i] = f32_to_bf16_rne(x[i]);
         }
+#else
+#pragma omp parallel for schedule(static) if (x_cnt >= 16384)
+        for (size_t i = 0; i < x_cnt; ++i) {
+            x_bf16[i] = f32_to_bf16_rne(x[i]);
+        }
+#endif
         ran_npu = eng->gemm_bf16_tiled(
             L, K, N, x_bf16.data(), K, y_bf16.data(), N,
             flm::aie2::TileBFillerStrided(
@@ -612,10 +629,23 @@ void Aie2Bridge::q4nx_mm_f32(const uint8_t* blocks,
                     dequant_q4nx_submatrix_bf16(blocks, fmt, nrb, ncb, block_bytes, dst, dst_stride, n0, k0, n_valid, k_valid);
                 }));
         if (ran_npu) {
-#pragma omp parallel for schedule(static) if (L * N >= 16384)
-            for (size_t i = 0; i < y_bf16.size(); ++i) {
+#if FLM_Q4NX_HAS_AVX512
+            const int64_t ynvec = static_cast<int64_t>(y_cnt / 16);
+#pragma omp parallel for schedule(static) if (y_cnt >= 16384)
+            for (int64_t v = 0; v < ynvec; ++v) {
+                const size_t i = static_cast<size_t>(v) * 16;
+                _mm512_storeu_ps(out + i, flm::q4nx::bf16_to_f32_512(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y_bf16.data() + i))));
+            }
+            for (size_t i = static_cast<size_t>(ynvec) * 16; i < y_cnt; ++i) {
                 out[i] = bf16_to_f32_scalar(y_bf16[i]);
             }
+#else
+#pragma omp parallel for schedule(static) if (y_cnt >= 16384)
+            for (size_t i = 0; i < y_cnt; ++i) {
+                out[i] = bf16_to_f32_scalar(y_bf16[i]);
+            }
+#endif
             return;
         }
     }
@@ -635,16 +665,33 @@ void Aie2Bridge::vision_mm_f32(const uint16_t* w,
         return;
     }
 
-    std::vector<uint16_t> x_bf16(static_cast<size_t>(M) * K);
-#pragma omp parallel for schedule(static) if (M * K >= 16384)
-    for (size_t i = 0; i < x_bf16.size(); ++i) {
+    const size_t x_cnt = static_cast<size_t>(M) * K;
+    static thread_local std::vector<uint16_t> x_bf16;
+    if (x_bf16.size() < x_cnt) x_bf16.resize(x_cnt);
+#if FLM_Q4NX_HAS_AVX512
+    const int64_t xnvec = static_cast<int64_t>(x_cnt / 16);
+#pragma omp parallel for schedule(static) if (x_cnt >= 16384)
+    for (int64_t v = 0; v < xnvec; ++v) {
+        const size_t i = static_cast<size_t>(v) * 16;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x_bf16.data() + i),
+                            flm::q4nx::f2bf_512(_mm512_loadu_ps(x + i)));
+    }
+    for (size_t i = static_cast<size_t>(xnvec) * 16; i < x_cnt; ++i) {
         x_bf16[i] = f32_to_bf16_rne(x[i]);
     }
+#else
+#pragma omp parallel for schedule(static) if (x_cnt >= 16384)
+    for (size_t i = 0; i < x_cnt; ++i) {
+        x_bf16[i] = f32_to_bf16_rne(x[i]);
+    }
+#endif
 
     bool ran_npu = false;
     flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
     if (eng && eng->ready() && M >= 16) {
-        std::vector<uint16_t> y_bf16(static_cast<size_t>(M) * N);
+        const size_t y_cnt = static_cast<size_t>(M) * N;
+        static thread_local std::vector<uint16_t> y_bf16;
+        if (y_bf16.size() < y_cnt) y_bf16.resize(y_cnt);
         ran_npu = eng->gemm_bf16(M, K, N, x_bf16.data(), K, w, K, y_bf16.data(), N);
         if (ran_npu) {
 #pragma omp parallel for schedule(static) if (M * N >= 4096)

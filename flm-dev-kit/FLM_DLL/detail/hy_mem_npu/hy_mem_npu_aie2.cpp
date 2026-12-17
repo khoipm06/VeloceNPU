@@ -48,9 +48,18 @@ void host_hy_mem_q4k_mm(uint16_t* y_bf16,
     const int nrb = N / kQ4kRows;
     const int bpr = K / kQ4kCols;
 
-    std::vector<float> xf(static_cast<size_t>(L) * K);
-    for (size_t i = 0; i < xf.size(); ++i) {
-        xf[i] = bf16_to_f32_scalar(x_bf16[i]);
+    const size_t x_cnt = static_cast<size_t>(L) * K;
+    static thread_local std::vector<float> xf;
+    if (xf.size() < x_cnt) xf.resize(x_cnt);
+    size_t xi = 0;
+#if defined(__AVX512F__)
+    for (; xi + 16 <= x_cnt; xi += 16) {
+        const __m256i xb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bf16 + xi));
+        _mm512_storeu_ps(xf.data() + xi, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(xb), 16)));
+    }
+#endif
+    for (; xi < x_cnt; ++xi) {
+        xf[xi] = bf16_to_f32_scalar(x_bf16[xi]);
     }
 
     for (int l0 = 0; l0 < L; l0 += kMaxLBatch) {

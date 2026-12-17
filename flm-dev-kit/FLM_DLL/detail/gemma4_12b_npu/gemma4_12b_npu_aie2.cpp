@@ -146,9 +146,17 @@ void fused_q40_gemm_host(uint16_t* y,
     const int row_blocks = N / kQ40Rows;
 
     // Pre-convert X[M, K] to FP32 once so inner column loops load plain floats.
-    std::vector<float> xf(static_cast<size_t>(M) * K);
-    for (size_t i = 0; i < xf.size(); ++i) {
-        xf[i] = bf16_to_f32_fast(x[i]);
+    const size_t x_cnt = static_cast<size_t>(M) * K;
+    static thread_local std::vector<float> xf;
+    if (xf.size() < x_cnt) xf.resize(x_cnt);
+    size_t xi = 0;
+#if defined(__AVX512F__)
+    for (; xi + 16 <= x_cnt; xi += 16) {
+        _mm512_storeu_ps(xf.data() + xi, load_bf16_16(x + xi));
+    }
+#endif
+    for (; xi < x_cnt; ++xi) {
+        xf[xi] = bf16_to_f32_fast(x[xi]);
     }
 
 #pragma omp parallel for schedule(static)
@@ -207,7 +215,10 @@ void fused_q40_gemm_host(uint16_t* y,
 #endif
         } else {
             // Small batch (1 < M < prefill_min): reuse each decoded 16-row weight column across all M rows.
-            std::vector<float> acc(static_cast<size_t>(M) * kQ40Rows, 0.0f);
+            const size_t acc_cnt = static_cast<size_t>(M) * kQ40Rows;
+            static thread_local std::vector<float> acc;
+            if (acc.size() < acc_cnt) acc.resize(acc_cnt);
+            std::memset(acc.data(), 0, acc_cnt * sizeof(float));
             for (int cb = 0; cb < blocks_per_row; ++cb) {
                 const uint8_t* blk = w_q40 + q40_block_offset(rb, cb, blocks_per_row);
                 const auto* sc = reinterpret_cast<const uint16_t*>(blk);

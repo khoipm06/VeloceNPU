@@ -148,8 +148,9 @@ void vision_segmented_qkv_mha_host(uint16_t* out,
 
     #pragma omp parallel num_threads(flm::q4nx::host_threads())
     {
-        std::vector<float> scores;
-        std::vector<float> acc(static_cast<size_t>(head_dim));
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<float> acc;
+        if (acc.size() < static_cast<size_t>(head_dim)) acc.resize(static_cast<size_t>(head_dim));
         #pragma omp for schedule(dynamic, 1)
         for (int ti = 0; ti < static_cast<int>(tasks.size()); ++ti) {
             const int s0 = tasks[static_cast<size_t>(ti)].s0;
@@ -166,7 +167,7 @@ void vision_segmented_qkv_mha_host(uint16_t* out,
                 flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k_base, static_cast<size_t>(stride_qkv),
                                                   len, static_cast<uint32_t>(head_dim), scale, mx, true);
                 flm::q4nx::gqa_softmax_inplace(scores.data(), len, mx);
-                std::fill(acc.begin(), acc.end(), 0.0f);
+                std::fill_n(acc.data(), static_cast<size_t>(head_dim), 0.0f);
                 flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v_base, static_cast<size_t>(stride_qkv),
                                                    len, static_cast<uint32_t>(head_dim));
                 flm::q4nx::gqa_store_bf16(out + static_cast<size_t>(s0 + qi) * hidden + static_cast<size_t>(h) * head_dim,
@@ -211,21 +212,27 @@ void apply_bias_and_gelu_bf16(uint16_t* data, const uint16_t* bias, int M, int N
             static_cast<size_t>(N_real));
         return;
     }
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kGeluCoeff = 0.044715f;
     #pragma omp parallel for num_threads(flm::q4nx::host_threads()) schedule(static) if (static_cast<int64_t>(M) * N_pad > 8192)
     for (int m = 0; m < M; ++m) {
         uint16_t* row = data + static_cast<size_t>(m) * N_pad;
-        for (int n = 0; n < N_real; ++n) {
-            float v = flm::q4nx::bf2f(row[n]) + (bias ? flm::q4nx::bf2f(bias[n]) : 0.0f);
-            if (do_gelu) {
-                const float inner = kSqrt2OverPi * (v + kGeluCoeff * v * v * v);
-                v = 0.5f * v * (1.0f + std::tanh(inner));
+        if (do_gelu) {
+            flm::q4nx::bias_gelu_tanh_bf16(row, bias, N_real);
+        } else if (bias) {
+            int n = 0;
+#if FLM_Q4NX_HAS_AVX512
+            for (; n + 16 <= N_real; n += 16) {
+                const __m512 v = _mm512_add_ps(
+                    flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + n))),
+                    flm::q4nx::bf16_to_f32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + n))));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + n), flm::q4nx::f2bf_512(v));
             }
-            row[n] = flm::q4nx::f2bf(v);
+#endif
+            for (; n < N_real; ++n) {
+                row[n] = flm::q4nx::f2bf(flm::q4nx::bf2f(row[n]) + flm::q4nx::bf2f(bias[n]));
+            }
         }
-        for (int n = N_real; n < N_pad; ++n) {
-            row[n] = 0;
+        if (N_real < N_pad) {
+            std::memset(row + N_real, 0, static_cast<size_t>(N_pad - N_real) * sizeof(uint16_t));
         }
     }
 }
