@@ -61,14 +61,7 @@ inline __m256i f32_to_bf16_rne_512(__m512 v) {
 }
 
 inline float bf16_dot_bf16(const uint16_t* a, const uint16_t* b, int n) {
-    __m512 acc = _mm512_setzero_ps();
-    int i = 0;
-    for (; i + 16 <= n; i += 16) {
-        acc = _mm512_fmadd_ps(load_bf16_as_f32_512(a + i), load_bf16_as_f32_512(b + i), acc);
-    }
-    float s = _mm512_reduce_add_ps(acc);
-    for (; i < n; ++i) s += bf16_to_f32_scalar(a[i]) * bf16_to_f32_scalar(b[i]);
-    return s;
+    return flm::q4nx::bf16_dot_bf16_f32(a, b, n);
 }
 
 void rms_norm_rows_padded(uint16_t* dst,

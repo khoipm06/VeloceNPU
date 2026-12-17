@@ -63,14 +63,7 @@ inline __m256i f32_to_bf16_rne_512(__m512 v) {
 }
 
 inline float bf16_dot_bf16(const uint16_t* a, const uint16_t* b, int n) {
-    __m512 acc = _mm512_setzero_ps();
-    int i = 0;
-    for (; i + 16 <= n; i += 16) {
-        acc = _mm512_fmadd_ps(load_bf16_as_f32_512(a + i), load_bf16_as_f32_512(b + i), acc);
-    }
-    float s = _mm512_reduce_add_ps(acc);
-    for (; i < n; ++i) s += flm::q4nx::bf2f(a[i]) * flm::q4nx::bf2f(b[i]);
-    return s;
+    return flm::q4nx::bf16_dot_bf16_f32(a, b, n);
 }
 
 inline float silu_f32(float x) {
@@ -611,36 +604,11 @@ void causal_gqa_host(uint16_t* out,
                      int num_heads,
                      int num_kv_heads,
                      int DH) {
-    const int DQ        = num_heads * DH;
-    const int DK        = num_kv_heads * DH;
-    const int kv_group  = num_heads / num_kv_heads;
-    const float scale   = 1.0f / std::sqrt(static_cast<float>(DH));
-    const int threads   = flm::q4nx::host_threads();
-
-    #pragma omp parallel num_threads(threads)
-    {
-        static thread_local std::vector<float> scores;
-        static thread_local std::vector<float> acc;
-        if (static_cast<int>(scores.size()) < L_begin + L) scores.resize(static_cast<size_t>(L_begin + L));
-        if (static_cast<int>(acc.size()) < DH) acc.resize(static_cast<size_t>(DH));
-        #pragma omp for schedule(dynamic, 1) collapse(2)
-        for (int l = 0; l < L; ++l) {
-            for (int h = 0; h < num_heads; ++h) {
-                const int kvh     = h / kv_group;
-                const int kv_len  = L_begin + l + 1;
-                const uint16_t* qh = q + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                const uint16_t* k0 = k_base + static_cast<size_t>(kvh) * DH;
-                const uint16_t* v0 = v_base + static_cast<size_t>(kvh) * DH;
-                float smax = 0.0f;
-                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH), scale, smax, true);
-                flm::q4nx::gqa_softmax_inplace(scores.data(), kv_len, smax);
-                std::fill_n(acc.data(), DH, 0.0f);
-                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH));
-                uint16_t* oh = out + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(DH));
-            }
-        }
-    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+    flm::q4nx::gqa_attention_linear_host(
+        out, q, k_base, v_base, L, L_begin,
+        static_cast<uint32_t>(num_heads), static_cast<uint32_t>(num_kv_heads),
+        static_cast<uint32_t>(DH), scale, /*window_size=*/0);
 }
 
 class Aie2VisionMmOp final : public mcvm::vision::mm_op {

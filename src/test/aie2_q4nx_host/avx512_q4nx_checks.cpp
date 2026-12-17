@@ -1119,6 +1119,69 @@ int run_aie2_q4nx_avx512_tests() {
                        "avx512 grouped split-K L=1 decode DH=256 pos0=" + std::to_string(pos0) +
                        " W=" + std::to_string(W) + " cos=" + std::to_string(cos));
         }
+
+        // 7. Multi-segment packed strided-QKV vision MHA (Qwen3.5-VL / Qwen3.6-MoE / Qwen4-MoE)
+        //    covering DH=64 (4q), DH=72 (non-power-of-two Qwen-VL), DH=128 (2q), and H_pad > H_real zero-padding.
+        for (const auto& vcfg : std::vector<std::array<int, 3>>{{4, 64, 16}, {4, 72, 16}, {3, 128, 32}}) {
+            const int nh = vcfg[0], dh = vcfg[1], pad_extra = vcfg[2];
+            const int H_real = nh * dh;
+            const int H_pad = H_real + pad_extra;
+            const int stride_qkv = 3 * H_pad;
+            const std::vector<int> cu = {0, 19, 25, 44};
+            const int total_seq = cu.back();
+            std::vector<uint16_t> qkv(static_cast<size_t>(total_seq) * stride_qkv, 0x7FC0u);
+            for (int s = 0; s < total_seq; ++s) {
+                for (int c = 0; c < 3 * H_real; ++c) {
+                    qkv[static_cast<size_t>(s) * stride_qkv + c] = f2bf(dist(rng));
+                }
+            }
+            std::vector<uint16_t> out(static_cast<size_t>(total_seq) * H_pad, 0xCAFEu);
+            gqa_bidirectional_qkv_strided_host(out.data(), qkv.data(), cu, nh, dh, H_real, H_pad);
+
+            const double scale = 1.0 / std::sqrt(static_cast<double>(dh));
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true, pad_zero_ok = true;
+            for (size_t seg = 0; seg + 1 < cu.size(); ++seg) {
+                const int s0 = cu[seg], s1 = cu[seg + 1], len = s1 - s0;
+                for (int h = 0; h < nh; ++h) {
+                    for (int qi = 0; qi < len; ++qi) {
+                        std::vector<double> sc(static_cast<size_t>(len));
+                        double mx = -1e300;
+                        for (int ki = 0; ki < len; ++ki) {
+                            double dsum = 0.0;
+                            for (int d = 0; d < dh; ++d) {
+                                dsum += static_cast<double>(bf2f(qkv[static_cast<size_t>(s0 + qi) * stride_qkv + h * dh + d])) *
+                                        static_cast<double>(bf2f(qkv[static_cast<size_t>(s0 + ki) * stride_qkv + H_real + h * dh + d]));
+                            }
+                            sc[static_cast<size_t>(ki)] = dsum * scale;
+                            mx = std::max(mx, sc[static_cast<size_t>(ki)]);
+                        }
+                        double sum = 0.0;
+                        for (double& v : sc) { v = std::exp(v - mx); sum += v; }
+                        for (int d = 0; d < dh; ++d) {
+                            double acc = 0.0;
+                            for (int ki = 0; ki < len; ++ki) {
+                                acc += (sc[static_cast<size_t>(ki)] / sum) *
+                                       static_cast<double>(bf2f(qkv[static_cast<size_t>(s0 + ki) * stride_qkv + 2 * H_real + h * dh + d]));
+                            }
+                            const uint16_t raw = out[static_cast<size_t>(s0 + qi) * H_pad + h * dh + d];
+                            if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                            const double got = static_cast<double>(bf2f(raw));
+                            dot += got * acc; na += got * got; nb += acc * acc;
+                        }
+                    }
+                }
+            }
+            for (int s = 0; s < total_seq; ++s) {
+                for (int c = H_real; c < H_pad; ++c) {
+                    if (out[static_cast<size_t>(s) * H_pad + c] != 0u) pad_zero_ok = false;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && pad_zero_ok && cos >= 0.9999,
+                       "avx512 packed gqa_bidirectional_qkv_strided_host dh=" + std::to_string(dh) +
+                       " cos=" + std::to_string(cos));
+        }
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

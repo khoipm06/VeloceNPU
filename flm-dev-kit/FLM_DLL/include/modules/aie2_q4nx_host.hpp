@@ -4196,6 +4196,168 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
     }
 }
 
+/// Multi-segment bidirectional MHA over packed strided QKV `[total_seq, stride_qkv]`
+/// (`Q` at `+0`, `K` at `+H_real`, `V` at `+2*H_real`) writing `[total_seq, H_pad]` (zeroing `[H_real, H_pad)`).
+/// Shared across Qwen3.5-VL, Qwen3.6-MoE, and Qwen4-MoE vision encoders. Uses L2-packed `k_pack`/`v_pair`
+/// + 4-query (`DH=64`) / 2-query (`DH=64, 128, 256`) `vdpbf16ps` when available and supports arbitrary `head_dim`
+/// (including non-power-of-two vision dims such as 72 or 80).
+FLM_Q4NX_HIDDEN inline void gqa_bidirectional_qkv_strided_host(uint16_t* out,
+                                                               const uint16_t* qkv,
+                                                               const std::vector<int>& cu_seqlens,
+                                                               int num_heads,
+                                                               int head_dim,
+                                                               int H_real,
+                                                               int H_pad) {
+    if (!out || !qkv || num_heads <= 0 || head_dim <= 0 || H_real < num_heads * head_dim || H_pad < H_real) {
+        return;
+    }
+    const int num_segs = static_cast<int>(cu_seqlens.size()) - 1;
+    if (num_segs <= 0) return;
+    const size_t stride_qkv = static_cast<size_t>(3) * static_cast<size_t>(H_pad);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const uint32_t uDH = static_cast<uint32_t>(head_dim);
+
+    struct Task { int s0, s1, h; };
+    std::vector<Task> tasks;
+    tasks.reserve(static_cast<size_t>(num_segs) * static_cast<size_t>(num_heads));
+    for (int seg = 0; seg < num_segs; ++seg) {
+        const int s0 = cu_seqlens[static_cast<size_t>(seg)];
+        const int s1 = cu_seqlens[static_cast<size_t>(seg + 1)];
+        if (s1 <= s0) continue;
+        for (int h = 0; h < num_heads; ++h) {
+            tasks.push_back(Task{s0, s1, h});
+        }
+    }
+    if (tasks.empty()) return;
+
+    const int threads = host_threads();
+    #pragma omp parallel num_threads(threads)
+    {
+        static thread_local std::vector<uint16_t> k_pack, v_pair, p0_bf, p1_bf, p2_bf, p3_bf;
+        static thread_local std::vector<float> s0, s1, s2, s3, acc0, acc1, acc2, acc3;
+        if (acc0.size() < uDH) acc0.resize(uDH);
+        if (acc1.size() < uDH) acc1.resize(uDH);
+        if (acc2.size() < uDH) acc2.resize(uDH);
+        if (acc3.size() < uDH) acc3.resize(uDH);
+
+        #pragma omp for schedule(dynamic, 1)
+        for (int ti = 0; ti < static_cast<int>(tasks.size()); ++ti) {
+            const int seg0 = tasks[static_cast<size_t>(ti)].s0;
+            const int seg1 = tasks[static_cast<size_t>(ti)].s1;
+            const int h = tasks[static_cast<size_t>(ti)].h;
+            const int len = seg1 - seg0;
+            const uint16_t* q0 = qkv + static_cast<size_t>(seg0) * stride_qkv + static_cast<size_t>(h) * uDH;
+            const uint16_t* k0 = q0 + static_cast<size_t>(H_real);
+            const uint16_t* v0 = q0 + static_cast<size_t>(2) * static_cast<size_t>(H_real);
+            uint16_t* o0 = out + static_cast<size_t>(seg0) * static_cast<size_t>(H_pad) + static_cast<size_t>(h) * uDH;
+
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+            if (host_has_avx512_bf16() && (uDH == 64u || uDH == 128u || uDH == 256u) &&
+                len >= 16 && len <= 8192) {
+                const size_t n_pairs = static_cast<size_t>((len + 1) / 2);
+                if (k_pack.size() < static_cast<size_t>(len) * uDH) k_pack.resize(static_cast<size_t>(len) * uDH);
+                if (v_pair.size() < n_pairs * 2u * uDH) v_pair.resize(n_pairs * 2u * uDH);
+                if (s0.size() < static_cast<size_t>(len)) s0.resize(static_cast<size_t>(len));
+                if (s1.size() < static_cast<size_t>(len)) s1.resize(static_cast<size_t>(len));
+                if (s2.size() < static_cast<size_t>(len)) s2.resize(static_cast<size_t>(len));
+                if (s3.size() < static_cast<size_t>(len)) s3.resize(static_cast<size_t>(len));
+                if (p0_bf.size() < static_cast<size_t>(len + 2)) p0_bf.resize(static_cast<size_t>(len + 2));
+                if (p1_bf.size() < static_cast<size_t>(len + 2)) p1_bf.resize(static_cast<size_t>(len + 2));
+                if (p2_bf.size() < static_cast<size_t>(len + 2)) p2_bf.resize(static_cast<size_t>(len + 2));
+                if (p3_bf.size() < static_cast<size_t>(len + 2)) p3_bf.resize(static_cast<size_t>(len + 2));
+
+                for (int j = 0; j < len; ++j) {
+                    std::memcpy(k_pack.data() + static_cast<size_t>(j) * uDH,
+                                k0 + static_cast<size_t>(j) * stride_qkv, uDH * sizeof(uint16_t));
+                }
+                gqa_pack_v_pair_bf16(v_pair.data(), v0, stride_qkv, len, uDH);
+
+                int qi = 0;
+                if (uDH == 64u) {
+                    for (; qi + 4 <= len; qi += 4) {
+                        const uint16_t* qh0 = q0 + static_cast<size_t>(qi + 0) * stride_qkv;
+                        const uint16_t* qh1 = q0 + static_cast<size_t>(qi + 1) * stride_qkv;
+                        const uint16_t* qh2 = q0 + static_cast<size_t>(qi + 2) * stride_qkv;
+                        const uint16_t* qh3 = q0 + static_cast<size_t>(qi + 3) * stride_qkv;
+                        float mx0 = -3.4e38f, mx1 = -3.4e38f, mx2 = -3.4e38f, mx3 = -3.4e38f;
+                        gqa_scores_4q_packed_bf16(s0.data(), s1.data(), s2.data(), s3.data(),
+                                                  qh0, qh1, qh2, qh3, k_pack.data(), len, scale,
+                                                  mx0, mx1, mx2, mx3);
+                        gqa_softmax_to_bf16(p0_bf.data(), s0.data(), len, mx0);
+                        gqa_softmax_to_bf16(p1_bf.data(), s1.data(), len, mx1);
+                        gqa_softmax_to_bf16(p2_bf.data(), s2.data(), len, mx2);
+                        gqa_softmax_to_bf16(p3_bf.data(), s3.data(), len, mx3);
+                        std::fill_n(acc0.data(), 64, 0.0f);
+                        std::fill_n(acc1.data(), 64, 0.0f);
+                        std::fill_n(acc2.data(), 64, 0.0f);
+                        std::fill_n(acc3.data(), 64, 0.0f);
+                        gqa_v_accum_4q_pairs_bf16(acc0.data(), acc1.data(), acc2.data(), acc3.data(),
+                                                  p0_bf.data(), p1_bf.data(), p2_bf.data(), p3_bf.data(),
+                                                  v_pair.data(), static_cast<int>(n_pairs));
+                        gqa_store_bf16(o0 + static_cast<size_t>(qi + 0) * static_cast<size_t>(H_pad), acc0.data(), 64u);
+                        gqa_store_bf16(o0 + static_cast<size_t>(qi + 1) * static_cast<size_t>(H_pad), acc1.data(), 64u);
+                        gqa_store_bf16(o0 + static_cast<size_t>(qi + 2) * static_cast<size_t>(H_pad), acc2.data(), 64u);
+                        gqa_store_bf16(o0 + static_cast<size_t>(qi + 3) * static_cast<size_t>(H_pad), acc3.data(), 64u);
+                    }
+                }
+                for (; qi + 2 <= len; qi += 2) {
+                    const uint16_t* qh0 = q0 + static_cast<size_t>(qi + 0) * stride_qkv;
+                    const uint16_t* qh1 = q0 + static_cast<size_t>(qi + 1) * stride_qkv;
+                    float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                    gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, k_pack.data(), len, uDH, scale, mx0, mx1);
+                    gqa_softmax_to_bf16(p0_bf.data(), s0.data(), len, mx0);
+                    gqa_softmax_to_bf16(p1_bf.data(), s1.data(), len, mx1);
+                    std::fill_n(acc0.data(), uDH, 0.0f);
+                    std::fill_n(acc1.data(), uDH, 0.0f);
+                    gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
+                                              v_pair.data(), static_cast<int>(n_pairs), uDH);
+                    gqa_store_bf16(o0 + static_cast<size_t>(qi + 0) * static_cast<size_t>(H_pad), acc0.data(), uDH);
+                    gqa_store_bf16(o0 + static_cast<size_t>(qi + 1) * static_cast<size_t>(H_pad), acc1.data(), uDH);
+                }
+                for (; qi < len; ++qi) {
+                    const uint16_t* qh = q0 + static_cast<size_t>(qi) * stride_qkv;
+                    float mx = -3.4e38f;
+                    gqa_scores_strided_run_bf16(s0.data(), qh, k_pack.data(), uDH, len, uDH, scale, mx, true);
+                    gqa_softmax_to_bf16(p0_bf.data(), s0.data(), len, mx);
+                    std::fill_n(acc0.data(), uDH, 0.0f);
+                    gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), v_pair.data(), static_cast<int>(n_pairs), uDH);
+                    gqa_store_bf16(o0 + static_cast<size_t>(qi) * static_cast<size_t>(H_pad), acc0.data(), uDH);
+                }
+                continue;
+            }
+#endif
+            if (s0.size() < static_cast<size_t>(len)) s0.resize(static_cast<size_t>(len));
+            const bool pack_k = (len >= 16 && len <= 8192);
+            if (pack_k) {
+                if (k_pack.size() < static_cast<size_t>(len) * uDH) k_pack.resize(static_cast<size_t>(len) * uDH);
+                for (int j = 0; j < len; ++j) {
+                    std::memcpy(k_pack.data() + static_cast<size_t>(j) * uDH,
+                                k0 + static_cast<size_t>(j) * stride_qkv, uDH * sizeof(uint16_t));
+                }
+            }
+            const uint16_t* k_src = pack_k ? k_pack.data() : k0;
+            const size_t k_ld = pack_k ? static_cast<size_t>(uDH) : stride_qkv;
+            for (int qi = 0; qi < len; ++qi) {
+                const uint16_t* qh = q0 + static_cast<size_t>(qi) * stride_qkv;
+                float mx = -3.4e38f;
+                gqa_scores_strided_run(s0.data(), qh, k_src, k_ld, len, uDH, scale, mx, true);
+                gqa_softmax_inplace(s0.data(), len, mx);
+                std::fill_n(acc0.data(), uDH, 0.0f);
+                gqa_v_accum_strided_run(acc0.data(), s0.data(), v0, stride_qkv, len, uDH);
+                gqa_store_bf16(o0 + static_cast<size_t>(qi) * static_cast<size_t>(H_pad), acc0.data(), uDH);
+            }
+        }
+    }
+
+    if (H_pad > H_real && !cu_seqlens.empty()) {
+        const int total_seq = cu_seqlens.back();
+        for (int s = 0; s < total_seq; ++s) {
+            std::memset(out + static_cast<size_t>(s) * static_cast<size_t>(H_pad) + static_cast<size_t>(H_real), 0,
+                        static_cast<size_t>(H_pad - H_real) * sizeof(uint16_t));
+        }
+    }
+}
+
 #if FLM_Q4NX_HAS_RUNTIME_BF16
 /// Grouped-Q shared-KV `L = 1` score computation for `NR` query heads (`1 <= NR <= 4`, `DH == 64` or `128`).
 /// Reads each strided `K[i]` row once across all `NR` query heads sharing the same KV head.

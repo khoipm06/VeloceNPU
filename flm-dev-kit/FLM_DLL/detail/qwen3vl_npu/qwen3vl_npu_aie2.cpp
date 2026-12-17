@@ -106,21 +106,7 @@ void load_qwen3vl_layer_host_fallback(
 }
 
 inline float bf16_dot_bf16(const uint16_t* a, const uint16_t* b, int n) {
-    int i = 0;
-    float sum = 0.0f;
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
-    __m512 acc = _mm512_setzero_ps();
-    for (; i + 16 <= n; i += 16) {
-        const __m512 av = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i))), 16));
-        const __m512 bv = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))), 16));
-        acc = _mm512_fmadd_ps(av, bv, acc);
-    }
-    sum = _mm512_reduce_add_ps(acc);
-#endif
-    for (; i < n; ++i) {
-        sum += flm::q4nx::bf2f(a[i]) * flm::q4nx::bf2f(b[i]);
-    }
-    return sum;
+    return flm::q4nx::bf16_dot_bf16_f32(a, b, n);
 }
 
 void vision_segmented_qkv_mha_host(uint16_t* out,

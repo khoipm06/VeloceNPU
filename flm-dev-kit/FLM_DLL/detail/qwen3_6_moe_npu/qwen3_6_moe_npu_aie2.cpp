@@ -61,14 +61,7 @@ inline __m256i f32_to_bf16_rne_512(__m512 v) {
 }
 
 inline float bf16_dot_bf16(const uint16_t* a, const uint16_t* b, int n) {
-    __m512 acc = _mm512_setzero_ps();
-    int i = 0;
-    for (; i + 16 <= n; i += 16) {
-        acc = _mm512_fmadd_ps(load_bf16_as_f32_512(a + i), load_bf16_as_f32_512(b + i), acc);
-    }
-    float s = _mm512_reduce_add_ps(acc);
-    for (; i < n; ++i) s += flm::q4nx::bf2f(a[i]) * flm::q4nx::bf2f(b[i]);
-    return s;
+    return flm::q4nx::bf16_dot_bf16_f32(a, b, n);
 }
 
 inline float silu_f32(float x) {
@@ -603,36 +596,11 @@ void causal_gqa_host(uint16_t* out,
                      int num_heads,
                      int num_kv_heads,
                      int DH) {
-    const int DQ       = num_heads * DH;
-    const int DK       = num_kv_heads * DH;
-    const int kv_group = num_heads / num_kv_heads;
-    const float scale  = 1.0f / std::sqrt(static_cast<float>(DH));
-    const int threads  = flm::q4nx::host_threads();
-
-    #pragma omp parallel num_threads(threads)
-    {
-        static thread_local std::vector<float> scores;
-        static thread_local std::vector<float> acc;
-        if (static_cast<int>(scores.size()) < L_begin + L) scores.resize(static_cast<size_t>(L_begin + L));
-        if (static_cast<int>(acc.size()) < DH) acc.resize(static_cast<size_t>(DH));
-        #pragma omp for schedule(dynamic, 1) collapse(2)
-        for (int l = 0; l < L; ++l) {
-            for (int h = 0; h < num_heads; ++h) {
-                const int kvh      = h / kv_group;
-                const int kv_len   = L_begin + l + 1;
-                const uint16_t* qh = q + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                const uint16_t* k0 = k_base + static_cast<size_t>(kvh) * DH;
-                const uint16_t* v0 = v_base + static_cast<size_t>(kvh) * DH;
-                float smax = 0.0f;
-                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH), scale, smax, true);
-                flm::q4nx::gqa_softmax_inplace(scores.data(), kv_len, smax);
-                std::fill_n(acc.data(), DH, 0.0f);
-                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(DK), kv_len, static_cast<uint32_t>(DH));
-                uint16_t* oh = out + static_cast<size_t>(l) * DQ + static_cast<size_t>(h) * DH;
-                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(DH));
-            }
-        }
-    }
+    const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+    flm::q4nx::gqa_attention_linear_host(
+        out, q, k_base, v_base, L, L_begin,
+        static_cast<uint32_t>(num_heads), static_cast<uint32_t>(num_kv_heads),
+        static_cast<uint32_t>(DH), scale, /*window_size=*/0);
 }
 
 void vision_host_blocked_matmul(uint16_t* y,
@@ -1353,62 +1321,9 @@ void Aie2Bridge::vision_mha(bf16* out,
                             int head_dim,
                             int H_real,
                             int H_pad) {
-    const int stride_qkv = 3 * H_pad;
-    const float scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const int num_segs   = static_cast<int>(cu_seqlens.size()) - 1;
-    if (num_segs <= 0) return;
-
-    struct Task { int s0, s1, h; };
-    std::vector<Task> tasks;
-    tasks.reserve(static_cast<size_t>(num_segs) * num_heads);
-    for (int seg = 0; seg < num_segs; ++seg) {
-        const int s0 = cu_seqlens[static_cast<size_t>(seg)];
-        const int s1 = cu_seqlens[static_cast<size_t>(seg + 1)];
-        if (s1 <= s0) continue;
-        for (int h = 0; h < num_heads; ++h) {
-            tasks.push_back(Task{s0, s1, h});
-        }
-    }
-
-    auto* out_u16       = reinterpret_cast<uint16_t*>(out);
-    const auto* qkv_u16 = reinterpret_cast<const uint16_t*>(qkv);
-    const int threads   = flm::q4nx::host_threads();
-
-    #pragma omp parallel num_threads(threads)
-    {
-        static thread_local std::vector<float> scores;
-        static thread_local std::vector<float> acc;
-        if (static_cast<int>(acc.size()) < head_dim) acc.resize(static_cast<size_t>(head_dim));
-        #pragma omp for schedule(dynamic, 1)
-        for (int ti = 0; ti < static_cast<int>(tasks.size()); ++ti) {
-            const int s0  = tasks[static_cast<size_t>(ti)].s0;
-            const int s1  = tasks[static_cast<size_t>(ti)].s1;
-            const int h   = tasks[static_cast<size_t>(ti)].h;
-            const int len = s1 - s0;
-            if (static_cast<int>(scores.size()) < len) scores.resize(static_cast<size_t>(len));
-            const uint16_t* k0 = qkv_u16 + static_cast<size_t>(s0) * stride_qkv + H_real + static_cast<size_t>(h) * head_dim;
-            const uint16_t* v0 = qkv_u16 + static_cast<size_t>(s0) * stride_qkv + 2 * H_real + static_cast<size_t>(h) * head_dim;
-
-            for (int qi = 0; qi < len; ++qi) {
-                const uint16_t* qh = qkv_u16 + static_cast<size_t>(s0 + qi) * stride_qkv + static_cast<size_t>(h) * head_dim;
-                float mx = 0.0f;
-                flm::q4nx::gqa_scores_strided_run(scores.data(), qh, k0, static_cast<size_t>(stride_qkv), len, static_cast<uint32_t>(head_dim), scale, mx, true);
-                flm::q4nx::gqa_softmax_inplace(scores.data(), len, mx);
-                std::fill_n(acc.data(), head_dim, 0.0f);
-                flm::q4nx::gqa_v_accum_strided_run(acc.data(), scores.data(), v0, static_cast<size_t>(stride_qkv), len, static_cast<uint32_t>(head_dim));
-                uint16_t* oh = out_u16 + static_cast<size_t>(s0 + qi) * H_pad + static_cast<size_t>(h) * head_dim;
-                flm::q4nx::gqa_store_bf16(oh, acc.data(), static_cast<uint32_t>(head_dim));
-            }
-        }
-    }
-
-    if (H_pad > H_real && !cu_seqlens.empty()) {
-        const int total_seq = cu_seqlens.back();
-        for (int s = 0; s < total_seq; ++s) {
-            std::memset(out_u16 + static_cast<size_t>(s) * H_pad + H_real, 0,
-                        static_cast<size_t>(H_pad - H_real) * sizeof(uint16_t));
-        }
-    }
+    flm::q4nx::gqa_bidirectional_qkv_strided_host(
+        reinterpret_cast<uint16_t*>(out), reinterpret_cast<const uint16_t*>(qkv),
+        cu_seqlens, num_heads, head_dim, H_real, H_pad);
 }
 
 void Aie2Bridge::flush_profile() {
