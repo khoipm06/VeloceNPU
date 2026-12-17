@@ -359,10 +359,13 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertEqual(sel.args()[sel.args().index("--tier") + 1], "core,variant")
 
     def test_windows_xrt_always_adds_os_cases_and_hrx_runtime_cases(self) -> None:
-        self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).sensitive, ["os"])
-        self.assertEqual(api.case_selection(_ctx(label="linux-hrx-portable")).sensitive, ["runtime"])
-        self.assertIsNone(api.case_selection(_ctx(label="linux-xrt-portable")).sensitive)
-        self.assertIsNone(api.case_selection(_ctx(label="windows-hrx")).sensitive)
+        # A portable test job's chat part (<label>-chat) selects as the job does.
+        for part in ("", "-chat"):
+            with self.subTest(part=part):
+                self.assertEqual(api.case_selection(_ctx(label=f"windows-xrt{part}")).sensitive, ["os"])
+                self.assertEqual(api.case_selection(_ctx(label=f"linux-hrx-portable{part}")).sensitive, ["runtime"])
+                self.assertIsNone(api.case_selection(_ctx(label=f"linux-xrt-portable{part}")).sensitive)
+                self.assertIsNone(api.case_selection(_ctx(label=f"windows-hrx{part}")).sensitive)
         # Not behind CI_MQ_LIVE: the os cases stay on win-xrt either way.
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
             sel = api.case_selection(_ctx(label="windows-xrt"))
@@ -379,6 +382,20 @@ class ApiCaseSelection(unittest.TestCase):
         for value in ("false", "", "on"):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"CI_MQ_LIVE": value}):
                 self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).tiers, ["core", "variant"])
+
+    def test_a_core_only_model_runs_its_core_cases(self) -> None:
+        """--core-only-models: Test Windows HIPEP's smoke model, standing in
+        for shared code, leaves its variant cases to the nightly; a touched
+        family's model in the same run keeps them."""
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"})
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core"])
+        self.assertEqual(api.case_selection(ctx, "family:9b").tiers, ["core", "variant"])
+        # A changed API module still runs in full on it, and a required model every case.
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"},
+                   api_modules=["test_errors"])
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core", "--all-tiers", "test_errors"])
+        ctx = _ctx(label="windows-hipep-npu-runners", core_only_models={"smoke:1b"}, added=lambda m: True)
+        self.assertIsNone(api.case_selection(ctx, "smoke:1b").tiers)
 
     def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
         """Windows HIPEP is the only job of its backend, so it is that backend's
@@ -757,7 +774,10 @@ class ApiModulesPlumbing(unittest.TestCase):
             start = workflow.index(f"          label: {label}\n")
             return workflow[start:workflow.index("\n\n", start)]
         # Every job whose suites can include api; the HRX packages' hrx-suites never do.
-        for label in ("linux-xrt-portable", "windows-xrt", "windows-hipep-${{ matrix.id }}"):
+        # A portable test job's label is its part's (the api suite runs in the rest part).
+        for label in ("${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}",
+                      "${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}",
+                      "windows-hipep-${{ matrix.id }}"):
             with self.subTest(label=label):
                 self.assertIn("api-modules: ${{ needs.changes.outputs.api-modules }}", with_block(label))
         self.assertEqual(workflow.count("api-modules: ${{ needs.changes.outputs.api-modules }}"), 3)

@@ -167,6 +167,7 @@ jobs:
             d3_contract
             d3_compose
             d3_video
+            embedding_gemma2_request
             chat_continue
             chat_gemma4_args
             message_roles

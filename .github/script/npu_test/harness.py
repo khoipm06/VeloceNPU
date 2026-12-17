@@ -114,7 +114,10 @@ class KnownFailures:
          "labels": ["*"], "owner": "<login>", "issue": "<url>", "expires": "YYYY-MM-DD",
          "why": "<one line>"}
     case, models and labels (the job's --label) are fnmatch patterns; models
-    and labels default to every one. A FAIL that matches an entry whose
+    and labels default to every one. A portable test job runs its chat suite
+    as a part of its own, labelled <label>-chat (build-and-test.yml): an
+    entry for that job's chat failures names <label>-chat, or <label>* for
+    both parts. A FAIL that matches an entry whose
     expires is today or later becomes a WARN that names the entry, so the
     run (the nightly above all) stays green and a new failure stands out. An
     expired entry is ignored: its failure fails the run again, and ci-alert
@@ -267,7 +270,7 @@ class Context:
                  verbose: bool = False,
                  model_extensions: list[str] | None = None,
                  sensitive: tuple = (), mq_live: bool = False, primary: bool = False,
-                 case_tiers: bool = True):
+                 case_tiers: bool = True, core_only_models: tuple = ()):
         self.flm_bin = flm_bin
         self.label = label
         self.tier = tier
@@ -277,6 +280,10 @@ class Context:
         self.sensitive = set(sensitive)
         self.mq_live = mq_live
         self.primary = primary
+        # Models whose variant cases this run leaves to the nightly
+        # (--core-only-models: Test Windows HIPEP's smoke model standing in
+        # for shared code, changes.py hipep_core_only).
+        self.core_only_models = set(core_only_models)
         # Suites that run every case whatever the tier (asr on --asr-full).
         self.full_suites: set[str] = set()
         # API test modules the change touches (--api-modules): the api suite
@@ -329,8 +336,9 @@ class Context:
         case of a model the change adds; a case sensitive to what
         --sensitive names runs whatever its tier (the selector does not
         depend on --mq-live); variant runs on every job until the merge
-        queue is live, then on the primary variant's only; full runs only
-        in a suite this run asks for in full (asr on --asr-full).
+        queue is live, then on the primary variant's only, and never on a
+        --core-only-models model; full runs only in a suite this run asks
+        for in full (asr on --asr-full).
         """
         if tier not in CASE_TIERS:
             raise ValueError(f"tier {tier!r} is not one of {', '.join(CASE_TIERS)}")
@@ -340,7 +348,7 @@ class Context:
         if self.sensitive & set(sensitive):
             return True
         if tier == "variant":
-            return not self.mq_live or self.primary
+            return (not self.mq_live or self.primary) and model not in self.core_only_models
         return False
 
     def added(self, model: str) -> bool:

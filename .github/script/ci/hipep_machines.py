@@ -38,9 +38,10 @@ by a job of its own:
   standby          true: below the full tier, the kind runs only when the
                    other kinds that run cannot test the change: none of them
                    runs, the change has models it takes (changed-models), or
-                   a model the run tests (one per --families family, as
-                   npu_test's PR_GPU picks it, or the --models a dispatch
-                   names) is larger than every one of their max-model-gb.
+                   a model the run tests (the --models the smoke test or a
+                   dispatch names, else one per --families family, as
+                   npu_test's PR_GPU picks it) is larger than every one of
+                   their max-model-gb.
                    So the STX Halo tests the pull requests that need it, and
                    the shared runners the rest. false (the default): it runs
                    on every tier
@@ -51,9 +52,10 @@ runs, and the job's minutes (its timeout-minutes; MINUTES below).
 machines that test them, and an empty list to the rest. --only, from the
 FLM_HIPEP_MACHINES repository variable, runs the named kinds instead of the
 enabled ones ("none" for none), to take one out or put it back without a
-commit. --families (changes.py's hipep_families) and --models (a dispatch's)
-decide whether a standby kind runs, and which jobs test a model with a long
-API run, from the families and sizes in src/model_list.json. Prints the
+commit. --families (changes.py's hipep_families) and --models (changes.py's
+hipep_smoke, the smoke test's models, or a dispatch's) decide whether a
+standby kind runs, and which jobs test a model with a long API run, from the
+families and sizes in src/model_list.json. Prints the
 matrix, a JSON list that is empty when no kind runs; --github-output also
 writes it to $GITHUB_OUTPUT as "machines".
 
@@ -80,9 +82,13 @@ TIERS = ("install", "pr", "full")
 # change's models, else 360 on the full tier and 120 below it. One that tests
 # a model with a long API run (a plan.REASONING_BUDGETS family, whose run_all.py
 # gets suites/api.py's LONG_REASONING_RUN_ALL_TIMEOUT) gets LONG_RUN_MINUTES
-# more: Step 3.5 Flash's takes about 80 minutes on the STX Halo runner.
+# more: Step 3.5 Flash's takes about 80 minutes on the STX Halo runner. One
+# on the full tier gets BENCH_MINUTES more: after its suites it benches every
+# model it tested (build-and-test.yml's "Bench" step, npu_test/bench.py, which
+# stops at 165 minutes).
 MINUTES = {"changed": 600, "full": 360, "below": 120}
 LONG_RUN_MINUTES = 120
+BENCH_MINUTES = 180
 
 
 def load(text: str) -> list[dict]:
@@ -245,6 +251,8 @@ def matrix(machines: list[dict], tier: str, changed: str = "",
         mine_list = [x.strip() for x in mine.split(",") if x.strip()]
         if sizes and long_runs(m, on, mine_list, sizes, set(families), list(models)):
             minutes += LONG_RUN_MINUTES
+        if on == "full":
+            minutes += BENCH_MINUTES
         rows.append({"id": m["id"], "runs-on": m["runs-on"], "max-model-gb": m["max-model-gb"],
                      "tier": on, "changed-models": mine, "minutes": minutes})
     return json.dumps(rows, separators=(",", ":"))
