@@ -608,9 +608,14 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
 
         hunyuan_rms_norm_rows(s.x_norm.data(), s.h.data(), layer.input_norm.data(), L, D, desc.rms_norm_eps);
 
-        this->_aie2_linear_q4k(s.q_buf.data(), s.x_norm.data(), layer.q.raw.data(), layer.q.K, layer.q.N, L);
-        this->_aie2_linear_q4k(s.k_buf.data(), s.x_norm.data(), layer.k.raw.data(), layer.k.K, layer.k.N, L);
-        this->_aie2_linear_q4k(s.v_buf.data(), s.x_norm.data(), layer.v.raw.data(), layer.v.K, layer.v.N, L);
+        {
+            auto shared_a = (L >= s.prefill_min && s.engine && s.engine->ready())
+                ? s.engine->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
+                : flm::aie2::GemmEngine::SharedAGuard{};
+            this->_aie2_linear_q4k(s.q_buf.data(), s.x_norm.data(), layer.q.raw.data(), layer.q.K, layer.q.N, L);
+            this->_aie2_linear_q4k(s.k_buf.data(), s.x_norm.data(), layer.k.raw.data(), layer.k.K, layer.k.N, L);
+            this->_aie2_linear_q4k(s.v_buf.data(), s.x_norm.data(), layer.v.raw.data(), layer.v.K, layer.v.N, L);
+        }
 
         // HunYuanAttention: RoPE first, then per-head HunYuanRMSNorm.
         rope_then_qk_rms_rows(s.q_buf.data(), L, static_cast<int>(desc.num_heads), DH,
@@ -640,8 +645,13 @@ buffer<bf16> hunyuan_npu::Impl::_aie2_run_tokens(const int* ids, int L, bool nee
 
         // MLP: HunYuanRMSNorm -> up & gate -> SwiGLU -> down -> residual.
         hunyuan_rms_norm_rows(s.x_norm.data(), s.h.data(), layer.post_norm.data(), L, D, desc.rms_norm_eps);
-        this->_aie2_linear_q4k(s.up_buf.data(), s.x_norm.data(), layer.up.raw.data(), layer.up.K, layer.up.N, L);
-        this->_aie2_linear_q4k(s.gate_buf.data(), s.x_norm.data(), layer.gate.raw.data(), layer.gate.K, layer.gate.N, L);
+        {
+            auto shared_a = (L >= s.prefill_min && s.engine && s.engine->ready())
+                ? s.engine->share_input_a(reinterpret_cast<const uint16_t*>(s.x_norm.data()), L, D, D)
+                : flm::aie2::GemmEngine::SharedAGuard{};
+            this->_aie2_linear_q4k(s.up_buf.data(), s.x_norm.data(), layer.up.raw.data(), layer.up.K, layer.up.N, L);
+            this->_aie2_linear_q4k(s.gate_buf.data(), s.x_norm.data(), layer.gate.raw.data(), layer.gate.K, layer.gate.N, L);
+        }
         swiglu_bf16(s.gate_buf.data(), s.gate_buf.data(), s.up_buf.data(), static_cast<size_t>(L) * I);
         this->_aie2_linear_q4k(s.ffn_out.data(), s.gate_buf.data(), layer.down.raw.data(), layer.down.K, layer.down.N, L);
         flm::q4nx::residual_add(reinterpret_cast<uint16_t*>(s.h.data()),

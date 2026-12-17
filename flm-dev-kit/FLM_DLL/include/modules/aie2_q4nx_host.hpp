@@ -4865,6 +4865,148 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_striped_segmented_host(uint16_t* out,
     const size_t kv_stride = static_cast<size_t>(num_kv_heads / 2) * DH;
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
     const size_t score_cap = static_cast<size_t>(static_cast<int64_t>(prefix_len) + static_cast<int64_t>(seg_len));
+#if FLM_Q4NX_HAS_RUNTIME_BF16
+    if (host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256) &&
+        seg_len >= 16 && score_cap <= 8192) {
+        const int total_keys = static_cast<int>(score_cap);
+        const size_t n_pairs = static_cast<size_t>((total_keys + 1) / 2);
+        const int nthr = host_threads();
+        static thread_local std::vector<uint16_t> shared_k_pack;
+        static thread_local std::vector<uint16_t> shared_v_pair;
+        if (shared_k_pack.size() < score_cap * DH) shared_k_pack.resize(score_cap * DH);
+        if (shared_v_pair.size() < n_pairs * 2u * DH) shared_v_pair.resize(n_pairs * 2u * DH);
+        uint16_t* const kp_dst = shared_k_pack.data();
+        uint16_t* const vp_dst = shared_v_pair.data();
+        const int n_full_pairs = total_keys / 2;
+        const int n_t4 = (DH == 64) ? (seg_len / 4) : 0;
+        const int t_after4 = n_t4 * 4;
+        const int n_t2 = (seg_len - t_after4) / 2;
+        const int t_start = t_after4 + n_t2 * 2;
+        uint16_t* const out_seg = out + static_cast<size_t>(seg_row0) * DQ;
+        const uint16_t* const q_seg = q + static_cast<size_t>(seg_row0) * DQ;
+        for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
+            const uint16_t* kp_base = (prefix_len > 0)
+                ? (kv_prefix + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off))
+                : nullptr;
+            const uint16_t* vp_base = (prefix_len > 0)
+                ? (kv_prefix + striped_kv_index(true, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off))
+                : nullptr;
+            const uint16_t* ks_base = k_seg + static_cast<size_t>(seg_row0) * DK + static_cast<size_t>(kh) * DH;
+            const uint16_t* vs_base = v_seg + static_cast<size_t>(seg_row0) * DK + static_cast<size_t>(kh) * DH;
+            auto k_src_row = [&](int j) -> const uint16_t* {
+                return (j < prefix_len)
+                    ? (kp_base + static_cast<size_t>(j) * kv_stride)
+                    : (ks_base + static_cast<size_t>(j - prefix_len) * DK);
+            };
+            auto v_src_row = [&](int j) -> const uint16_t* {
+                return (j < prefix_len)
+                    ? (vp_base + static_cast<size_t>(j) * kv_stride)
+                    : (vs_base + static_cast<size_t>(j - prefix_len) * DK);
+            };
+            #pragma omp parallel num_threads(nthr)
+            {
+                #pragma omp for schedule(static) nowait
+                for (int j = 0; j < total_keys; ++j) {
+                    std::memcpy(kp_dst + static_cast<size_t>(j) * DH, k_src_row(j), DH * sizeof(uint16_t));
+                }
+                #pragma omp for schedule(static)
+                for (int p = 0; p < n_full_pairs; ++p) {
+                    const int j0 = 2 * p;
+                    const int j1 = j0 + 1;
+                    if (j1 < prefix_len) {
+                        gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(p) * (2u * DH),
+                                             vp_base + static_cast<size_t>(j0) * kv_stride, kv_stride, 2, DH);
+                    } else if (j0 >= prefix_len) {
+                        gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(p) * (2u * DH),
+                                             vs_base + static_cast<size_t>(j0 - prefix_len) * DK, DK, 2, DH);
+                    } else {
+                        uint16_t tmp[2 * 256];
+                        std::memcpy(tmp, v_src_row(j0), DH * sizeof(uint16_t));
+                        std::memcpy(tmp + DH, v_src_row(j1), DH * sizeof(uint16_t));
+                        gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(p) * (2u * DH), tmp, DH, 2, DH);
+                    }
+                }
+                #pragma omp single
+                {
+                    if (total_keys & 1) {
+                        const int j_last = total_keys - 1;
+                        const size_t stride = (j_last < prefix_len) ? kv_stride : DK;
+                        gqa_pack_v_pair_bf16(vp_dst + static_cast<size_t>(n_full_pairs) * (2u * DH),
+                                             v_src_row(j_last), stride, 1, DH);
+                    }
+                }
+                static thread_local std::vector<float> s0, s1, s2, s3, acc0, acc1, acc2, acc3;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf, p2_bf, p3_bf;
+                if (s0.size() < score_cap) s0.resize(score_cap);
+                if (s1.size() < score_cap) s1.resize(score_cap);
+                if (s2.size() < score_cap) s2.resize(score_cap);
+                if (s3.size() < score_cap) s3.resize(score_cap);
+                if (p0_bf.size() < score_cap + 4) p0_bf.resize(score_cap + 4);
+                if (p1_bf.size() < score_cap + 4) p1_bf.resize(score_cap + 4);
+                if (p2_bf.size() < score_cap + 4) p2_bf.resize(score_cap + 4);
+                if (p3_bf.size() < score_cap + 4) p3_bf.resize(score_cap + 4);
+                if (acc0.size() < DH) acc0.resize(DH);
+                if (acc1.size() < DH) acc1.resize(DH);
+                if (acc2.size() < DH) acc2.resize(DH);
+                if (acc3.size() < DH) acc3.resize(DH);
+                #pragma omp for schedule(dynamic, 4) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int tb = 0; tb < n_t4; ++tb) {
+                        const uint32_t hd = kh * rep + r;
+                        gqa_causal_4q_dh64_step(out_seg, q_seg, DQ, hd, tb * 4, prefix_len, kp_dst, vp_dst, scale,
+                                                s0.data(), s1.data(), s2.data(), s3.data(),
+                                                p0_bf.data(), p1_bf.data(), p2_bf.data(), p3_bf.data(),
+                                                acc0.data(), acc1.data(), acc2.data(), acc3.data());
+                    }
+                }
+                #pragma omp for schedule(dynamic, 4) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int tb = 0; tb < n_t2; ++tb) {
+                        const uint32_t hd = kh * rep + r;
+                        const int t = t_after4 + tb * 2;
+                        const int c0 = prefix_len + t + 1;
+                        const int c1 = c0 + 1;
+                        const uint16_t* qh0 = q_seg + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh1 = q_seg + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                        float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                        gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, kp_dst, c0, DH, scale, mx0, mx1);
+                        const float sc_extra = bf16_dot_bf16_f32_avx512bf16(
+                            qh1, kp_dst + static_cast<size_t>(c0) * DH, static_cast<int>(DH)) * scale;
+                        s1[c0] = sc_extra;
+                        if (sc_extra > mx1) mx1 = sc_extra;
+                        gqa_softmax_to_bf16(p0_bf.data(), s0.data(), c0, mx0);
+                        p0_bf[c0] = 0;
+                        if (c1 & 1) p0_bf[c1] = 0;
+                        gqa_softmax_to_bf16(p1_bf.data(), s1.data(), c1, mx1);
+                        std::fill_n(acc0.data(), DH, 0.0f);
+                        std::fill_n(acc1.data(), DH, 0.0f);
+                        gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
+                                                  vp_dst, (c1 + 1) / 2, DH);
+                        gqa_store_bf16(out_seg + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                        gqa_store_bf16(out_seg + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                    }
+                }
+                if (t_start < seg_len) {
+                    #pragma omp for schedule(static) collapse(2)
+                    for (uint32_t r = 0; r < rep; ++r) {
+                        for (int t = t_start; t < seg_len; ++t) {
+                            const uint32_t hd = kh * rep + r;
+                            const int count = prefix_len + t + 1;
+                            const uint16_t* qh = q_seg + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
+                            float mx = -3.4e38f;
+                            gqa_scores_strided_run_bf16(s0.data(), qh, kp_dst, DH, count, DH, scale, mx, true);
+                            gqa_softmax_to_bf16(p0_bf.data(), s0.data(), count, mx);
+                            std::fill_n(acc0.data(), DH, 0.0f);
+                            gqa_v_accum_pairs_bf16(acc0.data(), p0_bf.data(), vp_dst, (count + 1) / 2, DH);
+                            gqa_store_bf16(out_seg + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
     const bool use_omp = (static_cast<size_t>(seg_len) * num_heads * score_cap) >= 1024;
     const int chunk = (seg_len == 1) ? 1 : 8;
     #pragma omp parallel if(use_omp) num_threads(host_threads())

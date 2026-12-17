@@ -969,6 +969,97 @@ int run_aie2_q4nx_avx512_tests() {
             }
             check_true(rows01_ok, "avx512 packed sliding prefill rows 0..1 immune to future out-of-window NaN");
         }
+
+        // 5. Striped segmented causal GQA fast path (Qwen3-Reranker batched prefix + segment, DH=64 4q & DH=128 2q)
+        for (const auto& rcfg : std::vector<std::array<int, 5>>{
+                 {7, 3, 19, 16, 64}, {9, 5, 17, 16, 128}, {0, 2, 18, 8, 128}}) {
+            const int prefix_len = rcfg[0], seg_row0 = rcfg[1], seg_len = rcfg[2];
+            const uint32_t nh = static_cast<uint32_t>(rcfg[3]);
+            const uint32_t nkv = 8u;
+            const uint32_t dh = static_cast<uint32_t>(rcfg[4]);
+            const uint32_t dq = nh * dh, dk = nkv * dh;
+            const int max_l = 32;
+            const int batch_rows = seg_row0 + seg_len + 4;
+            const size_t band = static_cast<size_t>(max_l) * (dk / 2);
+            const size_t k03 = 0, k47 = band, v03 = 2 * band, v47 = 3 * band;
+            std::vector<uint16_t> kv_pref(4 * band, 0x7FC0u);
+            for (int pos = 0; pos < prefix_len; ++pos) {
+                for (uint32_t kh = 0; kh < nkv; ++kh) {
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        kv_pref[striped_kv_index(false, kh, static_cast<uint32_t>(pos), d, nkv, dh, k03, k47, v03, v47)] = f2bf(dist(rng));
+                        kv_pref[striped_kv_index(true, kh, static_cast<uint32_t>(pos), d, nkv, dh, k03, k47, v03, v47)] = f2bf(dist(rng));
+                    }
+                }
+            }
+            // Poison neighbor segments with NaN to prove zero cross-segment reads.
+            std::vector<uint16_t> q(static_cast<size_t>(batch_rows) * dq, 0x7FC0u);
+            std::vector<uint16_t> k_seg(static_cast<size_t>(batch_rows) * dk, 0x7FC0u);
+            std::vector<uint16_t> v_seg(static_cast<size_t>(batch_rows) * dk, 0x7FC0u);
+            std::vector<uint16_t> out(static_cast<size_t>(batch_rows) * dq, 0xCAFEu);
+            for (int t = 0; t < seg_len; ++t) {
+                for (uint32_t c = 0; c < dq; ++c) q[static_cast<size_t>(seg_row0 + t) * dq + c] = f2bf(dist(rng));
+                for (uint32_t c = 0; c < dk; ++c) {
+                    k_seg[static_cast<size_t>(seg_row0 + t) * dk + c] = f2bf(dist(rng));
+                    v_seg[static_cast<size_t>(seg_row0 + t) * dk + c] = f2bf(dist(rng));
+                }
+            }
+            gqa_attention_striped_segmented_host(
+                out.data(), q.data(), k_seg.data(), v_seg.data(),
+                prefix_len > 0 ? kv_pref.data() : nullptr,
+                seg_row0, seg_len, prefix_len, nh, nkv, dh, k03, k47, v03, v47);
+
+            const double scale = 1.0 / std::sqrt(static_cast<double>(dh));
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true;
+            for (int t = 0; t < seg_len; ++t) {
+                const int count = prefix_len + t + 1;
+                for (uint32_t hd = 0; hd < nh; ++hd) {
+                    const uint32_t kh = hd / (nh / nkv);
+                    std::vector<double> sc(static_cast<size_t>(count));
+                    double mx = -1e300;
+                    for (int j = 0; j < count; ++j) {
+                        double s = 0.0;
+                        for (uint32_t d = 0; d < dh; ++d) {
+                            const uint16_t kv_v = (j < prefix_len)
+                                ? kv_pref[striped_kv_index(false, kh, static_cast<uint32_t>(j), d, nkv, dh, k03, k47, v03, v47)]
+                                : k_seg[static_cast<size_t>(seg_row0 + (j - prefix_len)) * dk + kh * dh + d];
+                            s += static_cast<double>(bf2f(q[static_cast<size_t>(seg_row0 + t) * dq + hd * dh + d])) *
+                                 static_cast<double>(bf2f(kv_v));
+                        }
+                        sc[static_cast<size_t>(j)] = s * scale;
+                        mx = std::max(mx, sc[static_cast<size_t>(j)]);
+                    }
+                    double sum = 0.0;
+                    for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        double acc = 0.0;
+                        for (int j = 0; j < count; ++j) {
+                            const uint16_t vv = (j < prefix_len)
+                                ? kv_pref[striped_kv_index(true, kh, static_cast<uint32_t>(j), d, nkv, dh, k03, k47, v03, v47)]
+                                : v_seg[static_cast<size_t>(seg_row0 + (j - prefix_len)) * dk + kh * dh + d];
+                            acc += (sc[static_cast<size_t>(j)] / sum) * static_cast<double>(bf2f(vv));
+                        }
+                        const uint16_t raw = out[static_cast<size_t>(seg_row0 + t) * dq + hd * dh + d];
+                        if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                        const double got = static_cast<double>(bf2f(raw));
+                        dot += got * acc; na += got * got; nb += acc * acc;
+                    }
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && cos >= 0.9999,
+                       "avx512 packed gqa_attention_striped_segmented_host pref=" + std::to_string(prefix_len) +
+                       " dh=" + std::to_string(dh) + " cos=" + std::to_string(cos));
+            // Verify sentinel rows outside [seg_row0, seg_row0 + seg_len) were untouched.
+            bool canary_ok = true;
+            for (int r = 0; r < batch_rows; ++r) {
+                if (r >= seg_row0 && r < seg_row0 + seg_len) continue;
+                for (uint32_t c = 0; c < dq; ++c) {
+                    if (out[static_cast<size_t>(r) * dq + c] != 0xCAFEu) { canary_ok = false; break; }
+                }
+            }
+            check_true(canary_ok, "avx512 packed striped segmented attention preserves neighbor canaries");
+        }
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

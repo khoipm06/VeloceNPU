@@ -251,9 +251,14 @@ public:
         buf_q_.resize(static_cast<size_t>(n) * DQ);
         buf_qkv_.resize(static_cast<size_t>(n) * width);
 
-        run_q8(L.k, x_bf16_.data(), n, buf_k_.data());
-        run_q8(L.v, x_bf16_.data(), n, buf_v_.data());
-        run_q8(L.q, x_bf16_.data(), n, buf_q_.data());
+        {
+            auto shared_a = (engine_ && engine_->ready())
+                ? engine_->share_input_a(x_bf16_.data(), n, D, D)
+                : flm::aie2::GemmEngine::SharedAGuard{};
+            run_q8(L.k, x_bf16_.data(), n, buf_k_.data());
+            run_q8(L.v, x_bf16_.data(), n, buf_v_.data());
+            run_q8(L.q, x_bf16_.data(), n, buf_q_.data());
+        }
 
         // Pack into [k | v | q] per row as expected by qwen3_asr_cpu::decoder.
 #pragma omp parallel for num_threads(qwen3_asr_cpu::asr_threads()) schedule(static)
@@ -287,8 +292,13 @@ public:
         buf_up_.resize(static_cast<size_t>(n) * I);
         buf_d_.resize(static_cast<size_t>(n) * D);
 
-        run_q8(L.gate, x_bf16_.data(), n, buf_gate_.data());
-        run_q8(L.up, x_bf16_.data(), n, buf_up_.data());
+        {
+            auto shared_a = (engine_ && engine_->ready())
+                ? engine_->share_input_a(x_bf16_.data(), n, D, D)
+                : flm::aie2::GemmEngine::SharedAGuard{};
+            run_q8(L.gate, x_bf16_.data(), n, buf_gate_.data());
+            run_q8(L.up, x_bf16_.data(), n, buf_up_.data());
+        }
 
         const size_t total = static_cast<size_t>(n) * I;
         flm::q4nx::swiglu_bf16(buf_gate_.data(), buf_gate_.data(), buf_up_.data(), total);

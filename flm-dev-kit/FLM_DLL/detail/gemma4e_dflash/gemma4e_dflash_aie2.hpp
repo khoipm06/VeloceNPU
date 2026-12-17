@@ -8,11 +8,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #if !defined(FLM_GEMMA4E_DFLASH_AIE2_HELPERS_ONLY)
 #include <memory>
 #include <string>
-#include <vector>
 
 class npu_xclbin_manager;
 #endif
@@ -224,10 +224,12 @@ inline void mtp_attention_scalar(const uint16_t* query,
         return;
     }
     const uint32_t max_len = valid_length;
+    std::vector<float> scores(static_cast<size_t>(max_len));
+    std::vector<float> acc(static_cast<size_t>(head_dim));
     for (uint32_t head = 0; head < 4; ++head) {
         const uint32_t kvhead = head / 2;
         const uint16_t* qh = query + static_cast<size_t>(head) * head_dim;
-        float max_s = -1.0e30f;
+        float max_s = -3.4e38f;
         for (uint32_t tok = 0; tok < max_len; ++tok) {
             const uint32_t kv_slot = (first_slot + tok) % capacity;
             const uint16_t* kh = kv_storage + (static_cast<size_t>(kv_slot) * 2 + kvhead) * head_dim;
@@ -235,36 +237,31 @@ inline void mtp_attention_scalar(const uint16_t* query,
             for (uint32_t d = 0; d < head_dim; ++d) {
                 s += scalar_bf16_to_f32(qh[d]) * scalar_bf16_to_f32(kh[d]);
             }
-            if (s > max_s) {
+            scores[static_cast<size_t>(tok)] = s;
+            if (tok == 0 || s > max_s) {
                 max_s = s;
             }
         }
         float sum_e = 0.0f;
         for (uint32_t tok = 0; tok < max_len; ++tok) {
-            const uint32_t kv_slot = (first_slot + tok) % capacity;
-            const uint16_t* kh = kv_storage + (static_cast<size_t>(kv_slot) * 2 + kvhead) * head_dim;
-            float s = 0.0f;
-            for (uint32_t d = 0; d < head_dim; ++d) {
-                s += scalar_bf16_to_f32(qh[d]) * scalar_bf16_to_f32(kh[d]);
-            }
-            sum_e += std::exp(s - max_s);
+            const float e = std::exp(scores[static_cast<size_t>(tok)] - max_s);
+            scores[static_cast<size_t>(tok)] = e;
+            sum_e += e;
         }
         const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (uint32_t tok = 0; tok < max_len; ++tok) {
+            const float w = scores[static_cast<size_t>(tok)] * inv_sum;
+            if (w == 0.0f) continue;
+            const uint32_t kv_slot = (first_slot + tok) % capacity;
+            const uint16_t* vh = kv_storage + v_offset_elems + (static_cast<size_t>(kv_slot) * 2 + kvhead) * head_dim;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                acc[static_cast<size_t>(d)] += w * scalar_bf16_to_f32(vh[d]);
+            }
+        }
         uint16_t* oh = out + static_cast<size_t>(head) * head_dim;
         for (uint32_t d = 0; d < head_dim; ++d) {
-            float acc = 0.0f;
-            for (uint32_t tok = 0; tok < max_len; ++tok) {
-                const uint32_t kv_slot = (first_slot + tok) % capacity;
-                const uint16_t* kh = kv_storage + (static_cast<size_t>(kv_slot) * 2 + kvhead) * head_dim;
-                float s = 0.0f;
-                for (uint32_t k = 0; k < head_dim; ++k) {
-                    s += scalar_bf16_to_f32(qh[k]) * scalar_bf16_to_f32(kh[k]);
-                }
-                const float w = std::exp(s - max_s) * inv_sum;
-                const uint16_t* vh = kv_storage + v_offset_elems + (static_cast<size_t>(kv_slot) * 2 + kvhead) * head_dim;
-                acc += w * scalar_bf16_to_f32(vh[d]);
-            }
-            oh[d] = scalar_f32_to_bf16(acc);
+            oh[d] = scalar_f32_to_bf16(acc[static_cast<size_t>(d)]);
         }
     }
 }
