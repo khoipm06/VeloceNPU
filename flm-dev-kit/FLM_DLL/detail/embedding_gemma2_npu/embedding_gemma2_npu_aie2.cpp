@@ -83,6 +83,31 @@ std::vector<uint16_t> untile_bf16(const bf16* src, uint32_t N, uint32_t K, uint3
     return dst;
 }
 
+/// Exact match to eg2_host::norm_rope_head, writing BF16 directly for L2-packed AVX-512 BF16 attention.
+inline void norm_rope_head_bf(uint16_t* y, const uint16_t* x, const float* w,
+                              const float* cs, const float* sn, int dh, float eps) {
+    using namespace eg2_host;
+    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_sq_bf(x, dh) / static_cast<float>(dh) + eps));
+    const int h = dh / 2;
+    for (int i = 0; i < h; i += 16) {
+        __m512 a = _mm512_mul_ps(ld_bf(x + i), r);
+        __m512 b = _mm512_mul_ps(ld_bf(x + h + i), r);
+        if (w) {
+            a = _mm512_mul_ps(a, _mm512_loadu_ps(w + i));
+            b = _mm512_mul_ps(b, _mm512_loadu_ps(w + h + i));
+        }
+        if (cs) {
+            const __m512 c = _mm512_loadu_ps(cs + i);
+            const __m512 s = _mm512_loadu_ps(sn + i);
+            st_bf(y + i, _mm512_fnmadd_ps(b, s, _mm512_mul_ps(a, c)));
+            st_bf(y + h + i, _mm512_fmadd_ps(a, s, _mm512_mul_ps(b, c)));
+        } else {
+            st_bf(y + i, a);
+            st_bf(y + h + i, b);
+        }
+    }
+}
+
 /// Exact match to eg2_vision.cpp head64: RMSNorm (optional weight) rounded to BF16, then 2D RoPE.
 inline void vision_head64(uint16_t* x, const uint16_t* w, const uint16_t* cs, const uint16_t* sn) {
     using namespace eg2_host;
@@ -836,7 +861,7 @@ std::vector<float> Aie2Engine::run(const std::vector<int>& ids,
     std::vector<uint16_t> Y_gate_mlp(static_cast<size_t>(n) * kI);
     std::vector<uint16_t> Y_up_mlp(static_cast<size_t>(n) * kI);
     std::vector<uint16_t> Y_ple_gate(static_cast<size_t>(n) * kDP);
-    std::vector<float> Q, K, V;
+    std::vector<uint16_t> Q_bf, K_bf, V_bf;
 
     for (uint32_t l = 0; l < s.L; ++l) {
         const auto& ly = s.layers[l];
@@ -854,30 +879,30 @@ std::vector<float> Aie2Engine::run(const std::vector<int>& ids,
                  H_d.data(), static_cast<int>(kD), n, "eg2_qkv");
         T.tick("qkv");
 
-        Q.resize(static_cast<size_t>(n) * DQ);
-        K.resize(static_cast<size_t>(n) * DK);
-        V.resize(static_cast<size_t>(n) * DK);
+        Q_bf.resize(static_cast<size_t>(n) * DQ);
+        K_bf.resize(static_cast<size_t>(n) * DK);
+        V_bf.resize(static_cast<size_t>(n) * DK);
         #pragma omp parallel for if(n >= 8) num_threads(nt) schedule(static)
         for (int r = 0; r < n; ++r) {
             const uint16_t* y = &Y_qkv[static_cast<size_t>(r) * W];
             const float* cs = &rt.cs[static_cast<size_t>(r) * dh / 2];
             const float* sn = &rt.sn[static_cast<size_t>(r) * dh / 2];
             for (uint32_t h = 0; h < kNH; ++h) {
-                norm_rope_head(&Q[static_cast<size_t>(r) * DQ + h * dh], y + h * dh,
-                               ly.q_norm.data(), cs, sn, static_cast<int>(dh), s.eps);
+                norm_rope_head_bf(&Q_bf[static_cast<size_t>(r) * DQ + h * dh], y + h * dh,
+                                  ly.q_norm.data(), cs, sn, static_cast<int>(dh), s.eps);
             }
             for (uint32_t h = 0; h < nkv; ++h) {
-                norm_rope_head(&K[static_cast<size_t>(r) * DK + h * dh], y + DQ + h * dh,
-                               ly.k_norm.data(), cs, sn, static_cast<int>(dh), s.eps);
-                norm_rope_head(&V[static_cast<size_t>(r) * DK + h * dh], y + DQ + DK + h * dh,
-                               nullptr, nullptr, nullptr, static_cast<int>(dh), s.eps);
+                norm_rope_head_bf(&K_bf[static_cast<size_t>(r) * DK + h * dh], y + DQ + h * dh,
+                                  ly.k_norm.data(), cs, sn, static_cast<int>(dh), s.eps);
+                norm_rope_head_bf(&V_bf[static_cast<size_t>(r) * DK + h * dh], y + DQ + DK + h * dh,
+                                  nullptr, nullptr, nullptr, static_cast<int>(dh), s.eps);
             }
         }
         T.tick("qkv_norm_rope");
 
-        attention(H_o.data(), Q.data(), K.data(), V.data(), n,
-                  static_cast<int>(kNH), static_cast<int>(nkv), static_cast<int>(dh),
-                  ly.global ? -1 : kWindow, nt);
+        flm::q4nx::gqa_bidirectional_attention_host(
+            H_o.data(), Q_bf.data(), K_bf.data(), V_bf.data(), n,
+            kNH, nkv, dh, /*scale=*/1.0f, ly.global ? 0 : kWindow);
         T.tick(ly.global ? "attn_global" : "attn_sliding");
 
         s.linear(Y_d.data(), static_cast<int>(kD), ly.w_o, static_cast<int>(kD), static_cast<int>(DQ),

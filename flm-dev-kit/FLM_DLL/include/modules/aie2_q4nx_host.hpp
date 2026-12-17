@@ -3314,6 +3314,30 @@ inline void gqa_v_accum_pairs_bf16(float* acc,
             }
         }
         for (int b = 0; b < 16; ++b) _mm512_storeu_ps(acc + b * 16, a[b]);
+    } else if (DH == 512) {
+        constexpr int kStrip = 64;
+        for (int p0 = 0; p0 < n_pairs; p0 += kStrip) {
+            const int p1 = std::min(n_pairs, p0 + kStrip);
+            for (int half = 0; half < 2; ++half) {
+                const int d_off = half * 256;
+                const int vp_off = half * 512;
+                __m512 a[16];
+                for (int b = 0; b < 16; ++b) a[b] = _mm512_loadu_ps(acc + d_off + b * 16);
+                for (int p = p0; p < p1; ++p) {
+                    uint32_t pair_bits;
+                    std::memcpy(&pair_bits, p_bf + 2 * p, sizeof(pair_bits));
+                    if (pair_bits == 0u) continue;
+                    const __m512i pi = _mm512_set1_epi32(static_cast<int>(pair_bits));
+                    __m512bh pb;
+                    std::memcpy(&pb, &pi, sizeof(pb));
+                    const uint16_t* vp = v_pair + static_cast<size_t>(p) * 1024u + vp_off;
+                    for (int b = 0; b < 16; ++b) {
+                        a[b] = _mm512_dpbf16_ps(a[b], pb, loadu_bf16_512(vp + b * 32));
+                    }
+                }
+                for (int b = 0; b < 16; ++b) _mm512_storeu_ps(acc + d_off + b * 16, a[b]);
+            }
+        }
     }
 }
 
@@ -3441,12 +3465,37 @@ inline void gqa_scores_2q_packed_bf16(float* dst0, float* dst1,
             if (i == 0 || s0 > lmx0) lmx0 = s0;
             if (i == 0 || s1 > lmx1) lmx1 = s1;
         }
+    } else if (DH == 512) {
+        for (int i = 0; i < count; ++i) {
+            const uint16_t* ki = k_pack + static_cast<size_t>(i) * 512u;
+            __m512 a0 = _mm512_setzero_ps();
+            __m512 a1 = _mm512_setzero_ps();
+            for (int off = 0; off < 512; off += 128) {
+                const __m512bh k0 = loadu_bf16_512(ki + off + 0);
+                const __m512bh k1 = loadu_bf16_512(ki + off + 32);
+                const __m512bh k2 = loadu_bf16_512(ki + off + 64);
+                const __m512bh k3 = loadu_bf16_512(ki + off + 96);
+                a0 = _mm512_dpbf16_ps(a0, loadu_bf16_512(qh0 + off + 0),  k0);
+                a1 = _mm512_dpbf16_ps(a1, loadu_bf16_512(qh1 + off + 0),  k0);
+                a0 = _mm512_dpbf16_ps(a0, loadu_bf16_512(qh0 + off + 32), k1);
+                a1 = _mm512_dpbf16_ps(a1, loadu_bf16_512(qh1 + off + 32), k1);
+                a0 = _mm512_dpbf16_ps(a0, loadu_bf16_512(qh0 + off + 64), k2);
+                a1 = _mm512_dpbf16_ps(a1, loadu_bf16_512(qh1 + off + 64), k2);
+                a0 = _mm512_dpbf16_ps(a0, loadu_bf16_512(qh0 + off + 96), k3);
+                a1 = _mm512_dpbf16_ps(a1, loadu_bf16_512(qh1 + off + 96), k3);
+            }
+            const float s0 = _mm512_reduce_add_ps(a0) * scale;
+            const float s1 = _mm512_reduce_add_ps(a1) * scale;
+            dst0[i] = s0; dst1[i] = s1;
+            if (i == 0 || s0 > lmx0) lmx0 = s0;
+            if (i == 0 || s1 > lmx1) lmx1 = s1;
+        }
     }
     mx0 = lmx0;
     mx1 = lmx1;
 }
 
-/// 2-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (DH == 64, 128, or 256).
+/// 2-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (DH == 64, 128, 256, or 512).
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
 inline void gqa_v_accum_2q_pairs_bf16(float* acc0, float* acc1,
                                       const uint16_t* p0_bf, const uint16_t* p1_bf,
@@ -3547,6 +3596,42 @@ inline void gqa_v_accum_2q_pairs_bf16(float* acc0, float* acc1,
                 }
             }
         }
+    } else if (DH == 512) {
+        // Strip-blocked in 32-pair (64 KB) L2 chunks across four 128-wide quarters (19 ZMM regs, zero spills).
+        constexpr int kStrip = 32;
+        for (int p0 = 0; p0 < n_pairs; p0 += kStrip) {
+            const int p1 = std::min(n_pairs, p0 + kStrip);
+            for (int qtr = 0; qtr < 4; ++qtr) {
+                const int d_off = qtr * 128;
+                const int vp_off = qtr * 256;
+                __m512 a0[8], a1[8];
+                for (int b = 0; b < 8; ++b) {
+                    a0[b] = _mm512_loadu_ps(acc0 + d_off + b * 16);
+                    a1[b] = _mm512_loadu_ps(acc1 + d_off + b * 16);
+                }
+                for (int p = p0; p < p1; ++p) {
+                    uint32_t b0, b1;
+                    std::memcpy(&b0, p0_bf + 2 * p, sizeof(b0));
+                    std::memcpy(&b1, p1_bf + 2 * p, sizeof(b1));
+                    if ((b0 | b1) == 0u) continue;
+                    const uint16_t* vp = v_pair + static_cast<size_t>(p) * 1024u + vp_off;
+                    const __m512i pi0 = _mm512_set1_epi32(static_cast<int>(b0));
+                    const __m512i pi1 = _mm512_set1_epi32(static_cast<int>(b1));
+                    __m512bh pb0, pb1;
+                    std::memcpy(&pb0, &pi0, sizeof(pb0));
+                    std::memcpy(&pb1, &pi1, sizeof(pb1));
+                    for (int b = 0; b < 8; ++b) {
+                        const __m512bh vb = loadu_bf16_512(vp + b * 32);
+                        a0[b] = _mm512_dpbf16_ps(a0[b], pb0, vb);
+                        a1[b] = _mm512_dpbf16_ps(a1[b], pb1, vb);
+                    }
+                }
+                for (int b = 0; b < 8; ++b) {
+                    _mm512_storeu_ps(acc0 + d_off + b * 16, a0[b]);
+                    _mm512_storeu_ps(acc1 + d_off + b * 16, a1[b]);
+                }
+            }
+        }
     }
 }
 #endif
@@ -3574,7 +3659,7 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
     const uint32_t rep = num_heads / num_kv_heads;
 #if FLM_Q4NX_HAS_RUNTIME_BF16
     // L2-resident per-KV-head contiguous K + paired V_pair path using `_mm512_dpbf16_ps` for both Q*K^T and P*V.
-    if (host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256) && L >= 16 && L <= 4096) {
+    if (host_has_avx512_bf16() && (DH == 64 || DH == 128 || DH == 256 || DH == 512) && L >= 16 && L <= 8192) {
         const size_t n_pairs = static_cast<size_t>((L + 1) / 2);
         const int nthr = host_threads();
         if (static_cast<int>(num_kv_heads) >= nthr) {
@@ -3603,7 +3688,7 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                     for (uint32_t r = 0; r < rep; ++r) {
                         const uint32_t hd = kh * rep + r;
                         int t = 0;
-                        if (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256)) {
+                        if (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256 || DH == 512)) {
                             for (; t + 2 <= L; t += 2) {
                                 const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
                                 const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
@@ -3675,7 +3760,7 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                                      v_head + static_cast<size_t>(L - 1) * DK, DK, 1, DH);
             }
             const uint16_t* vp_ptr = vp_dst;
-            const int n_t2 = (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256)) ? (L / 2) : 0;
+            const int n_t2 = (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256 || DH == 512)) ? (L / 2) : 0;
             const int t_start = n_t2 * 2;
             #pragma omp parallel num_threads(nthr)
             {

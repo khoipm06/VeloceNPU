@@ -649,6 +649,46 @@ void test_gqa_decode_grouped_and_prefill() {
         check_true(cos_c >= 0.9999, "gqa_attention_linear_host DH=256 nkv=1 L=131 cosine >= 0.9999");
     }
 
+    // Verify DH=512 2-query BF16 bidirectional attention (EmbedGemma 2 global geometry: nkv=1, nh=4, DH=512,
+    // L=73 > 2*32 pairs so strip-blocked gqa_v_accum_2q_pairs_bf16 executes >=2 strips, plus windowed mode).
+    {
+        constexpr uint32_t nh = 4, nkv = 1, DH = 512;
+        constexpr int L = 73;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+        std::vector<uint16_t> q(static_cast<size_t>(L) * nh * DH);
+        std::vector<uint16_t> k(static_cast<size_t>(L) * nkv * DH);
+        std::vector<uint16_t> v(static_cast<size_t>(L) * nkv * DH);
+        for (auto& e : q) e = f2bf(dist(rng));
+        for (auto& e : k) e = f2bf(dist(rng));
+        for (auto& e : v) e = f2bf(dist(rng));
+
+        for (int radius : {0, 16}) {
+            std::vector<uint16_t> got(static_cast<size_t>(L) * nh * DH, 0);
+            flm::q4nx::gqa_bidirectional_attention_host(got.data(), q.data(), k.data(), v.data(),
+                                                        L, nh, nkv, DH, scale, radius);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int t = 0; t < L; ++t) {
+                const int lo = radius > 0 ? std::max(0, t - radius) : 0;
+                const int hi = radius > 0 ? std::min(L - 1, t + radius) : (L - 1);
+                const int count = hi - lo + 1;
+                std::vector<const uint16_t*> kh_p = {k.data() + static_cast<size_t>(lo) * DH};
+                std::vector<const uint16_t*> vh_p = {v.data() + static_cast<size_t>(lo) * DH};
+                std::vector<uint16_t> q_row(q.begin() + static_cast<size_t>(t) * nh * DH,
+                                            q.begin() + static_cast<size_t>(t + 1) * nh * DH);
+                std::vector<uint16_t> ref_row;
+                scalar_gqa_ref(ref_row, q_row, kh_p, vh_p, DH, count, nh, nkv, DH, scale, nullptr);
+                for (size_t i = 0; i < ref_row.size(); ++i) {
+                    const double a = bf2f(got[static_cast<size_t>(t) * nh * DH + i]);
+                    const double b = bf2f(ref_row[i]);
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(cos >= 0.9999,
+                       "gqa_bidirectional_attention_host DH=512 nkv=1 L=73 radius=" + std::to_string(radius) + " cosine >= 0.9999");
+        }
+    }
+
     // Verify flm::q4nx::choose_npu_prefix_rows boundary logic.
     {
         using flm::q4nx::choose_npu_prefix_rows;
