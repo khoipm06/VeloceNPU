@@ -1004,30 +1004,61 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
     const int cb_cnt = k_tile / QB_COLS;
     const bool use_bf16 = host_has_avx512_bf16();
 
+    // Use non-temporal streaming stores for large 64-byte-aligned NPU BO weight tiles (>= 512 KB)
+    // to avoid Read-For-Ownership DRAM traffic, prevent L2/L3 cache pollution, and leave zero
+    // dirty cache lines for the subsequent xrt::bo::sync(TO_DEVICE).
+    const bool use_nt_stream =
+        (static_cast<size_t>(n_tile) * static_cast<size_t>(k_tile) >= 262144u) &&
+        ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u) &&
+        ((row_stride & 31u) == 0u);
+
     // Stage each 32x256 block into a 16 KB L1-resident tile before sequential row copies into `dst`
     // to eliminate 4 KB L1D set-associativity conflict misses at large power-of-two `row_stride`.
-    #pragma omp parallel for num_threads(host_threads()) schedule(static)
-    for (int rbi = 0; rbi < rb_cnt; rbi++) {
+    #pragma omp parallel num_threads(host_threads())
+    {
         alignas(64) uint16_t tile[QB_ROWS][QB_COLS];
-        const int rb = rb0 + rbi;
-        for (int cbi = 0; cbi < cb_cnt; cbi++) {
-            const uint8_t* blk = m.block(rb, cb0 + cbi);
+        #pragma omp for schedule(static)
+        for (int rbi = 0; rbi < rb_cnt; rbi++) {
+            const int rb = rb0 + rbi;
+            for (int cbi = 0; cbi < cb_cnt; cbi++) {
+                const uint8_t* blk = m.block(rb, cb0 + cbi);
 #if FLM_Q4NX_HAS_RUNTIME_BF16
-            if (use_bf16) {
-                dequant_block_to_tile_bf16(tile, blk, m.is_signed);
-            } else
+                if (use_bf16) {
+                    dequant_block_to_tile_bf16(tile, blk, m.is_signed);
+                } else
 #endif
-            {
-                (void)use_bf16;
-                dequant_block_to_tile_avx512(tile, blk, m.is_signed);
+                {
+                    (void)use_bf16;
+                    dequant_block_to_tile_avx512(tile, blk, m.is_signed);
+                }
+                const size_t col_off = static_cast<size_t>(cbi) * QB_COLS;
+                uint16_t* row_base = dst + static_cast<size_t>(rbi) * QB_ROWS * row_stride + col_off;
+                if (use_nt_stream) {
+                    for (int r = 0; r < QB_ROWS; r++) {
+                        uint16_t* rd = row_base + static_cast<size_t>(r) * row_stride;
+                        const __m512i* src_v = reinterpret_cast<const __m512i*>(tile[r]);
+                        __m512i* dst_v = reinterpret_cast<__m512i*>(rd);
+                        // QB_COLS * sizeof(uint16_t) == 512 bytes == 8 x 64-byte ZMM lines.
+                        _mm512_stream_si512(dst_v + 0, _mm512_load_si512(src_v + 0));
+                        _mm512_stream_si512(dst_v + 1, _mm512_load_si512(src_v + 1));
+                        _mm512_stream_si512(dst_v + 2, _mm512_load_si512(src_v + 2));
+                        _mm512_stream_si512(dst_v + 3, _mm512_load_si512(src_v + 3));
+                        _mm512_stream_si512(dst_v + 4, _mm512_load_si512(src_v + 4));
+                        _mm512_stream_si512(dst_v + 5, _mm512_load_si512(src_v + 5));
+                        _mm512_stream_si512(dst_v + 6, _mm512_load_si512(src_v + 6));
+                        _mm512_stream_si512(dst_v + 7, _mm512_load_si512(src_v + 7));
+                    }
+                } else {
+                    for (int r = 0; r < QB_ROWS; r++) {
+                        std::memcpy(row_base + static_cast<size_t>(r) * row_stride,
+                                    tile[r],
+                                    static_cast<size_t>(QB_COLS) * sizeof(uint16_t));
+                    }
+                }
             }
-            const size_t col_off = static_cast<size_t>(cbi) * QB_COLS;
-            uint16_t* row_base = dst + static_cast<size_t>(rbi) * QB_ROWS * row_stride + col_off;
-            for (int r = 0; r < QB_ROWS; r++) {
-                std::memcpy(row_base + static_cast<size_t>(r) * row_stride,
-                            tile[r],
-                            static_cast<size_t>(QB_COLS) * sizeof(uint16_t));
-            }
+        }
+        if (use_nt_stream) {
+            _mm_sfence();
         }
     }
 }

@@ -867,13 +867,55 @@ public:
             M, K, N, X, ldx, Y, ldy,
             TileBFillerStrided([B, ldb](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 const size_t row_bytes = static_cast<size_t>(k_valid) * sizeof(uint16_t);
-                if (dst_stride == k_valid && ldb == k_valid && k0 == 0) {
-                    std::memcpy(dst, B + static_cast<size_t>(n0) * ldb, static_cast<size_t>(n_valid) * row_bytes);
+                const size_t total_elems = static_cast<size_t>(n_valid) * static_cast<size_t>(k_valid);
+                const bool contiguous = (dst_stride == k_valid && ldb == k_valid && k0 == 0);
+#if defined(_OPENMP)
+                if (total_elems >= 131072u && n_valid >= 16) {
+                    const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, n_valid}));
+                    const bool nt = (total_elems >= 262144u);
+                    #pragma omp parallel num_threads(nthr)
+                    {
+                        const int tid = omp_get_thread_num();
+                        const int nt_thr = omp_get_num_threads();
+                        const int r0 = (n_valid * tid) / nt_thr;
+                        const int r1 = (n_valid * (tid + 1)) / nt_thr;
+                        bool streamed = false;
+                        if (r1 > r0) {
+                            if (contiguous) {
+                                streamed = copy_to_bo_bytes(
+                                    dst + static_cast<size_t>(r0) * dst_stride,
+                                    B + static_cast<size_t>(n0 + r0) * ldb,
+                                    static_cast<size_t>(r1 - r0) * row_bytes, nt);
+                            } else {
+                                for (int r = r0; r < r1; ++r) {
+                                    streamed |= copy_to_bo_bytes(
+                                        dst + static_cast<size_t>(r) * dst_stride,
+                                        B + static_cast<size_t>(n0 + r) * ldb + k0,
+                                        row_bytes, nt);
+                                }
+                            }
+                        }
+                        if (streamed) {
+                            sfence_nt();
+                        }
+                    }
+                    return;
+                }
+#endif
+                if (contiguous) {
+                    if (copy_to_bo_bytes(dst, B + static_cast<size_t>(n0) * ldb,
+                                         static_cast<size_t>(n_valid) * row_bytes, total_elems >= 262144u)) {
+                        sfence_nt();
+                    }
                 } else {
+                    bool streamed = false;
                     for (int r = 0; r < n_valid; ++r) {
-                        std::memcpy(dst + static_cast<size_t>(r) * dst_stride,
-                                    B + static_cast<size_t>(n0 + r) * ldb + k0,
-                                    row_bytes);
+                        streamed |= copy_to_bo_bytes(dst + static_cast<size_t>(r) * dst_stride,
+                                                     B + static_cast<size_t>(n0 + r) * ldb + k0,
+                                                     row_bytes, total_elems >= 262144u);
+                    }
+                    if (streamed) {
+                        sfence_nt();
                     }
                 }
             }));
@@ -1012,6 +1054,75 @@ private:
         return true;
     }
 
+    static inline bool copy_to_bo_bytes(void* dst, const void* src, size_t bytes, bool allow_nt) noexcept {
+#if defined(__AVX512F__)
+        if (allow_nt && bytes >= 64u && (reinterpret_cast<uintptr_t>(dst) & 63u) == 0u) {
+            auto* d = static_cast<uint8_t*>(dst);
+            const auto* s = static_cast<const uint8_t*>(src);
+            size_t off = 0;
+            for (; off + 256u <= bytes; off += 256u) {
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(d + off + 0),
+                                    _mm512_loadu_si512(reinterpret_cast<const void*>(s + off + 0)));
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(d + off + 64),
+                                    _mm512_loadu_si512(reinterpret_cast<const void*>(s + off + 64)));
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(d + off + 128),
+                                    _mm512_loadu_si512(reinterpret_cast<const void*>(s + off + 128)));
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(d + off + 192),
+                                    _mm512_loadu_si512(reinterpret_cast<const void*>(s + off + 192)));
+            }
+            for (; off + 64u <= bytes; off += 64u) {
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(d + off),
+                                    _mm512_loadu_si512(reinterpret_cast<const void*>(s + off)));
+            }
+            if (off < bytes) {
+                std::memcpy(d + off, s + off, bytes - off);
+            }
+            return true;
+        }
+#else
+        (void)allow_nt;
+#endif
+        std::memcpy(dst, src, bytes);
+        return false;
+    }
+
+    static inline void sfence_nt() noexcept {
+#if defined(__AVX512F__)
+        _mm_sfence();
+#endif
+    }
+
+    static void sync_bo_parallel(xrt::bo& bo, xclBOSyncDirection dir, size_t bytes) {
+        if (bytes == 0) return;
+#if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
+        if (bytes >= 262144u) {
+            const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+            const size_t chunk = (((bytes + static_cast<size_t>(nthr) - 1u) / static_cast<size_t>(nthr)) + 63u) & ~size_t{63};
+            std::exception_ptr sync_err;
+            std::mutex err_mtx;
+            #pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                const size_t off = static_cast<size_t>(tid) * chunk;
+                if (off < bytes) {
+                    const size_t len = std::min(chunk, bytes - off);
+                    try {
+                        bo.sync(dir, len, off);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (!sync_err) sync_err = std::current_exception();
+                    }
+                }
+            }
+            if (sync_err) {
+                std::rethrow_exception(sync_err);
+            }
+            return;
+        }
+#endif
+        bo.sync(dir, bytes, 0);
+    }
+
     std::pair<int, int> prepare_slot(OverlayRuntime& rt,
                                      int slot,
                                      const TileJob& job,
@@ -1042,23 +1153,73 @@ private:
             uint16_t* a_dst = rt.a_map[target_a];
             const size_t valid_a_bytes =
                 static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
-            if (job.k_valid == job.k_len && ldx == job.k_len && job.k0 == 0) {
-                std::memcpy(a_dst, X + static_cast<size_t>(job.m0) * ldx, valid_a_bytes);
-            } else {
-                const size_t copy_bytes = static_cast<size_t>(job.k_valid) * sizeof(uint16_t);
-                const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
-                for (int r = 0; r < job.m_valid; ++r) {
-                    uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
-                    std::memcpy(row_dst,
-                                X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
-                                copy_bytes);
-                    if (pad_bytes > 0) {
-                        std::memset(row_dst + job.k_valid, 0, pad_bytes);
+            const size_t a_row_bytes = static_cast<size_t>(job.k_len) * sizeof(uint16_t);
+            const size_t copy_bytes = static_cast<size_t>(job.k_valid) * sizeof(uint16_t);
+            const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
+#if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
+            if (valid_a_bytes >= 262144u && job.m_valid >= 16 && (a_row_bytes & 63u) == 0u) {
+                const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, job.m_valid}));
+                const bool contiguous = (job.k_valid == job.k_len && ldx == job.k_len && job.k0 == 0);
+                std::exception_ptr sync_err;
+                std::mutex err_mtx;
+                #pragma omp parallel num_threads(nthr)
+                {
+                    const int tid = omp_get_thread_num();
+                    const int nt = omp_get_num_threads();
+                    const int r0 = (job.m_valid * tid) / nt;
+                    const int r1 = (job.m_valid * (tid + 1)) / nt;
+                    if (r1 > r0) {
+                        const size_t slice_off = static_cast<size_t>(r0) * a_row_bytes;
+                        const size_t slice_bytes = static_cast<size_t>(r1 - r0) * a_row_bytes;
+                        bool streamed = false;
+                        if (contiguous) {
+                            streamed = copy_to_bo_bytes(a_dst + static_cast<size_t>(r0) * job.k_len,
+                                                        X + static_cast<size_t>(job.m0 + r0) * ldx,
+                                                        slice_bytes, /*allow_nt=*/true);
+                        } else {
+                            for (int r = r0; r < r1; ++r) {
+                                uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
+                                streamed |= copy_to_bo_bytes(row_dst,
+                                                             X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
+                                                             copy_bytes, /*allow_nt=*/true);
+                                if (pad_bytes > 0) {
+                                    std::memset(row_dst + job.k_valid, 0, pad_bytes);
+                                }
+                            }
+                        }
+                        if (streamed) {
+                            sfence_nt();
+                        }
+                        try {
+                            rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, slice_bytes, slice_off);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!sync_err) sync_err = std::current_exception();
+                        }
                     }
                 }
+                if (sync_err) {
+                    std::rethrow_exception(sync_err);
+                }
+            } else
+#endif
+            {
+                if (job.k_valid == job.k_len && ldx == job.k_len && job.k0 == 0) {
+                    std::memcpy(a_dst, X + static_cast<size_t>(job.m0) * ldx, valid_a_bytes);
+                } else {
+                    for (int r = 0; r < job.m_valid; ++r) {
+                        uint16_t* row_dst = a_dst + static_cast<size_t>(r) * job.k_len;
+                        std::memcpy(row_dst,
+                                    X + static_cast<size_t>(job.m0 + r) * ldx + job.k0,
+                                    copy_bytes);
+                        if (pad_bytes > 0) {
+                            std::memset(row_dst + job.k_valid, 0, pad_bytes);
+                        }
+                    }
+                }
+                // Rows [m_valid, rt.shape.M) only affect output rows >= m_valid, which are never synced or read.
+                rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_a_bytes, 0);
             }
-            // Rows [m_valid, rt.shape.M) only affect output rows >= m_valid, which are never synced or read.
-            rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_a_bytes, 0);
             a_cache.a_m0[target_a] = job.m0;
             a_cache.a_mv[target_a] = job.m_valid;
             a_cache.a_k0[target_a] = job.k0;
@@ -1090,7 +1251,7 @@ private:
             // Rows [n_valid, job.n_len) only affect output columns >= n_valid, which are never read.
             const size_t valid_b_bytes =
                 static_cast<size_t>(job.n_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
-            rt.b_bo[target_b].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes, 0);
+            sync_bo_parallel(rt.b_bo[target_b], XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes);
             b_cache.b_k0[target_b] = job.k0;
             b_cache.b_kv[target_b] = job.k_valid;
             b_cache.b_n0[target_b] = job.n0;
@@ -1176,10 +1337,75 @@ private:
             const TileJob& job = jobs[idx];
             const size_t valid_c_bytes =
                 static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_len) * sizeof(float);
-            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE, valid_c_bytes, 0);
             const float* c_src = rt.c_map[cur];
-
             const KTileRole role = k_roles[idx];
+            const size_t c_row_bytes = static_cast<size_t>(job.n_len) * sizeof(float);
+
+#if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
+            // On x86-64 amdxdna, xrt::bo::sync executes lock-free user-space CLFLUSH on disjoint
+            // 64-byte-aligned ranges. Fusing per-thread c_bo FROM_DEVICE cache invalidation with
+            // the epilogue eliminates single-threaded CLFLUSH stalls and keeps each slice L2-local.
+            if (valid_c_bytes >= 262144u && job.m_valid >= 16 && (c_row_bytes & 63u) == 0u) {
+                const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, job.m_valid}));
+                std::exception_ptr sync_err;
+                std::mutex err_mtx;
+                #pragma omp parallel num_threads(nthr)
+                {
+                    const int tid = omp_get_thread_num();
+                    const int nt = omp_get_num_threads();
+                    const int r0 = (job.m_valid * tid) / nt;
+                    const int r1 = (job.m_valid * (tid + 1)) / nt;
+                    if (r1 > r0) {
+                        bool ok = true;
+                        try {
+                            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE,
+                                              static_cast<size_t>(r1 - r0) * c_row_bytes,
+                                              static_cast<size_t>(r0) * c_row_bytes);
+                        } catch (...) {
+                            ok = false;
+                            std::lock_guard<std::mutex> lk(err_mtx);
+                            if (!sync_err) sync_err = std::current_exception();
+                        }
+                        if (ok) {
+                            if (role == KTileRole::Direct) {
+                                for (int r = r0; r < r1; ++r) {
+                                    convert_fp32_to_bf16_row(Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
+                                                             c_src + static_cast<size_t>(r) * job.n_len,
+                                                             job.n_valid);
+                                }
+                            } else if (role == KTileRole::First) {
+                                const size_t row_bytes = static_cast<size_t>(job.n_valid) * sizeof(float);
+                                for (int r = r0; r < r1; ++r) {
+                                    std::memcpy(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                                c_src + static_cast<size_t>(r) * job.n_len,
+                                                row_bytes);
+                                }
+                            } else if (role == KTileRole::Last) {
+                                for (int r = r0; r < r1; ++r) {
+                                    accum_and_convert_fp32_to_bf16_row(
+                                        Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
+                                        accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                        c_src + static_cast<size_t>(r) * job.n_len,
+                                        job.n_valid);
+                                }
+                            } else {
+                                for (int r = r0; r < r1; ++r) {
+                                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                                   c_src + static_cast<size_t>(r) * job.n_len,
+                                                   job.n_valid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sync_err) {
+                    std::rethrow_exception(sync_err);
+                }
+                continue;
+            }
+#endif
+            rt.c_bo[cur].sync(XCL_BO_SYNC_BO_FROM_DEVICE, valid_c_bytes, 0);
+
             if (role == KTileRole::Direct) {
 #if defined(_OPENMP)
                 const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
