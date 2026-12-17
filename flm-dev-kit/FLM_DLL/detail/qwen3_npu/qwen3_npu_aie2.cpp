@@ -438,7 +438,7 @@ buffer<bf16> qwen3_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
 buffer<bf16> qwen3_npu::Impl::_aie2_prefill(std::vector<int>& ids) {
     if (ids.empty()) return logits_valid;
     this->aie2->runner->begin_prefill();
-    constexpr int CHUNK = 1024;
+    constexpr int CHUNK = 2048;
     const int total = static_cast<int>(ids.size());
     for (int begin = 0; begin < total; begin += CHUNK) {
         const int n = std::min(CHUNK, total - begin);
