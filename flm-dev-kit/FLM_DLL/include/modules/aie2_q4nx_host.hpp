@@ -4262,6 +4262,36 @@ inline void gqa_decode_scores_nq_bf16(float* const dst[NR],
                 if (i == 0 || sc > mx[r]) mx[r] = sc;
             }
         }
+    } else if (DH == 256) {
+        for (int i = 0; i < count; ++i) {
+            if (i + 4 < count) {
+                const char* pf = reinterpret_cast<const char*>(k_base + static_cast<size_t>(i + 4) * k_stride);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 128, _MM_HINT_T0);
+                _mm_prefetch(pf + 256, _MM_HINT_T0);
+                _mm_prefetch(pf + 384, _MM_HINT_T0);
+            }
+            const uint16_t* ki = k_base + static_cast<size_t>(i) * k_stride;
+            __m512 acc[NR];
+            for (int r = 0; r < NR; ++r) acc[r] = _mm512_setzero_ps();
+            for (int off = 0; off < 256; off += 128) {
+                const __m512bh k0 = loadu_bf16_512(ki + off + 0);
+                const __m512bh k1 = loadu_bf16_512(ki + off + 32);
+                const __m512bh k2 = loadu_bf16_512(ki + off + 64);
+                const __m512bh k3 = loadu_bf16_512(ki + off + 96);
+                for (int r = 0; r < NR; ++r) {
+                    acc[r] = _mm512_dpbf16_ps(acc[r], loadu_bf16_512(qh[r] + off + 0),  k0);
+                    acc[r] = _mm512_dpbf16_ps(acc[r], loadu_bf16_512(qh[r] + off + 32), k1);
+                    acc[r] = _mm512_dpbf16_ps(acc[r], loadu_bf16_512(qh[r] + off + 64), k2);
+                    acc[r] = _mm512_dpbf16_ps(acc[r], loadu_bf16_512(qh[r] + off + 96), k3);
+                }
+            }
+            for (int r = 0; r < NR; ++r) {
+                const float sc = _mm512_reduce_add_ps(acc[r]) * scale;
+                dst[r][i] = sc;
+                if (i == 0 || sc > mx[r]) mx[r] = sc;
+            }
+        }
     }
 }
 
@@ -4363,7 +4393,7 @@ FLM_Q4NX_HIDDEN inline void gqa_store_maybe_gated_bf16(uint16_t* dst, const floa
     }
 }
 
-/// Grouped-Q shared-KV split-K `L = 1` decode attention over arbitrary strided KV heads (`DH == 64` or `128`).
+/// Grouped-Q shared-KV split-K `L = 1` decode attention over arbitrary strided KV heads (`DH == 64`, `128`, or `256`).
 /// Cuts KV-cache memory traffic by up to `min(rep, 4)`x while keeping all `host_threads()` cores saturated via split-K.
 FLM_Q4NX_HIDDEN inline bool gqa_decode_grouped_strided_host(uint16_t* out,
                                                             const uint16_t* q,
@@ -4377,7 +4407,7 @@ FLM_Q4NX_HIDDEN inline bool gqa_decode_grouped_strided_host(uint16_t* out,
                                                             float scale,
                                                             const uint16_t* gate = nullptr) {
     if (!host_has_avx512_bf16() || !out || !q || !k_heads || !v_heads ||
-        count < 64 || (DH != 64u && DH != 128u) ||
+        count < 64 || (DH != 64u && DH != 128u && DH != 256u) ||
         num_kv_heads == 0u || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u) {
         return false;
     }
@@ -4385,8 +4415,9 @@ FLM_Q4NX_HIDDEN inline bool gqa_decode_grouped_strided_host(uint16_t* out,
     if (rep < 2u) return false;
 
     const int nthr = host_threads();
+    const int max_splits = (count >= 512) ? 8 : 4;
     const int splits = (count >= 256 && static_cast<int>(num_kv_heads) < nthr)
-        ? std::min(4, (nthr + static_cast<int>(num_kv_heads) - 1) / static_cast<int>(num_kv_heads))
+        ? std::min(max_splits, (nthr + static_cast<int>(num_kv_heads) - 1) / static_cast<int>(num_kv_heads))
         : 1;
 
     auto run_group = [&](int nr, const uint16_t* q_grp, const uint16_t* k_ptr, const uint16_t* v_ptr,
@@ -4515,7 +4546,7 @@ FLM_Q4NX_HIDDEN inline bool gqa_decode_grouped_strided_host(uint16_t* out,
         }
     }
 
-    float merged[128];
+    float merged[256];
     for (uint32_t hd = 0; hd < num_heads; ++hd) {
         const size_t base = static_cast<size_t>(hd) * static_cast<size_t>(splits);
         float g_mx = -3.4e38f;
@@ -4604,7 +4635,8 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
     const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
     const size_t score_cap = static_cast<size_t>(static_cast<int64_t>(pos0) + static_cast<int64_t>(n));
 #if FLM_Q4NX_HAS_RUNTIME_BF16
-    if (n == 1 && score_cap >= 64u && num_kv_heads <= 64u && host_has_avx512_bf16() && (DH == 64u || DH == 128u)) {
+    if (n == 1 && score_cap >= 64u && num_kv_heads <= 64u && host_has_avx512_bf16() &&
+        (DH == 64u || DH == 128u || DH == 256u)) {
         const uint16_t* k_heads[64];
         const uint16_t* v_heads[64];
         for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
@@ -5077,8 +5109,10 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
         ? static_cast<size_t>(std::min<int64_t>(total_len, window_size))
         : static_cast<size_t>(total_len);
 #if FLM_Q4NX_HAS_RUNTIME_BF16
-    if (n == 1 && window_size <= 0 && max_keys >= 64u && num_kv_heads <= 64u &&
-        host_has_avx512_bf16() && (DH == 64u || DH == 128u)) {
+    // For L=1 decode, both global ([0, pos0]) and circular sliding-window ([0, min(pos0+1, window_size)),
+    // whose active slots are a cyclic permutation of [0, max_keys)) are permutation-invariant under softmax+V.
+    if (n == 1 && max_keys >= 64u && num_kv_heads <= 64u &&
+        host_has_avx512_bf16() && (DH == 64u || DH == 128u || DH == 256u)) {
         const uint16_t* k_heads[64];
         const uint16_t* v_heads[64];
         for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {

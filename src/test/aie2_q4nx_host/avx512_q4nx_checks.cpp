@@ -1060,6 +1060,65 @@ int run_aie2_q4nx_avx512_tests() {
             }
             check_true(canary_ok, "avx512 packed striped segmented attention preserves neighbor canaries");
         }
+
+        // 6. Grouped-Q split-K L=1 decode fast path for DH=256 (global + wrapped sliding-window ring, Gemma3/Gemma4)
+        for (const auto& dcfg : std::vector<std::array<int, 3>>{
+                 {300, 0, 256}, {600, 0, 256}, {200, 512, 256}, {700, 512, 256}}) {
+            const int pos0 = dcfg[0], W = dcfg[1];
+            const uint32_t dh = static_cast<uint32_t>(dcfg[2]);
+            const uint32_t nh = 4, nkv = 1, dq = nh * dh, dk = nkv * dh;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+            const int cap = (W > 0) ? W : (pos0 + 4);
+            std::vector<uint16_t> kc(static_cast<size_t>(cap) * dk, 0x7FC0u);
+            std::vector<uint16_t> vc(static_cast<size_t>(cap) * dk, 0x7FC0u);
+            const int active = (W > 0) ? std::min(pos0 + 1, W) : (pos0 + 1);
+            for (int j = 0; j < active; ++j) {
+                for (uint32_t c = 0; c < dk; ++c) {
+                    kc[static_cast<size_t>(j) * dk + c] = f2bf(dist(rng));
+                    vc[static_cast<size_t>(j) * dk + c] = f2bf(dist(rng));
+                }
+            }
+            std::vector<uint16_t> q(dq), out(dq, 0);
+            for (auto& e : q) e = f2bf(dist(rng));
+            gqa_attention_linear_host(out.data(), q.data(), kc.data(), vc.data(), 1, pos0, nh, nkv, dh, scale, W);
+
+            const int j_lo = (W > 0) ? std::max(0, pos0 - W + 1) : 0;
+            const int count = pos0 - j_lo + 1;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            bool finite_ok = true;
+            for (uint32_t hd = 0; hd < nh; ++hd) {
+                std::vector<double> sc(static_cast<size_t>(count));
+                double mx = -1e300;
+                for (int k_i = 0; k_i < count; ++k_i) {
+                    const int slot = (W > 0) ? ((j_lo + k_i) % W) : (j_lo + k_i);
+                    double s = 0.0;
+                    for (uint32_t d = 0; d < dh; ++d) {
+                        s += static_cast<double>(bf2f(q[hd * dh + d])) *
+                             static_cast<double>(bf2f(kc[static_cast<size_t>(slot) * dk + d]));
+                    }
+                    sc[static_cast<size_t>(k_i)] = s * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(k_i)]);
+                }
+                double sum = 0.0;
+                for (double& s : sc) { s = std::exp(s - mx); sum += s; }
+                for (uint32_t d = 0; d < dh; ++d) {
+                    double acc = 0.0;
+                    for (int k_i = 0; k_i < count; ++k_i) {
+                        const int slot = (W > 0) ? ((j_lo + k_i) % W) : (j_lo + k_i);
+                        acc += (sc[static_cast<size_t>(k_i)] / sum) *
+                               static_cast<double>(bf2f(vc[static_cast<size_t>(slot) * dk + d]));
+                    }
+                    const uint16_t raw = out[hd * dh + d];
+                    if ((raw & 0x7F80u) == 0x7F80u) finite_ok = false;
+                    const double got = static_cast<double>(bf2f(raw));
+                    dot += got * acc; na += got * got; nb += acc * acc;
+                }
+            }
+            const double cos = dot / (std::sqrt(na * nb) + 1e-30);
+            check_true(finite_ok && cos >= 0.99999,
+                       "avx512 grouped split-K L=1 decode DH=256 pos0=" + std::to_string(pos0) +
+                       " W=" + std::to_string(W) + " cos=" + std::to_string(cos));
+        }
     }
 
     return g_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
