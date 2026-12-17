@@ -645,7 +645,7 @@ public:
         if (!pack_q4mv_x_header(x_map_, x_bf16, N, K, is_signed)) {
             return false;
         }
-        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        sync_x_bo_unlocked(K, is_signed, /*header_only=*/false);
 
         run_.set_arg(1, *instr_bo);
         run_.set_arg(3, w_bo.bo);
@@ -670,6 +670,48 @@ public:
     /// \brief Wait for an in-flight asynchronous dispatch and write BF16 results to `y_bf16_out`.
     bool finish_async_bf16(AsyncOp& op, uint16_t* y_bf16_out) {
         return finish_async_impl(op, nullptr, y_bf16_out);
+    }
+
+    /// \brief Wait for an in-flight asynchronous dispatch and invoke `consumer(y_map, n_rows)`
+    /// directly on the synced FP32 output BO without an intermediate host copy.
+    template <typename ConsumerFn>
+    bool finish_async_view(AsyncOp& op, ConsumerFn&& consumer) {
+        if (!op.active_ || !op.run_) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock_guard(std::move(op.lock_));
+        xrt::run* run_ptr = op.run_;
+        const int n_rows = op.n_rows_;
+        const uint64_t w_bytes = op.w_bytes_;
+        const double submit_ms = op.submit_ms_;
+        const auto t_start = op.t_start_;
+
+        op.active_ = false;
+        op.run_ = nullptr;
+        op.n_rows_ = 0;
+        op.w_bytes_ = 0;
+        op.submit_ms_ = 0.0;
+
+        const auto tw0 = std::chrono::steady_clock::now();
+        const ert_cmd_state state = run_ptr->wait();
+        const auto tw1 = std::chrono::steady_clock::now();
+
+        const bool ok = (state == ERT_CMD_STATE_COMPLETED);
+        if (ok) {
+            const size_t y_bytes = static_cast<size_t>(n_rows) * sizeof(float);
+            y_bo_.sync(XCL_BO_SYNC_BO_FROM_DEVICE, y_bytes, 0);
+            consumer(const_cast<const float*>(y_map_), n_rows);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double finish_ms = std::chrono::duration<double, std::milli>(t1 - tw0).count();
+            stats_.calls += 1;
+            stats_.async_calls += 1;
+            stats_.dispatches += 1;
+            stats_.total_bytes += w_bytes;
+            stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            stats_.total_ms += submit_ms + finish_ms;
+            stats_.async_wall_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
+        }
+        return ok;
     }
 
     /// \brief Synchronous matvec supporting arbitrarily large `N` via automatic chunking (FP32 output).
@@ -701,6 +743,28 @@ public:
     }
 
 private:
+    void sync_x_bo_unlocked(int K, bool is_signed, bool header_only) {
+        // Header words [4352..4360] occupy 36 bytes at 64-byte-aligned offset 17408.
+        constexpr size_t kHdrOffBytes = static_cast<size_t>(kQ4MvHdrWordOff) * sizeof(int32_t);
+        constexpr size_t kHdrSyncBytes = 64u;
+        if (header_only) {
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, kHdrSyncBytes, kHdrOffBytes);
+            return;
+        }
+        if (K >= kQ4MvMaxK) {
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            return;
+        }
+        const size_t x_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
+        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, x_bytes, 0);
+        if (!is_signed) {
+            constexpr size_t kGsumOffBytes = static_cast<size_t>(kQ4MvXGsumWordOff) * sizeof(int32_t);
+            const size_t gsum_bytes = static_cast<size_t>(K / kQ4MvGroupCols) * sizeof(float);
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, gsum_bytes, kGsumOffBytes);
+        }
+        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, kHdrSyncBytes, kHdrOffBytes);
+    }
+
     bool finish_async_impl(AsyncOp& op, float* y_f32_out, uint16_t* y_bf16_out) {
         if (!op.active_ || !op.run_) {
             return false;
@@ -787,11 +851,11 @@ private:
                 if (!pack_q4mv_x_header(x_map_, x_bf16, rows, K, is_signed)) {
                     return false;
                 }
-                x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+                sync_x_bo_unlocked(K, is_signed, /*header_only=*/false);
                 prev_rows = rows;
             } else if (rows != prev_rows) {
                 update_q4mv_x_stream_groups(x_map_, rows);
-                x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+                sync_x_bo_unlocked(K, is_signed, /*header_only=*/true);
                 prev_rows = rows;
             }
 
@@ -917,6 +981,11 @@ private:
     bool finish_async(AsyncOp&, float*) { return false; }
 
     bool finish_async_bf16(AsyncOp&, uint16_t*) { return false; }
+
+    template <typename ConsumerFn>
+    bool finish_async_view(AsyncOp&, ConsumerFn&&) {
+        return false;
+    }
 
     bool matvec_f32(const Q4MvWeightBo&, uint64_t, int, int, bool, const uint16_t*, float*) {
         return false;

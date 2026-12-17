@@ -594,6 +594,79 @@ void test_gqa_decode_grouped_and_prefill() {
         const double cos = dot / (std::sqrt(na * nb) + 1e-30);
         check_true(cos >= 0.9999, "gqa_attention_host nkv=2 packed prefill cosine >= 0.9999");
     }
+
+    // Verify DH=256 2-query BF16 paths (Gemma 3 / EmbedGemma / EmbedGemma 2 geometry: nkv=1, nh=4, DH=256)
+    // across multi-strip L=131 (> 2*64 pairs so strip-blocked gqa_v_accum_2q_pairs_bf16 executes >=2 strips).
+    {
+        constexpr uint32_t nh = 4, nkv = 1, DH = 256;
+        constexpr int L = 131;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(DH));
+        std::vector<uint16_t> q(static_cast<size_t>(L) * nh * DH);
+        std::vector<uint16_t> k(static_cast<size_t>(L) * nkv * DH);
+        std::vector<uint16_t> v(static_cast<size_t>(L) * nkv * DH);
+        for (auto& e : q) e = f2bf(dist(rng));
+        for (auto& e : k) e = f2bf(dist(rng));
+        for (auto& e : v) e = f2bf(dist(rng));
+
+        // 1) Bidirectional attention (EmbedGemma / EmbedGemma 2)
+        std::vector<uint16_t> got_bi(static_cast<size_t>(L) * nh * DH, 0);
+        flm::q4nx::gqa_bidirectional_attention_host(got_bi.data(), q.data(), k.data(), v.data(),
+                                                    L, nh, nkv, DH, scale, /*window_radius=*/0);
+        std::vector<const uint16_t*> kh_p = {k.data()};
+        std::vector<const uint16_t*> vh_p = {v.data()};
+        double dot_bi = 0.0, na_bi = 0.0, nb_bi = 0.0;
+        for (int t = 0; t < L; ++t) {
+            std::vector<uint16_t> q_row(q.begin() + static_cast<size_t>(t) * nh * DH,
+                                        q.begin() + static_cast<size_t>(t + 1) * nh * DH);
+            std::vector<uint16_t> ref_row;
+            scalar_gqa_ref(ref_row, q_row, kh_p, vh_p, DH, L, nh, nkv, DH, scale, nullptr);
+            for (size_t i = 0; i < ref_row.size(); ++i) {
+                const double a = bf2f(got_bi[static_cast<size_t>(t) * nh * DH + i]);
+                const double b = bf2f(ref_row[i]);
+                dot_bi += a * b; na_bi += a * a; nb_bi += b * b;
+            }
+        }
+        const double cos_bi = dot_bi / (std::sqrt(na_bi * nb_bi) + 1e-30);
+        check_true(cos_bi >= 0.9999, "gqa_bidirectional_attention_host DH=256 nkv=1 L=131 cosine >= 0.9999");
+
+        // 2) Causal linear-KV attention (Gemma 3 text)
+        std::vector<uint16_t> got_c(static_cast<size_t>(L) * nh * DH, 0);
+        flm::q4nx::gqa_attention_linear_host(got_c.data(), q.data(), k.data(), v.data(),
+                                             L, /*pos0=*/0, nh, nkv, DH, scale);
+        double dot_c = 0.0, na_c = 0.0, nb_c = 0.0;
+        for (int t = 0; t < L; ++t) {
+            std::vector<uint16_t> q_row(q.begin() + static_cast<size_t>(t) * nh * DH,
+                                        q.begin() + static_cast<size_t>(t + 1) * nh * DH);
+            std::vector<uint16_t> ref_row;
+            scalar_gqa_ref(ref_row, q_row, kh_p, vh_p, DH, t + 1, nh, nkv, DH, scale, nullptr);
+            for (size_t i = 0; i < ref_row.size(); ++i) {
+                const double a = bf2f(got_c[static_cast<size_t>(t) * nh * DH + i]);
+                const double b = bf2f(ref_row[i]);
+                dot_c += a * b; na_c += a * a; nb_c += b * b;
+            }
+        }
+        const double cos_c = dot_c / (std::sqrt(na_c * nb_c) + 1e-30);
+        check_true(cos_c >= 0.9999, "gqa_attention_linear_host DH=256 nkv=1 L=131 cosine >= 0.9999");
+    }
+
+    // Verify flm::q4nx::choose_npu_prefix_rows boundary logic.
+    {
+        using flm::q4nx::choose_npu_prefix_rows;
+        check_true(choose_npu_prefix_rows(64, 96, true, true) == 0, "choose_npu_prefix_rows below min_tok -> 0");
+        check_true(choose_npu_prefix_rows(276, 32, true, true) == 276, "choose_npu_prefix_rows honors low min_tok override");
+        check_true(choose_npu_prefix_rows(128, 96, true, true) == 128, "choose_npu_prefix_rows exact 128 -> 128");
+        check_true(choose_npu_prefix_rows(139, 96, true, true) == 128, "choose_npu_prefix_rows 139 (128+11) -> 128");
+        check_true(choose_npu_prefix_rows(176, 96, true, true) == 128, "choose_npu_prefix_rows 176 (128+48) -> 128");
+        check_true(choose_npu_prefix_rows(177, 96, true, true) == 177, "choose_npu_prefix_rows 177 -> full 256 overlay");
+        check_true(choose_npu_prefix_rows(139, 96, true, false) == 139, "choose_npu_prefix_rows 139 without M=128 overlay -> full");
+        check_true(choose_npu_prefix_rows(256, 96, true, true) == 256, "choose_npu_prefix_rows exact 256 -> 256");
+        check_true(choose_npu_prefix_rows(276, 96, true, true) == 256, "choose_npu_prefix_rows 276 (VLM 256+20) -> 256");
+        check_true(choose_npu_prefix_rows(320, 96, true, true) == 256, "choose_npu_prefix_rows 320 (256+64) -> 256");
+        check_true(choose_npu_prefix_rows(321, 96, true, true) == 321, "choose_npu_prefix_rows 321 (256+65) -> full");
+        check_true(choose_npu_prefix_rows(2856, 96, true, true) == 2816, "choose_npu_prefix_rows 2856 (11*256+40) -> 2816");
+        check_true(choose_npu_prefix_rows(280, 96, false, true) == 256, "choose_npu_prefix_rows m128-only 280 (2*128+24) -> 256");
+        check_true(choose_npu_prefix_rows(310, 96, false, true) == 310, "choose_npu_prefix_rows m128-only 310 (2*128+54) -> full");
+    }
 }
 
 } // namespace

@@ -206,6 +206,25 @@ void test_tile_planner() {
         }
         check_true(w_jobs.size() == 18 && b_transitions == 3,
                    "plan_gemm_tiles groups multi-strip B tiles (18 jobs -> 3 unique B loads)");
+
+        // Uniform M=256 overlay selection across multi-strip partial tails (e.g. M=300 = 256+44,
+        // M=2856 = 11*256+40) must NOT switch to 128-row overlays on the final strip, preserving
+        // single-pass B-tile reuse and avoiding overlay hw_context switches.
+        for (int m_partial : {276, 300, 339, 626, 2856}) {
+            const auto p_jobs = plan_gemm_tiles(m_partial, 2048, 2048, full_catalog);
+            int p_b_trans = 0;
+            bool all_m256 = !p_jobs.empty();
+            for (size_t i = 0; i < p_jobs.size(); ++i) {
+                if (full_catalog[p_jobs[i].overlay_idx].M != 256) all_m256 = false;
+                if (i == 0 ||
+                    std::tie(p_jobs[i].overlay_idx, p_jobs[i].k0, p_jobs[i].n0, p_jobs[i].k_valid, p_jobs[i].n_valid) !=
+                    std::tie(p_jobs[i - 1].overlay_idx, p_jobs[i - 1].k0, p_jobs[i - 1].n0, p_jobs[i - 1].k_valid, p_jobs[i - 1].n_valid)) {
+                    ++p_b_trans;
+                }
+            }
+            check_true(all_m256 && p_b_trans == 1,
+                       "plan_gemm_tiles M=" + std::to_string(m_partial) + " keeps uniform M=256 overlay and 1 unique B load");
+        }
     }
 }
 
@@ -225,15 +244,29 @@ void test_bf16_conversion_and_accum() {
         vals.push_back(-f);
     }
 
+    auto bf16_matches = [](uint16_t got, float v) {
+        if (std::isnan(v)) {
+            return (got & 0x7FFFu) > 0x7F80u;
+        }
+        const uint16_t ref = float_to_bf16_rne_scalar(v);
+        if (got == ref) {
+            return true;
+        }
+        // Per x86-64 AVX-512-BF16 ISA, VCVTNEPS2BF16/VCVTNE2PS2BF16 flushes FP32 subnormals to signed zero.
+        if (std::fpclassify(v) == FP_SUBNORMAL) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            return got == static_cast<uint16_t>((u >> 16) & 0x8000u);
+        }
+        return false;
+    };
+
     for (int count : {0, 1, 7, 15, 16, 17, 31, 32, 33, static_cast<int>(vals.size())}) {
         std::vector<uint16_t> got(static_cast<size_t>(count), 0);
         convert_fp32_to_bf16_row(got.data(), vals.data(), count);
         bool ok = true;
         for (int i = 0; i < count; ++i) {
-            const uint16_t ref = float_to_bf16_rne_scalar(vals[i]);
-            if (std::isnan(vals[i])) {
-                if ((got[i] & 0x7FFFu) <= 0x7F80u) ok = false;
-            } else if (got[i] != ref) {
+            if (!bf16_matches(got[i], vals[i])) {
                 ok = false;
             }
         }
@@ -260,10 +293,7 @@ void test_bf16_conversion_and_accum() {
         bool ok = true;
         for (int i = 0; i < count; ++i) {
             const float sum = acc_in[static_cast<size_t>(i)] + vals[static_cast<size_t>(i)];
-            const uint16_t ref = float_to_bf16_rne_scalar(sum);
-            if (std::isnan(sum)) {
-                if ((got[static_cast<size_t>(i)] & 0x7FFFu) <= 0x7F80u) ok = false;
-            } else if (got[static_cast<size_t>(i)] != ref) {
+            if (!bf16_matches(got[i], sum)) {
                 ok = false;
             }
         }
@@ -733,6 +763,14 @@ void test_live_silicon() {
             }
             check_true(eng.gemm_bf16(M, K, N, X.data(), K, B1.data(), K, Y1.data(), N), "shared_a call 1 ok");
             check_true(eng.gemm_bf16(M, K, N, X.data(), K, B2.data(), K, Y2.data(), N), "shared_a call 2 ok");
+            // Prefix M <= shared_a_M_ (used by hybrid tail-strip split) must also reuse A safely.
+            std::vector<uint16_t> Y_pref(static_cast<size_t>(256) * N, 0);
+            check_true(eng.gemm_bf16(256, K, N, X.data(), K, B1.data(), K, Y_pref.data(), N), "shared_a prefix M=256 ok");
+            bool pref_exact = true;
+            for (size_t idx = 0; idx < Y_pref.size(); ++idx) {
+                if (Y_pref[idx] != Y1[idx]) { pref_exact = false; break; }
+            }
+            check_true(pref_exact, "shared_a prefix M=256 bit-identical to full Y1[0..256)");
         }
         // Mutate X in-place after guard destruction: next call MUST re-upload X (zero stale cache).
         for (auto& v : X) v = float_to_bf16_rne_scalar(-bf16_to_float_scalar(v) + 0.125f);

@@ -390,6 +390,22 @@ void test_live_silicon() {
         std::printf("[aie2_q4mv] live hybrid async 7680x2048 (npu=%d + cpu=%d): cos=%.8f\n",
                     npu_rows, 7680 - npu_rows, cos_v);
         EXPECT_TRUE(cos_v >= 0.99999, "hybrid async cosine too low");
+
+        // Case C2: Zero-copy finish_async_view direct read from y_map_ (used by SwiGLU/GeGLU epilogue)
+        {
+            Q4MatvecEngine::AsyncOp op_view;
+            EXPECT_TRUE(eng.start_async(op_view, bo_a, off_a2, npu_rows, 2048, true, x.data()),
+                        "start_async for finish_async_view failed");
+            std::vector<float> y_view(static_cast<size_t>(npu_rows), 0.0f);
+            int seen_rows = 0;
+            EXPECT_TRUE(eng.finish_async_view(op_view, [&](const float* y_ptr, int rows) {
+                seen_rows = rows;
+                std::memcpy(y_view.data(), y_ptr, static_cast<size_t>(rows) * sizeof(float));
+            }), "finish_async_view failed");
+            EXPECT_TRUE(!op_view.active() && seen_rows == npu_rows, "finish_async_view rows mismatch");
+            const double cos_view = cosine_sim(y_view.data(), y_ref.data(), npu_rows);
+            EXPECT_TRUE(cos_view >= 0.99999, "finish_async_view cosine too low");
+        }
     }
 
     // Case D: Abandoned AsyncOp RAII safety + recovery on next call
@@ -508,7 +524,7 @@ void test_live_silicon() {
                 st.sync_ms,
                 st.async_wall_ms,
                 st.wait_ms);
-    EXPECT_TRUE(st.calls >= 9 && st.sync_calls >= 6 && st.async_calls == 3 && st.dispatches >= 10,
+    EXPECT_TRUE(st.calls >= 10 && st.sync_calls >= 6 && st.async_calls == 4 && st.dispatches >= 11,
                 "stats accounting mismatch");
     EXPECT_TRUE(st.sync_ms > 0.0 && st.async_wall_ms > 0.0 && st.sync_bytes > 0,
                 "sync/async telemetry fields must be populated");

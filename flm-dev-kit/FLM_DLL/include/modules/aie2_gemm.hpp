@@ -468,9 +468,15 @@ inline std::vector<TileJob> plan_gemm_tiles(
     const auto n_blocks = partition_dim(N, kLargeTileN);
 
     // Partition M into 256-row strips (when M > 128 and an M=256 overlay exists) and <=128-row tail.
+    // When M > 256 with an M=256 overlay, keep the final partial strip (even when rem_m <= 128) on
+    // the same M=256 overlay selection so multi-strip B-tile locality is preserved across the entire
+    // matrix without re-dequantizing weights or switching XRT hw_contexts for the tail strip.
+    const bool uniform_m256 = has_m256 && M > 256;
     for (int m0 = 0; m0 < M;) {
         const int rem_m = M - m0;
-        const int strip_m = (has_m256 && rem_m > 128) ? std::min(256, rem_m) : std::min(128, rem_m);
+        const int strip_m = (uniform_m256 || (has_m256 && rem_m > 128))
+            ? std::min(256, rem_m) : std::min(128, rem_m);
+        const int cost_m = uniform_m256 ? 256 : strip_m;
 
         std::vector<TileJob> strip_jobs;
         for (const auto& [k0, k_blk] : k_blocks) {
@@ -487,7 +493,7 @@ inline std::vector<TileJob> plan_gemm_tiles(
                     }
                     const int64_t k_iters = (static_cast<int64_t>(k_blk) + ov.K - 1) / ov.K;
                     const int64_t n_iters = (static_cast<int64_t>(n_blk) + ov.N - 1) / ov.N;
-                    const int64_t m_iters = (static_cast<int64_t>(strip_m) + ov.M - 1) / ov.M;
+                    const int64_t m_iters = (static_cast<int64_t>(cost_m) + ov.M - 1) / ov.M;
                     const bool kn_padded = ((k_blk % ov.K) != 0) || ((n_blk % ov.N) != 0);
                     // Prefer exact non-padded tiles when estimated time is close (e.g. 1536 -> 3x512 vs 1x2048),
                     // while allowing padded large tiles to replace fragmented multi-dispatch 128x512x512 tilings.
@@ -632,6 +638,22 @@ public:
         return shapes_;
     }
 
+    bool has_m256() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (const auto& s : shapes_) {
+            if (s.M >= 256) return true;
+        }
+        return false;
+    }
+
+    bool has_m128() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (const auto& s : shapes_) {
+            if (s.M == 128) return true;
+        }
+        return false;
+    }
+
     GemmStats stats() const {
         std::lock_guard<std::mutex> lock(mtx_);
         return stats_;
@@ -761,7 +783,7 @@ public:
 
         const bool reuse_a = shared_a_active_ &&
                              shared_a_owner_ == std::this_thread::get_id() &&
-                             X == shared_a_x_ && M == shared_a_M_ &&
+                             X == shared_a_x_ && M <= shared_a_M_ &&
                              K == shared_a_K_ && ldx == shared_a_ldx_;
 
         // Execute contiguous runs of jobs that share the same overlay with double-buffered overlap.

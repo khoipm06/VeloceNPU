@@ -1026,7 +1026,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
         }
 
         const int D = this->desc.D;
-        const int mm_min = std::min(st.runner ? st.runner->prefill_min() : 96, 32);
+        const int mm_min = st.runner ? st.runner->prefill_min() : 96;
         const flm::lfm3::Q4LinearFn q4_fn = [this, mm_min](uint16_t* y, int ldy, const flm::q4nx::qmat& W,
                                                             const uint16_t* x, int ldx, int n, const char* tag) {
             aie2_state::linear_proj_min(*this, y, ldy, W, x, ldx, n, tag, mm_min);

@@ -3381,12 +3381,41 @@ inline void gqa_scores_2q_packed_bf16(float* dst0, float* dst1,
             if (i == 0 || s0 > lmx0) lmx0 = s0;
             if (i == 0 || s1 > lmx1) lmx1 = s1;
         }
+    } else if (DH == 256) {
+        const __m512bh q00 = loadu_bf16_512(qh0 + 0),   q01 = loadu_bf16_512(qh0 + 32);
+        const __m512bh q02 = loadu_bf16_512(qh0 + 64),  q03 = loadu_bf16_512(qh0 + 96);
+        const __m512bh q04 = loadu_bf16_512(qh0 + 128), q05 = loadu_bf16_512(qh0 + 160);
+        const __m512bh q06 = loadu_bf16_512(qh0 + 192), q07 = loadu_bf16_512(qh0 + 224);
+        const __m512bh q10 = loadu_bf16_512(qh1 + 0),   q11 = loadu_bf16_512(qh1 + 32);
+        const __m512bh q12 = loadu_bf16_512(qh1 + 64),  q13 = loadu_bf16_512(qh1 + 96);
+        const __m512bh q14 = loadu_bf16_512(qh1 + 128), q15 = loadu_bf16_512(qh1 + 160);
+        const __m512bh q16 = loadu_bf16_512(qh1 + 192), q17 = loadu_bf16_512(qh1 + 224);
+        for (int i = 0; i < count; ++i) {
+            const uint16_t* ki = k_pack + static_cast<size_t>(i) * 256u;
+            const __m512bh k0 = loadu_bf16_512(ki + 0),   k1 = loadu_bf16_512(ki + 32);
+            __m512 a0 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q00, k0), q01, k1);
+            __m512 a1 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(_mm512_setzero_ps(), q10, k0), q11, k1);
+            const __m512bh k2 = loadu_bf16_512(ki + 64),  k3 = loadu_bf16_512(ki + 96);
+            a0 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a0, q02, k2), q03, k3);
+            a1 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a1, q12, k2), q13, k3);
+            const __m512bh k4 = loadu_bf16_512(ki + 128), k5 = loadu_bf16_512(ki + 160);
+            a0 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a0, q04, k4), q05, k5);
+            a1 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a1, q14, k4), q15, k5);
+            const __m512bh k6 = loadu_bf16_512(ki + 192), k7 = loadu_bf16_512(ki + 224);
+            a0 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a0, q06, k6), q07, k7);
+            a1 = _mm512_dpbf16_ps(_mm512_dpbf16_ps(a1, q16, k6), q17, k7);
+            const float s0 = _mm512_reduce_add_ps(a0) * scale;
+            const float s1 = _mm512_reduce_add_ps(a1) * scale;
+            dst0[i] = s0; dst1[i] = s1;
+            if (i == 0 || s0 > lmx0) lmx0 = s0;
+            if (i == 0 || s1 > lmx1) lmx1 = s1;
+        }
     }
     mx0 = lmx0;
     mx1 = lmx1;
 }
 
-/// 2-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (DH == 64 or 128).
+/// 2-query simultaneous P*V_pair accumulation via `_mm512_dpbf16_ps` (DH == 64, 128, or 256).
 FLM_Q4NX_HIDDEN __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16")))
 inline void gqa_v_accum_2q_pairs_bf16(float* acc0, float* acc1,
                                       const uint16_t* p0_bf, const uint16_t* p1_bf,
@@ -3451,6 +3480,42 @@ inline void gqa_v_accum_2q_pairs_bf16(float* acc0, float* acc1,
             _mm512_storeu_ps(acc0 + b * 16, a0[b]);
             _mm512_storeu_ps(acc1 + b * 16, a1[b]);
         }
+    } else if (DH == 256) {
+        // Strip-blocked in 64-pair (64 KB) L2 chunks across two 128-wide halves (19 ZMM regs, zero spills).
+        constexpr int kStrip = 64;
+        for (int p0 = 0; p0 < n_pairs; p0 += kStrip) {
+            const int p1 = std::min(n_pairs, p0 + kStrip);
+            for (int half = 0; half < 2; ++half) {
+                const int d_off = half * 128;
+                const int vp_off = half * 256;
+                __m512 a0[8], a1[8];
+                for (int b = 0; b < 8; ++b) {
+                    a0[b] = _mm512_loadu_ps(acc0 + d_off + b * 16);
+                    a1[b] = _mm512_loadu_ps(acc1 + d_off + b * 16);
+                }
+                for (int p = p0; p < p1; ++p) {
+                    uint32_t b0, b1;
+                    std::memcpy(&b0, p0_bf + 2 * p, sizeof(b0));
+                    std::memcpy(&b1, p1_bf + 2 * p, sizeof(b1));
+                    if ((b0 | b1) == 0u) continue;
+                    const uint16_t* vp = v_pair + static_cast<size_t>(p) * 512u + vp_off;
+                    const __m512i pi0 = _mm512_set1_epi32(static_cast<int>(b0));
+                    const __m512i pi1 = _mm512_set1_epi32(static_cast<int>(b1));
+                    __m512bh pb0, pb1;
+                    std::memcpy(&pb0, &pi0, sizeof(pb0));
+                    std::memcpy(&pb1, &pi1, sizeof(pb1));
+                    for (int b = 0; b < 8; ++b) {
+                        const __m512bh vb = loadu_bf16_512(vp + b * 32);
+                        a0[b] = _mm512_dpbf16_ps(a0[b], pb0, vb);
+                        a1[b] = _mm512_dpbf16_ps(a1[b], pb1, vb);
+                    }
+                }
+                for (int b = 0; b < 8; ++b) {
+                    _mm512_storeu_ps(acc0 + d_off + b * 16, a0[b]);
+                    _mm512_storeu_ps(acc1 + d_off + b * 16, a1[b]);
+                }
+            }
+        }
     }
 }
 #endif
@@ -3507,7 +3572,7 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                     for (uint32_t r = 0; r < rep; ++r) {
                         const uint32_t hd = kh * rep + r;
                         int t = 0;
-                        if (window_radius <= 0 && (DH == 64 || DH == 128)) {
+                        if (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256)) {
                             for (; t + 2 <= L; t += 2) {
                                 const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
                                 const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
@@ -3579,16 +3644,40 @@ FLM_Q4NX_HIDDEN inline void gqa_bidirectional_attention_host(uint16_t* out,
                                      v_head + static_cast<size_t>(L - 1) * DK, DK, 1, DH);
             }
             const uint16_t* vp_ptr = vp_dst;
+            const int n_t2 = (window_radius <= 0 && (DH == 64 || DH == 128 || DH == 256)) ? (L / 2) : 0;
+            const int t_start = n_t2 * 2;
             #pragma omp parallel num_threads(nthr)
             {
-                static thread_local std::vector<float> s0, acc0;
-                static thread_local std::vector<uint16_t> p0_bf;
+                static thread_local std::vector<float> s0, s1, acc0, acc1;
+                static thread_local std::vector<uint16_t> p0_bf, p1_bf;
                 if (s0.size() < static_cast<size_t>(L)) s0.resize(static_cast<size_t>(L));
+                if (s1.size() < static_cast<size_t>(L)) s1.resize(static_cast<size_t>(L));
                 if (p0_bf.size() < static_cast<size_t>(L + 2)) p0_bf.resize(static_cast<size_t>(L + 2));
+                if (p1_bf.size() < static_cast<size_t>(L + 2)) p1_bf.resize(static_cast<size_t>(L + 2));
                 if (acc0.size() < DH) acc0.resize(DH);
+                if (acc1.size() < DH) acc1.resize(DH);
+                #pragma omp for schedule(dynamic, 8) collapse(2)
+                for (uint32_t r = 0; r < rep; ++r) {
+                    for (int tb = 0; tb < n_t2; ++tb) {
+                        const uint32_t hd = kh * rep + r;
+                        const int t = tb * 2;
+                        const uint16_t* qh0 = q + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH;
+                        const uint16_t* qh1 = q + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH;
+                        float mx0 = -3.4e38f, mx1 = -3.4e38f;
+                        gqa_scores_2q_packed_bf16(s0.data(), s1.data(), qh0, qh1, kp_ptr, L, DH, scale, mx0, mx1);
+                        gqa_softmax_to_bf16(p0_bf.data(), s0.data(), L, mx0);
+                        gqa_softmax_to_bf16(p1_bf.data(), s1.data(), L, mx1);
+                        std::fill_n(acc0.data(), DH, 0.0f);
+                        std::fill_n(acc1.data(), DH, 0.0f);
+                        gqa_v_accum_2q_pairs_bf16(acc0.data(), acc1.data(), p0_bf.data(), p1_bf.data(),
+                                                  vp_ptr, static_cast<int>(n_pairs), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 0) * DQ + static_cast<size_t>(hd) * DH, acc0.data(), DH);
+                        gqa_store_bf16(out + static_cast<size_t>(t + 1) * DQ + static_cast<size_t>(hd) * DH, acc1.data(), DH);
+                    }
+                }
                 #pragma omp for schedule(dynamic, 16) collapse(2)
                 for (uint32_t r = 0; r < rep; ++r) {
-                    for (int t = 0; t < L; ++t) {
+                    for (int t = t_start; t < L; ++t) {
                         const uint32_t hd = kh * rep + r;
                         const uint16_t* qh = q + static_cast<size_t>(t) * DQ + static_cast<size_t>(hd) * DH;
                         const int lo = window_radius > 0 ? std::max(0, t - window_radius) : 0;
@@ -4092,7 +4181,7 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
                     for (uint32_t r = 0; r < rep; ++r) {
                         const uint32_t hd = kh * rep + r;
                         int t = 0;
-                        if (DH == 64 || DH == 128) {
+                        if (DH == 64 || DH == 128 || DH == 256) {
                             for (; t + 2 <= n; t += 2) {
                                 const int c0 = pos0 + t + 1;
                                 const int c1 = c0 + 1;
@@ -4139,7 +4228,7 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_host(uint16_t* out,
         uint16_t* const kp_dst = shared_k_pack.data();
         uint16_t* const vp_dst = shared_v_pair.data();
         const int n_full_pairs = total_keys / 2;
-        const int n_t2 = (DH == 64 || DH == 128) ? (n / 2) : 0;
+        const int n_t2 = (DH == 64 || DH == 128 || DH == 256) ? (n / 2) : 0;
         const int t_start = n_t2 * 2;
         for (uint32_t kh = 0; kh < num_kv_heads; ++kh) {
             const uint16_t* k_base = kv + striped_kv_index(false, kh, 0, 0, num_kv_heads, DH, K03_off, K47_off, V03_off, V47_off);
@@ -4408,7 +4497,7 @@ FLM_Q4NX_HIDDEN inline void gqa_attention_linear_host(uint16_t* out,
                 if (p1_bf.size() < max_keys + 2) p1_bf.resize(max_keys + 2);
                 if (acc0.size() < DH) acc0.resize(DH);
                 if (acc1.size() < DH) acc1.resize(DH);
-                const int n_t2 = (DH == 64 || DH == 128) ? (n / 2) : 0;
+                const int n_t2 = (DH == 64 || DH == 128 || DH == 256) ? (n / 2) : 0;
                 #pragma omp for schedule(dynamic, 4) collapse(2)
                 for (uint32_t r = 0; r < rep; ++r) {
                     for (int tb = 0; tb < n_t2; ++tb) {
@@ -4625,6 +4714,30 @@ inline bool host_kv_layer_fits(size_t buf_elems,
                                size_t v_offset,
                                size_t end_row) noexcept {
     return end_row <= host_kv_layer_max_rows(buf_elems, striped, DK, DV, k47, v03, v47, v_offset);
+}
+
+/// \brief Decide how many leading rows of an `n`-row prefill projection to execute on the NPU
+/// versus trailing AVX-512 host rows, avoiding heavily padded tail NPU strips (e.g. `256 + 20` on VLM).
+inline int choose_npu_prefix_rows(int n, int min_tok, bool has_m256, bool has_m128) noexcept {
+    if (n < min_tok) return 0;
+    // Honor explicit low FLM_AIE2_PREFILL_MIN overrides (e.g. verification / profiling forcing full NPU).
+    if (min_tok < 64) return n;
+    if (has_m256) {
+        if (n > 256) {
+            const int rem = n % 256;
+            if (rem > 0 && rem <= 64) {
+                return n - rem;
+            }
+        } else if (has_m128 && n > 128 && n <= 176) {
+            return 128;
+        }
+    } else if (n > 128) {
+        const int rem = n % 128;
+        if (rem > 0 && rem <= 48) {
+            return n - rem;
+        }
+    }
+    return n;
 }
 
 #ifndef FLM_Q4NX_HOST_STANDALONE
@@ -4950,18 +5063,27 @@ public:
         }
     }
 
+    static inline int choose_npu_prefix_rows(int n, int min_tok, bool has_m256, bool has_m128) noexcept {
+        return flm::q4nx::choose_npu_prefix_rows(n, min_tok, has_m256, has_m128);
+    }
+
     void linear(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx, int n,
                 const char* tag, int min_tokens_override = -1) {
         const int min_tok = (min_tokens_override > 0) ? min_tokens_override : prefill_min_;
         if (engine_ && engine_->ready() && n >= min_tok &&
             (W.rows % QB_ROWS) == 0 && (W.cols % QB_COLS) == 0 &&
             engine_->supports_dims(n, W.cols, W.rows)) {
-            const bool ok = engine_->gemm_bf16_tiled(
-                n, W.cols, W.rows, x, ldx, y, ldy,
+            const int n_npu = choose_npu_prefix_rows(n, min_tok, engine_->has_m256(), engine_->has_m128());
+            const bool ok = (n_npu > 0) && engine_->gemm_bf16_tiled(
+                n_npu, W.cols, W.rows, x, ldx, y, ldy,
                 flm::aie2::TileBFillerStrided([&W](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                     dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride);
                 }));
             if (ok) {
+                if (n_npu < n) {
+                    matmul(y + static_cast<size_t>(n_npu) * ldy, ldy, W,
+                           x + static_cast<size_t>(n_npu) * ldx, ldx, n - n_npu);
+                }
                 if (verify_) {
                     std::vector<uint16_t> ref(static_cast<size_t>(n) * static_cast<size_t>(W.rows));
                     matmul(ref.data(), W.rows, W, x, ldx, n);
@@ -5276,7 +5398,12 @@ public:
                      const char* tag, int min_tokens_override = -1) {
         const int min_tok = (min_tokens_override > 0) ? min_tokens_override : prefill_min_;
         if (engine_ && engine_->ready() && M >= min_tok && engine_->supports_dims(M, K, N)) {
-            if (engine_->gemm_bf16(M, K, N, x, ldx, w, ldw, y, ldy)) {
+            const int m_npu = choose_npu_prefix_rows(M, min_tok, engine_->has_m256(), engine_->has_m128());
+            if (m_npu > 0 && engine_->gemm_bf16(m_npu, K, N, x, ldx, w, ldw, y, ldy)) {
+                if (m_npu < M) {
+                    dense_bf16_matmul(y + static_cast<size_t>(m_npu) * ldy, ldy, w, ldw,
+                                      x + static_cast<size_t>(m_npu) * ldx, ldx, M - m_npu, K, N);
+                }
                 if (verify_) {
                     std::vector<uint16_t> ref(static_cast<size_t>(M) * static_cast<size_t>(N));
                     dense_bf16_matmul(ref.data(), N, w, ldw, x, ldx, M, K, N);
@@ -5358,26 +5485,9 @@ private:
             if (npu_total_rows > 0 && (npu_total_rows % pair_rows) == 0) {
                 const int npu_slices = npu_total_rows / pair_rows;
                 const int npu_out_rows = npu_slices * slice_rows;
-                if (static_cast<int>(swiglu_npu_f32_.size()) < npu_total_rows) {
-                    swiglu_npu_f32_.resize(static_cast<size_t>(npu_total_rows));
-                }
-                if (npu_total_rows == 2 * I) {
-                    ran_npu = q4mv_->matvec_f32(bo, upgate_off, 2 * I, D, W_up.is_signed, x, swiglu_npu_f32_.data());
-                } else {
-                    flm::aie2::Q4MatvecEngine::AsyncOp op;
-                    if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
-                        run_host_range(npu_out_rows / QB_ROWS, I / QB_ROWS);
-                        if (q4mv_->finish_async(op, swiglu_npu_f32_.data())) {
-                            ran_npu = true;
-                        } else {
-                            run_host_range(0, npu_out_rows / QB_ROWS);
-                            return;
-                        }
-                    }
-                }
-                if (ran_npu) {
+                auto apply_gated_epilogue = [&](const float* npu_f32) {
                     for (int s = 0; s < npu_slices; ++s) {
-                        const float* u_f = swiglu_npu_f32_.data() + static_cast<size_t>(2 * s) * slice_rows;
+                        const float* u_f = npu_f32 + static_cast<size_t>(2 * s) * slice_rows;
                         const float* g_f = u_f + slice_rows;
                         uint16_t* dst = out + static_cast<size_t>(s) * slice_rows;
                         int r = 0;
@@ -5396,6 +5506,28 @@ private:
                             const float act = is_geglu ? gelu_tanh_f32(bf2f(gb)) : siluf(bf2f(gb));
                             const uint16_t av = f2bf(act);
                             dst[r] = f2bf(bf2f(av) * bf2f(ub));
+                        }
+                    }
+                };
+                if (npu_total_rows == 2 * I) {
+                    if (static_cast<int>(swiglu_npu_f32_.size()) < npu_total_rows) {
+                        swiglu_npu_f32_.resize(static_cast<size_t>(npu_total_rows));
+                    }
+                    ran_npu = q4mv_->matvec_f32(bo, upgate_off, 2 * I, D, W_up.is_signed, x, swiglu_npu_f32_.data());
+                    if (ran_npu) {
+                        apply_gated_epilogue(swiglu_npu_f32_.data());
+                    }
+                } else {
+                    flm::aie2::Q4MatvecEngine::AsyncOp op;
+                    if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
+                        run_host_range(npu_out_rows / QB_ROWS, I / QB_ROWS);
+                        if (q4mv_->finish_async_view(op, [&](const float* y_map, int /*n_rows*/) {
+                                apply_gated_epilogue(y_map);
+                            })) {
+                            ran_npu = true;
+                        } else {
+                            run_host_range(0, npu_out_rows / QB_ROWS);
+                            return;
                         }
                     }
                 }
