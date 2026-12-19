@@ -387,6 +387,9 @@ class HybridSplitTuner {
 public:
     static constexpr double initial_ratio = 0.42;
 
+    explicit HybridSplitTuner(double start_ratio = initial_ratio) noexcept
+        : ratio_(q4mv_is_finite_f64(start_ratio) ? std::clamp(start_ratio, 0.20, 0.70) : initial_ratio) {}
+
     double ratio() const noexcept { return ratio_; }
 
     void observe(double cpu_ms, double wait_ms) noexcept {

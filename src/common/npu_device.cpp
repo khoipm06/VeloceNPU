@@ -1,10 +1,26 @@
 /// \file npu_device.cpp
 /// \brief Open the shared NPU device only when a model needs it.
 #include "utils/utils.hpp"
+#include "utils/npu_platform.hpp"
 #include "AutoModel/backend_contract.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <system_error>
+#include <thread>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <linux/types.h>
+#include <libdrm/drm.h>
+#include "npu_utils/amdxdna_accel.h"
+#endif
 
 #if defined(_WIN32) && !defined(FLM_USE_HRX)
 #include "xrt/experimental/xrt_ini.h"
@@ -112,16 +128,87 @@ static void configure_power_mode(const std::string& power_mode) {
     }
     CloseHandle(process.hProcess);
 }
+#elif defined(__linux__)
+/// \brief Configure Linux NPU hardware DPM (when permitted) and XDNA 1 (aie2) runtime power policy.
+/// Hardware DRM_AMDXDNA_SET_POWER_MODE requires CAP_SYS_ADMIN on mainline amdxdna; unprivileged
+/// runs still apply the AIE2 runtime power profile (thread cap, NPU decode share, prefill threshold)
+/// via setenv(..., /*overwrite=*/0) so explicit user environment overrides always take precedence.
+static void configure_linux_power_mode(const std::string& power_mode) {
+    const bool is_aie2 = (utils::get_device() == utils::npu_platform::aie2);
+    if (is_aie2) {
+        setenv("FLM_AIE2_POWER_MODE", power_mode.c_str(), 0);
+        const int phys_cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 2);
+        const std::string eco_threads = std::to_string(std::min(phys_cores, 4));
+        if (power_mode == "powersaver") {
+            setenv("FLM_PREFILL_THREADS", eco_threads.c_str(), 0);
+            setenv("FLM_AIE2_GEMM_THREADS", eco_threads.c_str(), 0);
+            setenv("FLM_AIE2_DECODE_NPU_RATIO", "1.0", 0);
+            setenv("FLM_AIE2_DECODE_MIN_MB", "1.0", 0);
+            setenv("FLM_AIE2_PREFILL_MIN", "32", 0);
+            setenv("LFM3_PREFILL_MIN", "32", 0);
+        } else if (power_mode == "balanced") {
+            setenv("FLM_PREFILL_THREADS", eco_threads.c_str(), 0);
+            setenv("FLM_AIE2_GEMM_THREADS", eco_threads.c_str(), 0);
+            setenv("FLM_AIE2_DECODE_MIN_MB", "4.0", 0);
+            setenv("FLM_AIE2_DECODE_INIT_RATIO", "0.55", 0);
+            setenv("FLM_AIE2_PREFILL_MIN", "48", 0);
+            setenv("LFM3_PREFILL_MIN", "48", 0);
+        }
+    }
+
+    uint8_t drm_mode = POWER_MODE_DEFAULT;
+    if (power_mode == "powersaver") drm_mode = POWER_MODE_LOW;
+    else if (power_mode == "balanced") drm_mode = POWER_MODE_MEDIUM;
+    else if (power_mode == "performance") drm_mode = POWER_MODE_HIGH;
+    else if (power_mode == "turbo") drm_mode = POWER_MODE_TURBO;
+
+    bool hw_set = false;
+    int last_err = 0;
+    for (int i = 0; i < 16; ++i) {
+        const std::string dev_path = "/dev/accel/accel" + std::to_string(i);
+        const int fd = open(dev_path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == ENOENT) break;
+            continue;
+        }
+        amdxdna_drm_set_power_mode pm{};
+        pm.power_mode = drm_mode;
+        amdxdna_drm_set_state st{};
+        st.param = DRM_AMDXDNA_SET_POWER_MODE;
+        st.buffer_size = sizeof(pm);
+        st.buffer = reinterpret_cast<uintptr_t>(&pm);
+        if (ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &st) == 0) {
+            hw_set = true;
+            close(fd);
+            break;
+        }
+        last_err = errno;
+        close(fd);
+        if (last_err != ENOTTY) break;
+    }
+
+    if (hw_set) {
+        header_print("FLM", "NPU power mode set to " + power_mode +
+                             (is_aie2 ? " (hardware DPM + AIE2 runtime policy)" : ""));
+    } else if (is_aie2) {
+        header_print("FLM", "AIE2 power profile: " + power_mode +
+                             ((last_err == EACCES || last_err == EPERM)
+                                  ? " (runtime policy; hardware DPM requires CAP_SYS_ADMIN)"
+                                  : " (runtime policy)"));
+    }
+}
 #endif
 
 flm_rt::device* require_npu_device(flm_rt::device* shared_device,
                                    const std::string& power_mode) {
-#ifdef _WIN32
     if (!valid_npu_power_mode(power_mode)) {
         throw std::invalid_argument("Invalid power mode: " + power_mode);
     }
-#else
-    (void)power_mode;
+#ifdef __linux__
+    static std::once_flag linux_power_configured;
+    std::call_once(linux_power_configured, [&] {
+        configure_linux_power_mode(power_mode);
+    });
 #endif
     auto* device = shared_device ? shared_device : open_npu_device();
 #ifdef FLM_USE_HRX

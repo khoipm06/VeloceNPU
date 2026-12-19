@@ -435,11 +435,43 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
                 }
             }
         }
+        amdxdna_drm_query_clock_metadata query_clock{};
+        get_info.param = DRM_AMDXDNA_QUERY_CLOCK_METADATA;
+        get_info.buffer_size = sizeof(query_clock);
+        get_info.buffer = (unsigned long)&query_clock;
+        bool has_clocks = false;
+        if (ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &get_info) == 0) {
+            has_clocks = true;
+            device_entry["mp_npu_clock_mhz"] = query_clock.mp_npu_clock.freq_mhz;
+            device_entry["h_clock_mhz"] = query_clock.h_clock.freq_mhz;
+        }
+
+        amdxdna_drm_get_power_mode query_pm{};
+        get_info.param = DRM_AMDXDNA_GET_POWER_MODE;
+        get_info.buffer_size = sizeof(query_pm);
+        get_info.buffer = (unsigned long)&query_pm;
+        std::string hw_pmode;
+        if (ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &get_info) == 0) {
+            switch (query_pm.power_mode) {
+                case POWER_MODE_DEFAULT: hw_pmode = "default"; break;
+                case POWER_MODE_LOW: hw_pmode = "powersaver"; break;
+                case POWER_MODE_MEDIUM: hw_pmode = "balanced"; break;
+                case POWER_MODE_HIGH: hw_pmode = "performance"; break;
+                case POWER_MODE_TURBO: hw_pmode = "turbo"; break;
+                default: hw_pmode = std::to_string(static_cast<unsigned>(query_pm.power_mode)); break;
+            }
+            device_entry["power_mode"] = hw_pmode;
+        }
         close(fd);
 
         if (print_human) {
             header_print_g("Linux", "NPU: " + dev_name + " with " + std::to_string(query_aie_metadata.cols) + " columns");
             header_print_g("Linux", "NPU FW Version: " << query_fw_version.major << "." << query_fw_version.minor << "." << query_fw_version.patch << "." << query_fw_version.build);
+            if (has_clocks) {
+                header_print_g("Linux", "NPU clocks: MP-NPU " << query_clock.mp_npu_clock.freq_mhz
+                               << " MHz, H-Clock " << query_clock.h_clock.freq_mhz << " MHz"
+                               << (hw_pmode.empty() ? "" : (" (power mode: " + hw_pmode + ")")));
+            }
         }
 
         validation_json["devices"].push_back(device_entry);
@@ -872,6 +904,20 @@ static int run_flm(int argc, char* argv[]) {
         std::cout << "Valid power modes: default, powersaver, balanced, performance, turbo" << std::endl;
         return 1;
     }
+
+#ifdef __linux__
+    // libgomp reads GOMP_SPINCOUNT once during shared-library initialization before main().
+    // On XDNA 1 (aie2), default active busy-spinning (300k cycles) wastes 6-8W while host
+    // threads wait on NPU dispatches. Re-exec once in-place (preserving PID/FDs) with
+    // GOMP_SPINCOUNT=0 unless the caller explicitly configured OpenMP wait policy.
+    if (starts_model && platform == utils::npu_platform::aie2 &&
+        !std::getenv("GOMP_SPINCOUNT") && !std::getenv("OMP_WAIT_POLICY") &&
+        !std::getenv("FLM_KEEP_OMP_SPIN")) {
+        if (setenv("GOMP_SPINCOUNT", "0", 0) == 0) {
+            execv("/proc/self/exe", argv);
+        }
+    }
+#endif
 
     // Handle special case for serve command - use default tag if none provided
     if (parsed_args.command == "serve" && parsed_args.model_tag.empty()) {

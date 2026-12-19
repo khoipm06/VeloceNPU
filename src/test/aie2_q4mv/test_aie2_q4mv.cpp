@@ -806,6 +806,26 @@ int main() {
         EXPECT_TRUE(!repack_q40_16x256_v2_to_q4mv_5120(dst.data(), src_q40.data(), 64, 128),
                     "Q4_0 16x256 repack must reject K % 256 != 0");
     }
+    // HybridSplitTuner initial ratio seeding, clamping, and convergence direction.
+    {
+        HybridSplitTuner def_t;
+        EXPECT_TRUE(std::fabs(def_t.ratio() - HybridSplitTuner::initial_ratio) < 1e-9,
+                    "HybridSplitTuner default initial_ratio mismatch");
+        HybridSplitTuner bal_t(0.55);
+        EXPECT_TRUE(std::fabs(bal_t.ratio() - 0.55) < 1e-9,
+                    "HybridSplitTuner custom balanced initial ratio mismatch");
+        HybridSplitTuner clamped_hi(0.95);
+        EXPECT_TRUE(std::fabs(clamped_hi.ratio() - 0.70) < 1e-9,
+                    "HybridSplitTuner must clamp high initial ratio to 0.70");
+        HybridSplitTuner clamped_nan(std::numeric_limits<double>::quiet_NaN());
+        EXPECT_TRUE(std::fabs(clamped_nan.ratio() - HybridSplitTuner::initial_ratio) < 1e-9,
+                    "HybridSplitTuner must reject NaN initial ratio");
+        bal_t.observe(1.0, 0.0);
+        EXPECT_TRUE(bal_t.ratio() > 0.55, "HybridSplitTuner should raise NPU share on zero device wait");
+        bal_t.observe(1.0, 0.5);
+        bal_t.observe(1.0, 0.5);
+        EXPECT_TRUE(bal_t.ratio() < 0.55, "HybridSplitTuner should lower NPU share on heavy device wait");
+    }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();
 #else

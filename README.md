@@ -53,6 +53,7 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 [Linux]  Kernel: 7.x
 [Linux]  NPU: /dev/accel/accel0 with 5 columns
 [Linux]  NPU FW Version: 1.5.5.391
+[Linux]  NPU clocks: MP-NPU 400 MHz, H-Clock 800 MHz (power mode: default)
 [Linux]  amdxdna version: 0.10
 [Linux]  NPU platform: aie2
 [Linux]  XDNA 1 overlays: 5 GEMM + Q4NX matvec (<install-dir>/xclbins_aie2)
@@ -63,6 +64,9 @@ Example output on an AMD Ryzen 7 8845H (Hawk Point / XDNA 1):
 ```bash
 # List models supported on the detected NPU platform
 ./dist-xrt/bin/flm list
+
+# Select an efficiency profile on XDNA 1 (powersaver | balanced | performance | turbo)
+./dist-xrt/bin/flm run lfm3:1.7b --pmode balanced
 
 # Interactive CLI chat (pulls automatically if absent; multimodal models accept `/input <path>`)
 ./dist-xrt/bin/flm run lfm3:1.7b

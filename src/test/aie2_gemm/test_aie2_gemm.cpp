@@ -985,6 +985,35 @@ int main() {
         check_true(plan_gemm_tiles(64, 64, 64, bad_only).empty(),
                    "plan_gemm_tiles returns empty when all overlays have non-finite or non-positive est_ms");
     }
+    // Verify gemm_host_threads() honors FLM_AIE2_GEMM_THREADS / FLM_PREFILL_THREADS within [1, 8].
+    {
+        const int baseline_t = gemm_host_threads();
+        check_true(baseline_t >= 1 && baseline_t <= 8, "gemm_host_threads within [1, 8]");
+#if !defined(_WIN32)
+        const char* prev_gemm = std::getenv("FLM_AIE2_GEMM_THREADS");
+        const std::string saved_gemm = prev_gemm ? prev_gemm : "";
+        const bool had_gemm = (prev_gemm != nullptr);
+        const char* prev_prefill = std::getenv("FLM_PREFILL_THREADS");
+        const std::string saved_prefill = prev_prefill ? prev_prefill : "";
+        const bool had_prefill = (prev_prefill != nullptr);
+
+        unsetenv("FLM_AIE2_GEMM_THREADS");
+        setenv("FLM_PREFILL_THREADS", "2", 1);
+        check_true(gemm_host_threads() <= 2 && gemm_host_threads() >= 1,
+                   "gemm_host_threads falls back to FLM_PREFILL_THREADS");
+        setenv("FLM_AIE2_GEMM_THREADS", "1", 1);
+        check_true(gemm_host_threads() == 1,
+                   "gemm_host_threads prioritizes FLM_AIE2_GEMM_THREADS=1");
+        setenv("FLM_AIE2_GEMM_THREADS", "64", 1);
+        check_true(gemm_host_threads() <= 8,
+                   "gemm_host_threads caps excessive env values at 8");
+
+        if (had_gemm) setenv("FLM_AIE2_GEMM_THREADS", saved_gemm.c_str(), 1);
+        else unsetenv("FLM_AIE2_GEMM_THREADS");
+        if (had_prefill) setenv("FLM_PREFILL_THREADS", saved_prefill.c_str(), 1);
+        else unsetenv("FLM_PREFILL_THREADS");
+#endif
+    }
 #if FLM_AIE2_HAS_XRT
     test_live_silicon();
 #endif

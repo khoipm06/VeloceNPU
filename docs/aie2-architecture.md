@@ -38,6 +38,25 @@ Median of three Linux XRT runs on a Ryzen 7 8845H with a fresh server, identical
 | `qwen2.5-it:3b` | 513 | 255.12 | 956.1 | 587.2 | 22.00 |
 | `gemma3:1b` | 493 | 502.37 | 600.5 | 240.6 | 66.45 |
 
+### Power Efficiency (`--pmode` & Passive OpenMP)
+
+On Linux XDNA 1 (`aie2`), VeloceNPU defaults to passive OpenMP waiting (`GOMP_SPINCOUNT=0`, overridable via `GOMP_SPINCOUNT`, `OMP_WAIT_POLICY`, or `FLM_KEEP_OMP_SPIN=1`) so host worker threads sleep instead of busy-spinning during NPU dispatches, and maps `--pmode` (`powersaver`, `balanced`, `performance`, `turbo`, `default`) to both best-effort `amdxdna` hardware DPM (`DRM_AMDXDNA_SET_POWER_MODE`, when `CAP_SYS_ADMIN` is present) and an unprivileged AIE2 runtime power policy (host thread cap across `GemmEngine` & `Aie2LinearRunner`, decode `min_mb` / NPU share, and prefill threshold; explicit env overrides always win):
+
+- **`performance` (default)**: passive OpenMP + full physical core budget (up to 8 threads) + adaptive `HybridSplitTuner` (`0.42` initial NPU share, `min_mb=14.0`, `prefill_min=96`).
+- **`balanced`**: passive OpenMP + 4-thread host cap + NPU-biased adaptive hybrid decode (`min_mb=4.0`, `0.55` initial NPU share, `prefill_min=48`).
+- **`powersaver`**: passive OpenMP + 4-thread host cap + 100% NPU decode (`ratio=1.0`, `min_mb=1.0`, `prefill_min=32`), keeping CPU cores largely asleep (`~0.5 W` core power).
+
+Measured via RAPL package energy (`/sys/class/powercap/intel-rapl:0/energy_uj`, Ryzen 7 8845H, `8.2 W` system idle baseline, 494–513 tok prefill / 96 tok decode):
+
+| Model | Mode | Prefill | Prefill Perf/W | Decode | Decode Perf/W |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `lfm3:1.7b` | Active-spin baseline (`FLM_KEEP_OMP_SPIN=1`) | `471.5 tok/s @ 22.8 W` | `20.7 tok/s/W` (`48.7 J/1k`) | `30.8 tok/s @ 24.4 W` | `1.26 tok/s/W` (`0.856 J/tok`) |
+| `lfm3:1.7b` | `--pmode performance` (default) | `475.5 tok/s @ 17.6 W` | **`27.0 tok/s/W`** (`37.4 J/1k`) | `33.8 tok/s @ 21.3 W` | **`1.59 tok/s/W`** (`0.699 J/tok`) |
+| `lfm3:1.7b` | `--pmode powersaver` | `451.6 tok/s @ 16.5 W` | **`27.4 tok/s/W`** (`36.8 J/1k`) | `20.9 tok/s @ 13.4 W` | **`1.56 tok/s/W`** (`0.698 J/tok`) |
+| `qwen2.5-it:3b` | `--pmode balanced` | `212.2 tok/s @ 14.9 W` | **`14.3 tok/s/W`** (`70.5 J/1k`) | `17.1 tok/s @ 22.1 W` | **`0.78 tok/s/W`** (`1.513 J/tok`) |
+| `gemma3:1b` | `--pmode performance` | `445.4 tok/s @ 20.0 W` | **`22.2 tok/s/W`** (`45.4 J/1k`) | `38.0 tok/s @ 22.5 W` | `1.69 tok/s/W` (`0.644 J/tok`) |
+| `gemma3:1b` | `--pmode balanced` | `418.5 tok/s @ 23.0 W` | `18.2 tok/s/W` (`55.4 J/1k`) | `40.3 tok/s @ 20.7 W` | **`1.95 tok/s/W`** (`0.561 J/tok`) |
+
 ### Tiling & Pipelining
 
 - **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary positive `(M, K, N)` into minimum-cost tile dispatches across the loaded overlays, preferring exact non-padded tiles when latency is comparable while allowing padded large tiles to replace fragmented `128x512x512` dispatches (e.g. `1024`-wide projections in Qwen3-0.6B), and groups multi-strip jobs by `(overlay_idx, k0, n0, k_valid, n_valid)` so `GemmEngine` reuses a 16-slot read-only `A`-BO pool (for overlays `<= 1 MiB/slot`, covering up to `4,096` tokens without A-tile thrashing), cross-projection RAII `SharedAGuard` scopes (`share_input_a` across `ffn_up`/`ffn_gate`, `q`/`k`/`v`, and Whisper `xattn_k`/`xattn_v` to avoid redundant `memcpy` + KMQ `CLFLUSH` syncs), ping-pong `B` BOs across consecutive M-strips, and zero-memset fused `First`/`Last` K-tile reduction (`plan_k_tile_roles` + runtime `_mm512_cvtne2ps_pbh`) (`cosine = 1.0`, `bf16_exact >= 99.9%` verified on live `/dev/accel/accel0` across shapes from `1×1×1` and `73×500×700` to `1024×2048×4096` and `256×2048×11008`).

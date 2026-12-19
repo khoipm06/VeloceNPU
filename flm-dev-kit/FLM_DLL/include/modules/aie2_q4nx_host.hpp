@@ -5961,6 +5961,7 @@ public:
         decode_worst_cosine_ = 1.0;
         decode_verified_count_ = 0;
         decode_min_mb_ = 14.0;
+        decode_init_ratio_ = flm::aie2::HybridSplitTuner::initial_ratio;
         decode_npu_ratio_.reset();
         split_tuners_.clear();
 
@@ -5995,6 +5996,12 @@ public:
             const double v = std::atof(e);
             if (host_is_finite_f64(v)) {
                 decode_npu_ratio_ = std::clamp(v, 0.0, 1.0);
+            }
+        }
+        if (const char* e = std::getenv("FLM_AIE2_DECODE_INIT_RATIO")) {
+            const double v = std::atof(e);
+            if (host_is_finite_f64(v)) {
+                decode_init_ratio_ = std::clamp(v, 0.20, 0.70);
             }
         }
         decode_verify_ = verify_;
@@ -6043,7 +6050,7 @@ public:
             char buf[160];
             std::snprintf(buf, sizeof(buf),
                           "decode: AIE2 4-col 14-core Q4NX %s (min_mb=%.1f, npu_ratio=%.2f)",
-                          mode_str, decode_min_mb_, decode_npu_ratio_.value_or(flm::aie2::HybridSplitTuner::initial_ratio));
+                          mode_str, decode_min_mb_, decode_npu_ratio_.value_or(decode_init_ratio_));
             header_print("FLM", engine_name_ + " " + std::string(buf));
         } else {
             header_print("FLM", engine_name_ + " "
@@ -6066,7 +6073,7 @@ public:
         const uint64_t key = (static_cast<uint64_t>(rows) << 32) | static_cast<uint32_t>(cols);
         const auto tuner = split_tuners_.find(key);
         const double ratio = decode_npu_ratio_.value_or(tuner == split_tuners_.end()
-            ? flm::aie2::HybridSplitTuner::initial_ratio : tuner->second.ratio());
+            ? decode_init_ratio_ : tuner->second.ratio());
         return flm::aie2::compute_hybrid_npu_rows(
             rows, cols, ratio, decode_min_mb_, flm::aie2::kQ4MvRowGroup, rows) > 0;
     }
@@ -6528,7 +6535,8 @@ private:
     flm::aie2::HybridSplitTuner* split_tuner(int N, int K) {
         if (decode_npu_ratio_) return nullptr;
         const uint64_t key = (static_cast<uint64_t>(N) << 32) | static_cast<uint32_t>(K);
-        return &split_tuners_[key];
+        auto [it, inserted] = split_tuners_.try_emplace(key, decode_init_ratio_);
+        return &it->second;
     }
 
     int hybrid_rows(int N, int K, int align, int max_rows, flm::aie2::HybridSplitTuner* tuner) const {
@@ -6753,6 +6761,7 @@ private:
     int prefill_min_ = 96;
     DecodeMode decode_mode_ = DecodeMode::Hybrid;
     double decode_min_mb_ = 14.0;
+    double decode_init_ratio_ = flm::aie2::HybridSplitTuner::initial_ratio;
     std::optional<double> decode_npu_ratio_;
     std::unordered_map<uint64_t, flm::aie2::HybridSplitTuner> split_tuners_;
     bool verify_ = false;

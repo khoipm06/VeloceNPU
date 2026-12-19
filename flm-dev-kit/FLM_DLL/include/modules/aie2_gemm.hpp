@@ -572,6 +572,29 @@ using TileBFiller = std::function<void(uint16_t* dst, int n0, int k0, int n_tile
 /// GemmEngine automatically zero-pads columns [k_valid, dst_stride) and rows [n_valid, n_len).
 using TileBFillerStrided = std::function<void(uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid)>;
 
+/// \brief Resolve the OpenMP worker-thread budget for GemmEngine host prep, BO sync, and epilogue.
+/// Honors `FLM_AIE2_GEMM_THREADS`, falling back to `FLM_PREFILL_THREADS`, capped to `[1, 8]`
+/// (and `omp_get_max_threads()` when OpenMP is enabled) so power modes (`powersaver`/`balanced`)
+/// keep host CPU fan-out bounded without altering accuracy.
+FLM_AIE2_GEMM_HIDDEN inline int gemm_host_threads() noexcept {
+#if defined(_OPENMP)
+    int limit = std::max(1, std::min(omp_get_max_threads(), 8));
+#else
+    int limit = 1;
+#endif
+    const char* env = std::getenv("FLM_AIE2_GEMM_THREADS");
+    if (!env || env[0] == '\0') {
+        env = std::getenv("FLM_PREFILL_THREADS");
+    }
+    if (env && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v > 0) {
+            limit = std::max(1, std::min(v, limit));
+        }
+    }
+    return limit;
+}
+
 /// \brief Multi-overlay asynchronous 16-core AIE2 BF16->FP32 GEMM executor.
 class GemmEngine {
 public:
@@ -839,7 +862,7 @@ public:
         for (const auto& [projection, offset] : legacy_outputs) {
             const int N = projection->columns;
 #if defined(_OPENMP)
-            const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+            const int nthr = gemm_host_threads();
             #pragma omp parallel for if(static_cast<size_t>(M) * static_cast<size_t>(N) >= 65536) num_threads(nthr) schedule(static)
 #endif
             for (int r = 0; r < M; ++r) {
@@ -906,7 +929,7 @@ public:
                 const bool contiguous = (dst_stride == k_valid && ldb == k_valid && k0 == 0);
 #if defined(_OPENMP)
                 if (total_elems >= 131072u && n_valid >= 16) {
-                    const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, n_valid}));
+                    const int nthr = std::max(1, std::min(gemm_host_threads(), n_valid));
                     const bool nt = (total_elems >= 262144u);
                     #pragma omp parallel num_threads(nthr)
                     {
@@ -1139,7 +1162,7 @@ private:
         if (bytes == 0) return;
 #if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
         if (bytes >= 262144u) {
-            const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+            const int nthr = gemm_host_threads();
             const size_t chunk = (((bytes + static_cast<size_t>(nthr) - 1u) / static_cast<size_t>(nthr)) + 63u) & ~size_t{63};
             std::exception_ptr sync_err;
             std::mutex err_mtx;
@@ -1184,7 +1207,8 @@ private:
         if (group > 0 && job.n_valid % group == 0 && row_bytes % 64 == 0) {
             const int groups = job.n_valid / group;
             const int requested = tile.projection->weight_threads;
-            const int workers = std::min({requested > 0 ? requested : omp_get_max_threads(), 8, groups});
+            const int max_thr = gemm_host_threads();
+            const int workers = std::max(1, std::min({requested > 0 ? requested : max_thr, max_thr, groups}));
             std::exception_ptr error;
             std::mutex error_mutex;
             #pragma omp parallel num_threads(workers)
@@ -1247,7 +1271,7 @@ private:
             const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
 #if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
             if (valid_a_bytes >= 262144u && job.m_valid >= 16 && (a_row_bytes & 63u) == 0u) {
-                const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, job.m_valid}));
+                const int nthr = std::max(1, std::min(gemm_host_threads(), job.m_valid));
                 const bool contiguous = (job.k_valid == job.k_len && ldx == job.k_len && job.k0 == 0);
                 std::exception_ptr sync_err;
                 std::mutex err_mtx;
@@ -1426,7 +1450,7 @@ private:
             // 64-byte-aligned ranges. Fusing per-thread c_bo FROM_DEVICE cache invalidation with
             // the epilogue eliminates single-threaded CLFLUSH stalls and keeps each slice L2-local.
             if (valid_c_bytes >= 262144u && job.m_valid >= 16 && (c_row_bytes & 63u) == 0u) {
-                const int nthr = std::max(1, std::min({omp_get_max_threads(), 8, job.m_valid}));
+                const int nthr = std::max(1, std::min(gemm_host_threads(), job.m_valid));
                 std::exception_ptr sync_err;
                 std::mutex err_mtx;
                 #pragma omp parallel num_threads(nthr)
@@ -1488,7 +1512,7 @@ private:
 
             if (role == KTileRole::Direct) {
 #if defined(_OPENMP)
-                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                const int nthr = gemm_host_threads();
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {
@@ -1499,7 +1523,7 @@ private:
             } else if (role == KTileRole::First) {
                 const size_t row_bytes = static_cast<size_t>(job.n_valid) * sizeof(float);
 #if defined(_OPENMP)
-                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                const int nthr = gemm_host_threads();
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {
@@ -1509,7 +1533,7 @@ private:
                 }
             } else if (role == KTileRole::Last) {
 #if defined(_OPENMP)
-                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                const int nthr = gemm_host_threads();
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {
@@ -1521,7 +1545,7 @@ private:
                 }
             } else {
 #if defined(_OPENMP)
-                const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
+                const int nthr = gemm_host_threads();
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {

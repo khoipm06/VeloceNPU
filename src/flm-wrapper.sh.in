@@ -63,5 +63,10 @@ if [ "$FLM_RUNTIME" = "xrt" ]; then
     export LD_LIBRARY_PATH="$MULTIARCH_DIR:$LD_LIBRARY_PATH"
 fi
 
+# Prevent libgomp worker threads from busy-spinning while the NPU executes.
+if [ -z "${GOMP_SPINCOUNT+x}" ] && [ -z "${OMP_WAIT_POLICY+x}" ]; then
+    export GOMP_SPINCOUNT=0
+fi
+
 # Execute the real binary, forwarding all arguments.
 exec "$SCRIPT_DIR/flm-real" "$@"
