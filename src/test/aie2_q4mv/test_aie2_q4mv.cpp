@@ -3,6 +3,7 @@
 
 #include "modules/aie2_q4mv.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -295,11 +296,71 @@ double cosine_sim(const float* a, const float* b, int n) {
     return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-18);
 }
 
+void test_shared_x(Q4MatvecEngine& eng) {
+    constexpr int K = 256;
+    constexpr int short_n = 448;
+    constexpr int long_n = 896;
+    const uint64_t second_offset = q4mv_weight_bytes(long_n, K);
+    const uint64_t third_offset = second_offset + q4mv_weight_bytes(long_n, K);
+    auto bo = eng.alloc_weight_bo(third_offset + q4mv_weight_bytes(short_n, K));
+    EXPECT_TRUE(bo.valid(), "shared X weight BO");
+    if (!bo.valid()) return;
+
+    std::mt19937 rng(8274);
+    std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
+    std::vector<float> weights(long_n * K), dequantized;
+    const auto pack = [&](int rows, uint64_t offset, bool is_signed) {
+        for (auto& w : weights) w = sample(rng);
+        pack_q4nx_vblocks2_ref(weights, rows, K, is_signed, bo.ptr + offset, dequantized);
+    };
+    pack(long_n, 0, true);
+    pack(long_n, second_offset, true);
+    pack(short_n, third_offset, false);
+    bo.sync_to_device();
+
+    std::array<uint16_t, K> x;
+    for (auto& v : x) v = float_to_bf16_rne_scalar(sample(rng));
+    std::array<float, long_n> y{}, up{}, gate{};
+    std::array<float, short_n> key{}, signed_short{};
+    EXPECT_TRUE(eng.matvec_f32(bo, 0, long_n, K, true, x.data(), up.data()), "standalone up");
+    EXPECT_TRUE(eng.matvec_f32(bo, second_offset, long_n, K, true, x.data(), gate.data()), "standalone gate");
+    EXPECT_TRUE(eng.matvec_f32(bo, third_offset, short_n, K, false, x.data(), key.data()), "standalone affine");
+    EXPECT_TRUE(eng.matvec_f32(bo, 0, short_n, K, true, x.data(), signed_short.data()), "standalone short signed");
+
+    eng.reset_stats();
+    const auto compare = [&](uint64_t offset, int rows, bool is_signed, const float* expected) {
+        Q4MatvecEngine::AsyncOp op;
+        const bool ok = eng.start_async(op, bo, offset, rows, K, is_signed, x.data()) &&
+                        eng.finish_async(op, y.data());
+        EXPECT_TRUE(ok, "shared X async dispatch");
+        EXPECT_TRUE(std::memcmp(expected, y.data(), rows * sizeof(float)) == 0, "shared X bit parity");
+        std::printf("[aie2_q4mv] shared X %dx%d signed=%d: cos=%.8f\n",
+                    rows, K, is_signed, cosine_sim(y.data(), expected, rows));
+    };
+    {
+        auto shared = eng.share_input_x(x.data(), K);
+        compare(0, long_n, true, up.data());
+        compare(second_offset, long_n, true, gate.data());
+        compare(0, short_n, true, signed_short.data());
+        compare(third_offset, short_n, false, key.data());
+        const auto stats = eng.stats();
+        EXPECT_TRUE(stats.x_uploads == 1 && stats.x_header_uploads == 2, "one payload and two header uploads");
+    }
+
+    for (auto& v : x) v ^= 0x8000u;
+    EXPECT_TRUE(eng.matvec_f32(bo, 0, long_n, K, true, x.data(), y.data()), "dispatch after guard exit");
+    EXPECT_TRUE(eng.stats().x_uploads == 2, "guard exit invalidates payload at the same address");
+    EXPECT_TRUE(cosine_sim(y.data(), up.data(), long_n) <= -0.999999, "updated X reaches silicon");
+}
+
 void test_live_silicon() {
     xrt::device dev(0);
     Q4MatvecEngine eng;
     EXPECT_TRUE(eng.init(&dev, FLM_TEST_XCLBINS_AIE2_DIR, true), "Q4MatvecEngine::init failed");
     EXPECT_TRUE(eng.ready(), "Q4MatvecEngine not ready after init");
+
+    test_shared_x(eng);
+    eng.reset_stats();
 
     std::mt19937 rng(20260412);
     std::normal_distribution<float> nd(0.0f, 0.25f);
@@ -659,6 +720,16 @@ void test_cpu_only_stubs() {
 } // namespace
 
 int main() {
+    HybridSplitTuner fast, slow;
+    for (int i = 0; i < 500; ++i) {
+        fast.observe(1.0, 0.0);
+        slow.observe(1.0, 0.5);
+    }
+    EXPECT_TRUE(fast.ratio() == 0.70, "raise NPU split when CPU dominates");
+    EXPECT_TRUE(slow.ratio() == 0.20, "lower NPU split when device wait dominates");
+    for (int i = 0; i < 500; ++i) fast.observe(1.0, 0.5);
+    EXPECT_TRUE(fast.ratio() == 0.20, "adapt to workload changes");
+
     test_shipped_overlay_and_patch_table();
     test_shape_and_chunk_planners();
     test_pack_x_header_and_hybrid_planner();

@@ -25,6 +25,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -91,18 +92,15 @@ struct TileJob {
 struct GemmStats {
     uint64_t calls = 0;
     uint64_t dispatches = 0;
+    uint64_t overlay_batches = 0;
+    uint64_t a_uploads = 0;
     double total_flops = 0.0;
     double total_ms = 0.0;
     double wait_ms = 0.0;
     double prep_ms = 0.0;
 
     void reset() {
-        calls = 0;
-        dispatches = 0;
-        total_flops = 0.0;
-        total_ms = 0.0;
-        wait_ms = 0.0;
-        prep_ms = 0.0;
+        *this = {};
     }
 };
 
@@ -583,6 +581,13 @@ public:
     GemmEngine(const GemmEngine&) = delete;
     GemmEngine& operator=(const GemmEngine&) = delete;
 
+    struct Projection {
+        int columns;
+        uint16_t* output;
+        int stride;
+        TileBFillerStrided fill_weights;
+    };
+
     /// \brief RAII scope allowing consecutive GEMM calls on the same immutable input activation
     /// matrix `X[M, K]` (row stride `ldx`) — e.g. `ffn_up`/`ffn_gate` or `q_proj`/`k_proj`/`v_proj` —
     /// to reuse already-copied & cache-flushed `A` BO slots across calls without redundant memcpy/CLFLUSH.
@@ -767,73 +772,81 @@ public:
                          uint16_t* Y,
                          int ldy,
                          const TileBFillerStrided& fill_b) {
+        const Projection projection{N, Y, ldy, fill_b};
+        return gemm_bf16_tiled_batch(M, K, X, ldx, std::span(&projection, 1));
+    }
+
+    /// Execute the projections for one immutable X in one pipeline per overlay.
+    /// Output matrices must be disjoint from X and from each other.
+    bool gemm_bf16_tiled_batch(int M, int K, const uint16_t* X, int ldx,
+                               std::span<const Projection> projections) {
         std::lock_guard<std::mutex> lock(mtx_);
-        if (!supports_dims_unlocked(M, K, N) || ldx < K || ldy < N || !X || !Y || !fill_b) {
-            return false;
-        }
+        if (!X || ldx < K || projections.empty()) return false;
         const auto t_start = std::chrono::steady_clock::now();
-        const std::vector<TileJob> jobs = plan_gemm_tiles(M, K, N, shapes_);
-        if (jobs.empty()) {
-            return false;
+        std::vector<ScheduledTile> schedule;
+        std::vector<std::pair<const Projection*, size_t>> legacy_outputs;
+        size_t total_accum = 0;
+        double flops = 0;
+        for (const auto& projection : projections) {
+            const int N = projection.columns;
+            if (!supports_dims_unlocked(M, K, N) || projection.stride < N ||
+                !projection.output || !projection.fill_weights) return false;
+            const auto jobs = plan_gemm_tiles(M, K, N, shapes_);
+            if (jobs.empty()) return false;
+            std::vector<KTileRole> roles;
+            const bool fused_k_ok = plan_k_tile_roles(jobs, K, roles);
+            const size_t accum_offset = total_accum;
+            if (std::any_of(roles.begin(), roles.end(), [](KTileRole role) { return role != KTileRole::Direct; })) {
+                const size_t elements = static_cast<size_t>(M) * N;
+                if (elements > accum_buf_.max_size() - total_accum) return false;
+                total_accum += elements;
+            }
+            if (!fused_k_ok) legacy_outputs.emplace_back(&projection, accum_offset);
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                schedule.push_back({jobs[j], roles[j], &projection, accum_offset});
+            }
+            flops += 2.0 * M * K * N;
+        }
+        if (projections.size() > 1) {
+            std::stable_sort(schedule.begin(), schedule.end(), [](const auto& a, const auto& b) {
+                return a.job.overlay_idx < b.job.overlay_idx;
+            });
+        }
+        if (accum_buf_.size() < total_accum) accum_buf_.resize(total_accum);
+        for (const auto& [projection, offset] : legacy_outputs) {
+            std::fill_n(accum_buf_.data() + offset, static_cast<size_t>(M) * projection->columns, 0.0f);
         }
 
-        std::vector<KTileRole> k_roles;
-        const bool fused_k_ok = plan_k_tile_roles(jobs, K, k_roles);
-        bool needs_accum_buf = false;
-        for (KTileRole r : k_roles) {
-            if (r != KTileRole::Direct) {
-                needs_accum_buf = true;
-                break;
-            }
-        }
-        const bool legacy_k_accum = !fused_k_ok;
-
-        if (needs_accum_buf) {
-            const size_t total_out = static_cast<size_t>(M) * static_cast<size_t>(N);
-            if (accum_buf_.size() < total_out) {
-                accum_buf_.resize(total_out);
-            }
-            if (legacy_k_accum) {
-                std::memset(accum_buf_.data(), 0, total_out * sizeof(float));
-            }
-        }
-
-        const bool reuse_a = shared_a_active_ &&
-                             shared_a_owner_ == std::this_thread::get_id() &&
+        const bool reuse_a = shared_a_active_ && shared_a_owner_ == std::this_thread::get_id() &&
                              X == shared_a_x_ && M <= shared_a_M_ &&
                              K == shared_a_K_ && ldx == shared_a_ldx_;
-
-        // Execute contiguous runs of jobs that share the same overlay with double-buffered overlap.
         size_t i = 0;
-        while (i < jobs.size()) {
-            const int oi = jobs[i].overlay_idx;
+        while (i < schedule.size()) {
+            const int oi = schedule[i].job.overlay_idx;
             size_t j = i + 1;
-            while (j < jobs.size() && jobs[j].overlay_idx == oi) {
-                ++j;
-            }
-            if (!run_overlay_batch(*overlays_[oi], jobs, k_roles, i, j, X, ldx, Y, ldy, N, reuse_a, fill_b)) {
-                if (!reuse_a) overlays_[oi]->a_cache.reset();
+            while (j < schedule.size() && schedule[j].job.overlay_idx == oi) ++j;
+            if (!run_overlay_batch(*overlays_[oi], std::span(schedule).subspan(i, j - i), X, ldx, reuse_a)) {
                 return false;
             }
-            if (!reuse_a) overlays_[oi]->a_cache.reset();
             i = j;
         }
 
-        if (legacy_k_accum) {
+        for (const auto& [projection, offset] : legacy_outputs) {
+            const int N = projection->columns;
 #if defined(_OPENMP)
             const int nthr = std::max(1, std::min(omp_get_max_threads(), 8));
             #pragma omp parallel for if(static_cast<size_t>(M) * static_cast<size_t>(N) >= 65536) num_threads(nthr) schedule(static)
 #endif
             for (int r = 0; r < M; ++r) {
-                convert_fp32_to_bf16_row(Y + static_cast<size_t>(r) * ldy,
-                                         accum_buf_.data() + static_cast<size_t>(r) * N, N);
+                convert_fp32_to_bf16_row(projection->output + static_cast<size_t>(r) * projection->stride,
+                                         accum_buf_.data() + offset + static_cast<size_t>(r) * N, N);
             }
         }
 
         const auto t_end = std::chrono::steady_clock::now();
         stats_.calls += 1;
-        stats_.dispatches += jobs.size();
-        stats_.total_flops += 2.0 * static_cast<double>(M) * static_cast<double>(K) * static_cast<double>(N);
+        stats_.dispatches += schedule.size();
+        stats_.total_flops += flops;
         stats_.total_ms += std::chrono::duration<double, std::milli>(t_end - t_start).count();
         return true;
     }
@@ -959,7 +972,15 @@ private:
         }
     };
 
+    struct ScheduledTile {
+        TileJob job;
+        KTileRole role;
+        const Projection* projection;
+        size_t accum_offset;
+    };
+
     struct BCache {
+        const Projection* projection[2]{};
         int b_k0[2] = {-1, -1};
         int b_kv[2] = {-1, -1};
         int b_n0[2] = {-1, -1};
@@ -1142,14 +1163,14 @@ private:
 
     std::pair<int, int> prepare_slot(OverlayRuntime& rt,
                                      int slot,
-                                     const TileJob& job,
+                                     const ScheduledTile& tile,
                                      ACache& a_cache,
                                      BCache& b_cache,
                                      int in_flight_a,
                                      int in_flight_b,
                                      const uint16_t* X,
-                                     int ldx,
-                                     const TileBFillerStrided& fill_b) {
+                                     int ldx) {
+        const auto& job = tile.job;
         const auto t0 = std::chrono::steady_clock::now();
 
         const int a_slots = rt.a_pool_slots;
@@ -1167,6 +1188,7 @@ private:
                 target_a = (target_a + 1) % a_slots;
             }
             a_cache.a_next_evict = (target_a + 1) % a_slots;
+            a_cache.a_m0[target_a] = -1;
             uint16_t* a_dst = rt.a_map[target_a];
             const size_t valid_a_bytes =
                 static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
@@ -1237,6 +1259,7 @@ private:
                 // Rows [m_valid, rt.shape.M) only affect output rows >= m_valid, which are never synced or read.
                 rt.a_bo[target_a].sync(XCL_BO_SYNC_BO_TO_DEVICE, valid_a_bytes, 0);
             }
+            ++stats_.a_uploads;
             a_cache.a_m0[target_a] = job.m0;
             a_cache.a_mv[target_a] = job.m_valid;
             a_cache.a_k0[target_a] = job.k0;
@@ -1249,7 +1272,7 @@ private:
 
         int target_b = -1;
         for (int bs = 0; bs < 2; ++bs) {
-            if (b_cache.b_k0[bs] == job.k0 && b_cache.b_kv[bs] == job.k_valid &&
+            if (b_cache.projection[bs] == tile.projection && b_cache.b_k0[bs] == job.k0 && b_cache.b_kv[bs] == job.k_valid &&
                 b_cache.b_n0[bs] == job.n0 && b_cache.b_nv[bs] == job.n_valid) {
                 target_b = bs;
                 break;
@@ -1258,7 +1281,7 @@ private:
         if (target_b < 0) {
             target_b = (in_flight_b == 0) ? 1 : 0;
             uint16_t* b_dst = rt.b_map[target_b];
-            fill_b(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
+            tile.projection->fill_weights(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
             if (job.k_valid < job.k_len) {
                 const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
                 for (int r = 0; r < job.n_valid; ++r) {
@@ -1269,6 +1292,7 @@ private:
             const size_t valid_b_bytes =
                 static_cast<size_t>(job.n_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
             sync_bo_parallel(rt.b_bo[target_b], XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes);
+            b_cache.projection[target_b] = tile.projection;
             b_cache.b_k0[target_b] = job.k0;
             b_cache.b_kv[target_b] = job.k_valid;
             b_cache.b_n0[target_b] = job.n0;
@@ -1285,20 +1309,13 @@ private:
     }
 
     bool run_overlay_batch(OverlayRuntime& rt,
-                           const std::vector<TileJob>& jobs,
-                           const std::vector<KTileRole>& k_roles,
-                           size_t begin,
-                           size_t end,
+                           std::span<const ScheduledTile> tiles,
                            const uint16_t* X,
                            int ldx,
-                           uint16_t* Y,
-                           int ldy,
-                           int N_total,
-                           bool reuse_a,
-                           const TileBFillerStrided& fill_b) {
-        if (!reuse_a) {
-            rt.a_cache.reset();
-        }
+                           bool reuse_a) {
+        ACache local_a;
+        if (!reuse_a) rt.a_cache.reset();
+        auto& a_cache = reuse_a ? rt.a_cache : local_a;
         BCache b_cache;
 
         struct InFlightRunGuard {
@@ -1315,19 +1332,20 @@ private:
             }
         } in_flight;
 
-        auto [cur_a, cur_b] = prepare_slot(rt, 0, jobs[begin], rt.a_cache, b_cache, -1, -1, X, ldx, fill_b);
+        auto [cur_a, cur_b] = prepare_slot(rt, 0, tiles.front(), a_cache, b_cache, -1, -1, X, ldx);
         rt.run[0].start();
+        ++stats_.overlay_batches;
         in_flight.arm(&rt.run[0]);
 
-        for (size_t idx = begin; idx < end; ++idx) {
-            const int cur = static_cast<int>((idx - begin) & 1u);
+        for (size_t idx = 0; idx < tiles.size(); ++idx) {
+            const int cur = static_cast<int>(idx & 1u);
             const int nxt = cur ^ 1;
-            const bool has_next = (idx + 1 < end);
+            const bool has_next = (idx + 1 < tiles.size());
 
             int next_a = -1;
             int next_b = -1;
             if (has_next) {
-                const auto next_ab = prepare_slot(rt, nxt, jobs[idx + 1], rt.a_cache, b_cache, cur_a, cur_b, X, ldx, fill_b);
+                const auto next_ab = prepare_slot(rt, nxt, tiles[idx + 1], a_cache, b_cache, cur_a, cur_b, X, ldx);
                 next_a = next_ab.first;
                 next_b = next_ab.second;
             }
@@ -1351,11 +1369,17 @@ private:
                 cur_b = next_b;
             }
 
-            const TileJob& job = jobs[idx];
+            const auto& tile = tiles[idx];
+            const auto& job = tile.job;
+            const auto& projection = *tile.projection;
+            uint16_t* Y = projection.output;
+            const int ldy = projection.stride;
+            const int N_total = projection.columns;
+            float* accum = tile.role == KTileRole::Direct ? nullptr : accum_buf_.data() + tile.accum_offset;
             const size_t valid_c_bytes =
                 static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_len) * sizeof(float);
             const float* c_src = rt.c_map[cur];
-            const KTileRole role = k_roles[idx];
+            const KTileRole role = tile.role;
             const size_t c_row_bytes = static_cast<size_t>(job.n_len) * sizeof(float);
 
 #if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
@@ -1393,7 +1417,7 @@ private:
                             } else if (role == KTileRole::First) {
                                 const size_t row_bytes = static_cast<size_t>(job.n_valid) * sizeof(float);
                                 for (int r = r0; r < r1; ++r) {
-                                    std::memcpy(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                    std::memcpy(accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                                 c_src + static_cast<size_t>(r) * job.n_len,
                                                 row_bytes);
                                 }
@@ -1401,13 +1425,13 @@ private:
                                 for (int r = r0; r < r1; ++r) {
                                     accum_and_convert_fp32_to_bf16_row(
                                         Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
-                                        accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                        accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                         c_src + static_cast<size_t>(r) * job.n_len,
                                         job.n_valid);
                                 }
                             } else {
                                 for (int r = r0; r < r1; ++r) {
-                                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                                    accum_fp32_row(accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                                    c_src + static_cast<size_t>(r) * job.n_len,
                                                    job.n_valid);
                                 }
@@ -1440,7 +1464,7 @@ private:
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {
-                    std::memcpy(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                    std::memcpy(accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                 c_src + static_cast<size_t>(r) * job.n_len,
                                 row_bytes);
                 }
@@ -1452,7 +1476,7 @@ private:
                 for (int r = 0; r < job.m_valid; ++r) {
                     accum_and_convert_fp32_to_bf16_row(
                         Y + static_cast<size_t>(job.m0 + r) * ldy + job.n0,
-                        accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                        accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                         c_src + static_cast<size_t>(r) * job.n_len,
                         job.n_valid);
                 }
@@ -1462,7 +1486,7 @@ private:
                 #pragma omp parallel for if(static_cast<size_t>(job.m_valid) * static_cast<size_t>(job.n_valid) >= 131072) num_threads(nthr) schedule(static)
 #endif
                 for (int r = 0; r < job.m_valid; ++r) {
-                    accum_fp32_row(accum_buf_.data() + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
+                    accum_fp32_row(accum + static_cast<size_t>(job.m0 + r) * N_total + job.n0,
                                    c_src + static_cast<size_t>(r) * job.n_len,
                                    job.n_valid);
                 }
@@ -1485,6 +1509,10 @@ private:
 
     template <typename DeviceT>
     bool init(DeviceT*, const std::string&, bool = false, int = 0, int = 0, int = 0, bool = false) {
+        return false;
+    }
+
+    bool gemm_bf16_tiled_batch(int, int, const uint16_t*, int, std::span<const Projection>) {
         return false;
     }
 

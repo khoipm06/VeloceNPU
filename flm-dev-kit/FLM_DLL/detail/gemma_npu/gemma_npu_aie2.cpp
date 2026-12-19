@@ -785,11 +785,10 @@ buffer<bf16> gemma_npu::Impl::_aie2_run(const int* ids,
         }
 
         {
-            auto shared_a = (n > 1) ? s.runner->share_input_a(sc.h_pad.data(), n, pd, pd)
-                                    : flm::aie2::GemmEngine::SharedAGuard{};
-            s.runner->linear_bo(sc.q.data(), dq, lv.q_proj, pbo, off.q_off, sc.h_pad.data(), pd, n, "q_proj");
-            s.runner->linear_bo(sc.k.data(), dk, lv.k_proj, pbo, off.k_off, sc.h_pad.data(), pd, n, "k_proj");
-            s.runner->linear_bo(sc.v.data(), dk, lv.v_proj, pbo, off.v_off, sc.h_pad.data(), pd, n, "v_proj");
+            s.runner->linear_batch_bo(sc.h_pad.data(), pd, n, pbo, {
+                {sc.q.data(), dq, lv.q_proj, off.q_off, "q_proj"},
+                {sc.k.data(), dk, lv.k_proj, off.k_off, "k_proj"},
+                {sc.v.data(), dk, lv.v_proj, off.v_off, "v_proj"}});
         }
 
         const float* const rope_cos_ptr = sliding ? rope_cos_loc_ptr : rope_cos_glob_ptr;

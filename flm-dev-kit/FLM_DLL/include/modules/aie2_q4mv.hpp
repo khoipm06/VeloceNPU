@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -79,22 +80,15 @@ struct Q4MvStats {
     uint64_t dispatches = 0;
     uint64_t total_bytes = 0;
     uint64_t sync_bytes = 0;
+    uint64_t x_uploads = 0;
+    uint64_t x_header_uploads = 0;
     double total_ms = 0.0;       ///< sync wall time + async host overhead (submit + wait + copy), excluding caller CPU work
     double sync_ms = 0.0;        ///< wall time across synchronous NPU-only calls
     double async_wall_ms = 0.0;  ///< start->finish wall time across async calls (includes caller concurrent CPU work)
     double wait_ms = 0.0;        ///< time spent blocked in run.wait()
 
     void reset() {
-        calls = 0;
-        sync_calls = 0;
-        async_calls = 0;
-        dispatches = 0;
-        total_bytes = 0;
-        sync_bytes = 0;
-        total_ms = 0.0;
-        sync_ms = 0.0;
-        async_wall_ms = 0.0;
-        wait_ms = 0.0;
+        *this = {};
     }
 };
 
@@ -258,8 +252,35 @@ inline bool patch_q4mv_insts(const std::vector<uint32_t>& tpl_words,
     return true;
 }
 
-/// \brief Pack activation `x_bf16[K]`, optional Q4_1 FP32 `x_gsum[K/32]`, and runtime dispatch header
-/// into the `kQ4MvXWords`-word `X` buffer consumed by `q4nx_matvec_4col`.
+inline void pack_q4mv_x_sums(int32_t* x_words_out, const uint16_t* x_bf16, int K) noexcept {
+    float* gsum_out = reinterpret_cast<float*>(x_words_out + kQ4MvXGsumWordOff);
+    const int n_groups = K / kQ4MvGroupCols;
+    for (int g = 0; g < n_groups; ++g) {
+        const uint16_t* xg = x_bf16 + g * kQ4MvGroupCols;
+#if defined(__AVX512F__)
+        __m512 lo = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg))), 16));
+        __m512 hi = _mm512_castsi512_ps(_mm512_slli_epi32(
+            _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + 16))), 16));
+        gsum_out[g] = _mm512_reduce_add_ps(_mm512_add_ps(lo, hi));
+#else
+        float sum = 0.0f;
+        for (int j = 0; j < kQ4MvGroupCols; ++j) {
+            sum += bf16_to_float_scalar(xg[j]);
+        }
+        gsum_out[g] = sum;
+#endif
+    }
+}
+
+inline void update_q4mv_x_stream_groups(int32_t* x_words_out, int N) noexcept {
+    const auto grps = q4mv_stream_groups(N);
+    for (int s = 0; s < kQ4MvStreams; ++s) {
+        x_words_out[kQ4MvHdrWordOff + 2 + s] = grps[s];
+    }
+}
+
+/// Pack the activation, Q4_1 group sums and dynamic dispatch header.
 inline bool pack_q4mv_x_header(int32_t* x_words_out,
                                const uint16_t* x_bf16,
                                int N,
@@ -269,43 +290,13 @@ inline bool pack_q4mv_x_header(int32_t* x_words_out,
         return false;
     }
     std::memcpy(x_words_out, x_bf16, static_cast<size_t>(K) * sizeof(uint16_t));
-
     if (!is_signed) {
-        float* gsum_out = reinterpret_cast<float*>(x_words_out + kQ4MvXGsumWordOff);
-        const int n_groups = K / kQ4MvGroupCols;
-        for (int g = 0; g < n_groups; ++g) {
-            const uint16_t* xg = x_bf16 + g * kQ4MvGroupCols;
-#if defined(__AVX512F__)
-            __m512 lo = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg))), 16));
-            __m512 hi = _mm512_castsi512_ps(_mm512_slli_epi32(
-                _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + 16))), 16));
-            gsum_out[g] = _mm512_reduce_add_ps(_mm512_add_ps(lo, hi));
-#else
-            float sum = 0.0f;
-            for (int j = 0; j < kQ4MvGroupCols; ++j) {
-                sum += bf16_to_float_scalar(xg[j]);
-            }
-            gsum_out[g] = sum;
-#endif
-        }
+        pack_q4mv_x_sums(x_words_out, x_bf16, K);
     }
-
     x_words_out[kQ4MvHdrWordOff] = K / kQ4MvColUnit;
     x_words_out[kQ4MvHdrWordOff + 1] = is_signed ? 1 : 0;
-    const auto grps = q4mv_stream_groups(N);
-    for (int s = 0; s < kQ4MvStreams; ++s) {
-        x_words_out[kQ4MvHdrWordOff + 2 + s] = grps[s];
-    }
+    update_q4mv_x_stream_groups(x_words_out, N);
     return true;
-}
-
-/// \brief Update only the 7 per-stream group counts inside an already-packed `X` buffer.
-inline void update_q4mv_x_stream_groups(int32_t* x_words_out, int N) noexcept {
-    const auto grps = q4mv_stream_groups(N);
-    for (int s = 0; s < kQ4MvStreams; ++s) {
-        x_words_out[kQ4MvHdrWordOff + 2 + s] = grps[s];
-    }
 }
 
 /// \brief Bitwise IEEE-754 finiteness check immune to `-ffast-math` / `-ffinite-math-only`.
@@ -390,6 +381,28 @@ inline int compute_hybrid_npu_rows(int total_rows,
     const int npu_rows = static_cast<int>(npu_rows_64);
     return (npu_rows >= kQ4MvMinN && (npu_rows % align_i) == 0) ? npu_rows : 0;
 }
+
+/// Balance an overlapped split using the host slice and the residual device wait.
+class HybridSplitTuner {
+public:
+    static constexpr double initial_ratio = 0.42;
+
+    double ratio() const noexcept { return ratio_; }
+
+    void observe(double cpu_ms, double wait_ms) noexcept {
+        if (cpu_ms <= 0.0) return;
+        // A completed run only bounds device time from above. Explore upwards slowly;
+        // time blocked past the CPU slice directly measures an overshoot.
+        // Allow short wait overhead and keep the CPU slice close to the device deadline.
+        const double error = std::clamp((wait_ms - 0.008) / cpu_ms - 0.025, -0.04, 0.20);
+        filtered_error_ += 0.125 * (error - filtered_error_);
+        ratio_ = std::clamp(ratio_ - 0.10 * filtered_error_, 0.20, 0.70);
+    }
+
+private:
+    double ratio_ = initial_ratio;
+    double filtered_error_ = 0.0;
+};
 
 /// \brief Repack one 4736-byte `32x256` Q4_K block (`s8[8][32], m8[8][32], qs[256][16], bf16 S[32], bf16 M[32]`)
 /// into one 5120-byte `32x256` Q4_1 block consumed by `Q4MatvecEngine` (`scales[8][32], mins[8][32], strip0[256][8], strip1[256][8]`).
@@ -589,6 +602,7 @@ public:
 
         bool active() const noexcept { return active_; }
         int rows() const noexcept { return n_rows_; }
+        double wait_ms() const noexcept { return wait_ms_; }
 
     private:
         friend class Q4MatvecEngine;
@@ -606,6 +620,7 @@ public:
             n_rows_ = 0;
             w_bytes_ = 0;
             submit_ms_ = 0.0;
+            wait_ms_ = 0.0;
 #if FLM_AIE2_HAS_XRT
             run_ = nullptr;
 #endif
@@ -619,11 +634,46 @@ public:
         int n_rows_ = 0;
         uint64_t w_bytes_ = 0;
         double submit_ms_ = 0.0;
+        double wait_ms_ = 0.0;
         std::chrono::steady_clock::time_point t_start_{};
 #if FLM_AIE2_HAS_XRT
         xrt::run* run_ = nullptr;
 #endif
     };
+
+    class SharedXGuard {
+    public:
+        SharedXGuard() = default;
+        SharedXGuard(const SharedXGuard&) = delete;
+        SharedXGuard& operator=(const SharedXGuard&) = delete;
+        SharedXGuard(SharedXGuard&& other) noexcept : active_(std::exchange(other.active_, nullptr)) {}
+        ~SharedXGuard() {
+            if (active_) active_->store(false, std::memory_order_release);
+        }
+
+    private:
+        friend class Q4MatvecEngine;
+        explicit SharedXGuard(std::atomic<bool>& active) noexcept : active_(&active) {}
+        std::atomic<bool>* active_ = nullptr;
+    };
+
+    /// Keep X immutable until this scope ends. Reuse is confined to the opening thread.
+    [[nodiscard]] SharedXGuard share_input_x(const uint16_t* x, int K) {
+#if FLM_AIE2_HAS_XRT
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!ready_ || !x || K <= 0 || shared_x_active_.load(std::memory_order_acquire)) return {};
+        shared_x_ = x;
+        shared_x_k_ = K;
+        shared_x_owner_ = std::this_thread::get_id();
+        packed_x_ = {};
+        shared_x_active_.store(true, std::memory_order_release);
+        return SharedXGuard(shared_x_active_);
+#else
+        (void)x;
+        (void)K;
+        return {};
+#endif
+    }
 
     Q4MatvecEngine() = default;
     ~Q4MatvecEngine() = default;
@@ -769,10 +819,10 @@ public:
         if (!instr_bo) {
             return false;
         }
-        if (!pack_q4mv_x_header(x_map_, x_bf16, N, K, is_signed)) {
-            return false;
-        }
-        sync_x_bo_unlocked(K, is_signed, /*header_only=*/false);
+        const bool shared = matches_shared_x_unlocked(x_bf16, K);
+        if (!shared) packed_x_ = {};
+        PackedX local_x;
+        prepare_x_unlocked(shared ? packed_x_ : local_x, x_bf16, N, K, is_signed, shared);
 
         if (instr_bo != last_instr_bo_) {
             run_.set_arg(1, *instr_bo);
@@ -828,6 +878,7 @@ public:
         const auto tw0 = std::chrono::steady_clock::now();
         const ert_cmd_state state = run_ptr->wait();
         const auto tw1 = std::chrono::steady_clock::now();
+        op.wait_ms_ = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
         const bool ok = (state == ERT_CMD_STATE_COMPLETED);
         if (ok) {
@@ -840,7 +891,7 @@ public:
             stats_.async_calls += 1;
             stats_.dispatches += 1;
             stats_.total_bytes += w_bytes;
-            stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            stats_.wait_ms += op.wait_ms_;
             stats_.total_ms += submit_ms + finish_ms;
             stats_.async_wall_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
         }
@@ -876,17 +927,34 @@ public:
     }
 
 private:
-    void sync_x_bo_unlocked(int /*K*/, bool /*is_signed*/, bool header_only) {
-        // Header words [4352..4360] occupy 36 bytes at 64-byte-aligned offset 17408.
-        constexpr size_t kHdrOffBytes = static_cast<size_t>(kQ4MvHdrWordOff) * sizeof(int32_t);
-        constexpr size_t kHdrSyncBytes = 64u;
-        if (header_only) {
-            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, kHdrSyncBytes, kHdrOffBytes);
-            return;
+    bool matches_shared_x_unlocked(const uint16_t* x, int K) const {
+        return shared_x_active_.load(std::memory_order_acquire) &&
+               x == shared_x_ && K == shared_x_k_ && shared_x_owner_ == std::this_thread::get_id();
+    }
+
+    struct PackedX {
+        int rows = 0;
+        bool is_signed = false;
+    };
+
+    void prepare_x_unlocked(PackedX& packed, const uint16_t* x, int N, int K, bool is_signed,
+                            bool shared) {
+        if (packed.rows == 0) {
+            pack_q4mv_x_header(x_map_, x, N, K, is_signed);
+            // A later projection in the scope can switch from symmetric to affine weights.
+            if (is_signed && shared) pack_q4mv_x_sums(x_map_, x, K);
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            ++stats_.x_uploads;
+        } else if (N != packed.rows || is_signed != packed.is_signed) {
+            packed = {};
+            x_map_[kQ4MvHdrWordOff + 1] = is_signed ? 1 : 0;
+            update_q4mv_x_stream_groups(x_map_, N);
+            constexpr size_t header_offset = kQ4MvHdrWordOff * sizeof(int32_t);
+            constexpr size_t header_size = (2 + kQ4MvStreams) * sizeof(int32_t);
+            x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE, header_size, header_offset);
+            ++stats_.x_header_uploads;
         }
-        // Single ioctl sync across the 17.5 KB X+gsum+header buffer eliminates 1-2 extra
-        // amdxdna ioctl round-trips per decode dispatch compared to split range syncs.
-        x_bo_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        packed = {N, is_signed};
     }
 
     bool finish_async_impl(AsyncOp& op, float* y_f32_out, uint16_t* y_bf16_out) {
@@ -909,6 +977,7 @@ private:
         const auto tw0 = std::chrono::steady_clock::now();
         const ert_cmd_state state = run_ptr->wait();
         const auto tw1 = std::chrono::steady_clock::now();
+        op.wait_ms_ = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
 
         const bool ok = (state == ERT_CMD_STATE_COMPLETED);
         if (ok && (y_f32_out || y_bf16_out)) {
@@ -927,7 +996,7 @@ private:
             stats_.async_calls += 1;
             stats_.dispatches += 1;
             stats_.total_bytes += w_bytes;
-            stats_.wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+            stats_.wait_ms += op.wait_ms_;
             stats_.total_ms += submit_ms + finish_ms;
             stats_.async_wall_ms += std::chrono::duration<double, std::milli>(t1 - t_start).count();
         }
@@ -963,7 +1032,10 @@ private:
             run_.set_arg(3, w_bo.bo);
             last_w_bo_id_ = w_bo.bo_id;
         }
-        int prev_rows = -1;
+        const bool shared = matches_shared_x_unlocked(x_bf16, K);
+        if (!shared) packed_x_ = {};
+        PackedX local_x;
+        auto& packed = shared ? packed_x_ : local_x;
 
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
             const int row0 = chunks[ci].first;
@@ -974,17 +1046,7 @@ private:
             if (!instr_bo) {
                 return false;
             }
-            if (ci == 0) {
-                if (!pack_q4mv_x_header(x_map_, x_bf16, rows, K, is_signed)) {
-                    return false;
-                }
-                sync_x_bo_unlocked(K, is_signed, /*header_only=*/false);
-                prev_rows = rows;
-            } else if (rows != prev_rows) {
-                update_q4mv_x_stream_groups(x_map_, rows);
-                sync_x_bo_unlocked(K, is_signed, /*header_only=*/true);
-                prev_rows = rows;
-            }
+            prepare_x_unlocked(packed, x_bf16, rows, K, is_signed, shared);
 
             if (instr_bo != last_instr_bo_) {
                 run_.set_arg(1, *instr_bo);
@@ -1072,6 +1134,7 @@ private:
         device_ = nullptr;
         ninstr_ = 0;
         x_map_ = nullptr;
+        packed_x_ = {};
         y_map_ = nullptr;
         tpl_words_.clear();
         patch_table_ = Q4MvPatchTable{};
@@ -1099,6 +1162,11 @@ private:
     uint64_t next_bo_id_ = 0;
     int32_t* x_map_ = nullptr;
     float* y_map_ = nullptr;
+    std::atomic<bool> shared_x_active_{false};
+    const uint16_t* shared_x_ = nullptr;
+    int shared_x_k_ = 0;
+    std::thread::id shared_x_owner_{};
+    PackedX packed_x_;
     uint32_t ninstr_ = 0;
     std::vector<uint32_t> tpl_words_;
     Q4MvPatchTable patch_table_;

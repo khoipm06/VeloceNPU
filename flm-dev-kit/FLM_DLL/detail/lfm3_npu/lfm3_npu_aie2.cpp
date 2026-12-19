@@ -668,12 +668,15 @@ void lfm3_npu::Impl::aie2_state::attention_block(Impl& self, int layer, const lf
     auto& v = scratch.attn_v;
     auto& g = scratch.attn_g;
     auto& o = scratch.attn_o;
-    {
-        auto shared_a = (self.aie2->runner && n > 1) ? self.aie2->runner->share_input_a(h, n, D, D)
-                                                     : flm::aie2::GemmEngine::SharedAGuard{};
-        linear_proj_bo(self, q.data(), DQ, w.q_proj, pbo, self.desc.q_off(), h, D, n, "q_proj");
-        linear_proj_bo(self, k.data(), DK, w.k_proj, pbo, self.desc.k_off(), h, D, n, "k_proj");
-        linear_proj_bo(self, v.data(), DK, w.v_proj, pbo, self.desc.v_off(), h, D, n, "v_proj");
+    if (self.aie2->runner) {
+        self.aie2->runner->linear_batch_bo(h, D, n, pbo, {
+            {q.data(), DQ, w.q_proj, self.desc.q_off(), "q_proj"},
+            {k.data(), DK, w.k_proj, self.desc.k_off(), "k_proj"},
+            {v.data(), DK, w.v_proj, self.desc.v_off(), "v_proj"}});
+    } else {
+        matmul(q.data(), DQ, w.q_proj, h, D, n);
+        matmul(k.data(), DK, w.k_proj, h, D, n);
+        matmul(v.data(), DK, w.v_proj, h, D, n);
     }
     {
         static const float nqk = std::getenv("LFM3_NOISE_QK") ? static_cast<float>(std::atof(std::getenv("LFM3_NOISE_QK"))) : 0.0f;
@@ -1190,7 +1193,7 @@ buffer<bf16> lfm3_npu::Impl::_aie2_prefill(std::vector<int>& ids, void* payload)
         };
         const flm::lfm3::ShareAFn share_a_fn = [&st](const uint16_t* x, int M, int K, int ldx) -> std::shared_ptr<void> {
             if (!st.runner) return {};
-            return std::make_shared<flm::aie2::GemmEngine::SharedAGuard>(st.runner->share_input_a(x, M, K, ldx));
+            return std::make_shared<flm::q4nx::Aie2LinearRunner::SharedInputGuard>(st.runner->share_input(x, M, K, ldx));
         };
 
         std::vector<uint16_t> img_embeds;

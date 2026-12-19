@@ -22,6 +22,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <initializer_list>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -5939,7 +5941,8 @@ public:
         decode_worst_cosine_ = 1.0;
         decode_verified_count_ = 0;
         decode_min_mb_ = 14.0;
-        decode_npu_ratio_ = 0.42;
+        decode_npu_ratio_.reset();
+        split_tuners_.clear();
 
         engine_name_ = engine_name ? engine_name : "aie2";
         prefill_min_ = std::max(1, default_prefill_min);
@@ -6020,7 +6023,7 @@ public:
             char buf[160];
             std::snprintf(buf, sizeof(buf),
                           "decode: AIE2 4-col 14-core Q4NX %s (min_mb=%.1f, npu_ratio=%.2f)",
-                          mode_str, decode_min_mb_, decode_npu_ratio_);
+                          mode_str, decode_min_mb_, decode_npu_ratio_.value_or(flm::aie2::HybridSplitTuner::initial_ratio));
             header_print("FLM", engine_name_ + " " + std::string(buf));
         } else {
             header_print("FLM", engine_name_ + " "
@@ -6088,11 +6091,14 @@ public:
                     : 0.0;
                 std::fprintf(stderr,
                              "[%s-aie2-decode-profile] q4mv_calls=%llu dispatches=%llu npu_mb=%.1f "
-                             "hybrid_wall_ms=%.1f npu_host_ms=%.1f (wait=%.1f) overlap=%.1f%%\n",
+                             "hybrid_wall_ms=%.1f npu_host_ms=%.1f (wait=%.1f) overlap=%.1f%% "
+                             "x_uploads=%llu x_header_uploads=%llu\n",
                              engine_name,
                              static_cast<unsigned long long>(st.calls),
                              static_cast<unsigned long long>(st.dispatches),
-                             mb, st.async_wall_ms, st.total_ms, st.wait_ms, overlap_pct);
+                             mb, st.async_wall_ms, st.total_ms, st.wait_ms, overlap_pct,
+                             static_cast<unsigned long long>(st.x_uploads),
+                             static_cast<unsigned long long>(st.x_header_uploads));
             } else {
                 const double gbps = st.sync_ms > 0.0
                     ? (static_cast<double>(st.sync_bytes) / (st.sync_ms * 1e-3) / 1e9)
@@ -6132,11 +6138,14 @@ public:
             const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
             std::fprintf(stderr,
                          "[%s-aie2-profile] tokens=%d prefill_ms=%.1f npu_calls=%llu dispatches=%llu "
-                         "npu_ms=%.1f (wait=%.1f prep=%.1f) effective_gflops=%.1f\n",
+                         "npu_ms=%.1f (wait=%.1f prep=%.1f other=%.1f) effective_gflops=%.1f "
+                         "overlay_batches=%llu a_uploads=%llu\n",
                          engine_name, total_tokens, wall_ms,
                          static_cast<unsigned long long>(st.calls),
                          static_cast<unsigned long long>(st.dispatches),
-                         st.total_ms, st.wait_ms, st.prep_ms, gflops);
+                         st.total_ms, st.wait_ms, st.prep_ms, st.total_ms - st.wait_ms - st.prep_ms, gflops,
+                         static_cast<unsigned long long>(st.overlay_batches),
+                         static_cast<unsigned long long>(st.a_uploads));
             emitted = true;
         }
         if (emitted) {
@@ -6161,48 +6170,7 @@ public:
                     dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride);
                 }));
             if (ok) {
-                if (n_npu < n) {
-                    matmul(y + static_cast<size_t>(n_npu) * ldy, ldy, W,
-                           x + static_cast<size_t>(n_npu) * ldx, ldx, n - n_npu);
-                }
-                if (verify_) {
-                    std::vector<uint16_t> ref(static_cast<size_t>(n) * static_cast<size_t>(W.rows));
-                    matmul(ref.data(), W.rows, W, x, ldx, n);
-                    double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
-                    int nf_y = 0, nf_ref = 0, nf_x = 0;
-                    for (int r = 0; r < n; r++) {
-                        for (int c = 0; c < W.cols; c++) {
-                            const uint16_t raw_x = x[static_cast<size_t>(r) * ldx + c];
-                            if ((raw_x & 0x7F80u) == 0x7F80u) ++nf_x;
-                        }
-                        for (int c = 0; c < W.rows; c++) {
-                            const uint16_t raw_y = y[static_cast<size_t>(r) * ldy + c];
-                            const uint16_t raw_r = ref[static_cast<size_t>(r) * W.rows + c];
-                            if ((raw_y & 0x7F80u) == 0x7F80u) ++nf_y;
-                            if ((raw_r & 0x7F80u) == 0x7F80u) ++nf_ref;
-                            const double a = static_cast<double>(bf2f(raw_y));
-                            const double b = static_cast<double>(bf2f(raw_r));
-                            dot += a * b;
-                            na += a * a;
-                            nb += b * b;
-                            max_abs = std::max(max_abs, std::fabs(a - b));
-                        }
-                    }
-                    const double denom = std::sqrt(na) * std::sqrt(nb) + 1e-30;
-                    double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
-                    if (!host_is_finite_f64(cos)) cos = -1.0;
-                    worst_cosine_ = std::min(worst_cosine_, cos);
-                    verified_count_++;
-                    if (!(cos >= 0.9999) || profile_) {
-                        std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f",
-                                     tag, n, W.cols, W.rows, cos, max_abs);
-                        if (nf_x || nf_y || nf_ref || !(cos >= 0.9999)) {
-                            std::fprintf(stderr, " (nf_x=%d nf_y=%d nf_ref=%d dot=%g na=%g nb=%g)",
-                                         nf_x, nf_y, nf_ref, dot, na, nb);
-                        }
-                        std::fprintf(stderr, "\n");
-                    }
-                }
+                finish_prefill(y, ldy, W, x, ldx, n, n_npu, tag);
                 return;
             }
         }
@@ -6222,60 +6190,13 @@ public:
             if (decode_mode_ == DecodeMode::Npu) {
                 ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
             } else if (decode_mode_ == DecodeMode::Hybrid) {
-                const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
-                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup, W.rows);
-                if (npu_rows == W.rows) {
-                    ran_npu = q4mv_->matvec_bf16(bo, w_off, W.rows, W.cols, W.is_signed, x, y);
-                } else if (npu_rows > 0 && npu_rows <= flm::aie2::kQ4MvMaxChunkRows) {
-                    flm::aie2::Q4MatvecEngine::AsyncOp op;
-                    if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
-                        matmul_vec_fused_range(y, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
-                        if (q4mv_->finish_async_bf16(op, y)) {
-                            ran_npu = true;
-                        } else {
-                            // NPU failed mid-op: complete lower rows on CPU cleanly.
-                            matmul_vec_fused_range(y, W, x, 0, npu_rows / QB_ROWS);
-                            return;
-                        }
-                    }
-                } else if (npu_rows > flm::aie2::kQ4MvMaxChunkRows) {
-                    const auto chunks = flm::aie2::plan_q4mv_row_chunks(npu_rows, flm::aie2::kQ4MvMaxChunkRows);
-                    const uint64_t bytes_per_64 = flm::aie2::q4mv_weight_bytes(flm::aie2::kQ4MvRowGroup, W.cols);
-                    const int total_rbs = W.rows / QB_ROWS;
-                    const int host_rb_begin = npu_rows / QB_ROWS;
-                    const int host_rbs_total = total_rbs - host_rb_begin;
-                    int host_rb_cur = host_rb_begin;
-                    bool all_ok = !chunks.empty();
-                    for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                        const int row0 = chunks[ci].first;
-                        const int rows = chunks[ci].second;
-                        const uint64_t chunk_off = w_off + static_cast<uint64_t>(row0 / flm::aie2::kQ4MvRowGroup) * bytes_per_64;
-                        const int host_rb_end = (ci + 1 == chunks.size())
-                            ? total_rbs
-                            : std::min(total_rbs, host_rb_cur + static_cast<int>(
-                                  (static_cast<int64_t>(host_rbs_total) * rows + npu_rows / 2) / npu_rows));
-                        flm::aie2::Q4MatvecEngine::AsyncOp op;
-                        if (!q4mv_->start_async(op, bo, chunk_off, rows, W.cols, W.is_signed, x)) {
-                            matmul_vec_fused_range(y, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
-                            if (host_rb_cur < total_rbs) {
-                                matmul_vec_fused_range(y, W, x, host_rb_cur, total_rbs);
-                            }
-                            return;
-                        }
-                        if (host_rb_cur < host_rb_end) {
-                            matmul_vec_fused_range(y, W, x, host_rb_cur, host_rb_end);
-                            host_rb_cur = host_rb_end;
-                        }
-                        if (!q4mv_->finish_async_bf16(op, y + row0)) {
-                            matmul_vec_fused_range(y, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
-                            if (host_rb_cur < total_rbs) {
-                                matmul_vec_fused_range(y, W, x, host_rb_cur, total_rbs);
-                            }
-                            return;
-                        }
-                    }
-                    ran_npu = all_ok;
-                }
+                ran_npu = run_hybrid_vector(W, bo, w_off, x,
+                    [&](int lo, int hi) { matmul_vec_fused_range(y, W, x, lo, hi); },
+                    [&](flm::aie2::Q4MatvecEngine::AsyncOp& op, int row) {
+                        return q4mv_->finish_async_bf16(op, y + row);
+                    },
+                    [&] { return q4mv_->matvec_bf16(
+                        bo, w_off, W.rows, W.cols, W.is_signed, x, y); });
             }
         }
         if (!ran_npu) {
@@ -6300,59 +6221,13 @@ public:
             if (decode_mode_ == DecodeMode::Npu) {
                 ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
             } else if (decode_mode_ == DecodeMode::Hybrid) {
-                const int npu_rows = flm::aie2::compute_hybrid_npu_rows(
-                    W.rows, W.cols, decode_npu_ratio_, decode_min_mb_, flm::aie2::kQ4MvRowGroup, W.rows);
-                if (npu_rows == W.rows) {
-                    ran_npu = q4mv_->matvec_f32(bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32);
-                } else if (npu_rows > 0 && npu_rows <= flm::aie2::kQ4MvMaxChunkRows) {
-                    flm::aie2::Q4MatvecEngine::AsyncOp op;
-                    if (q4mv_->start_async(op, bo, w_off, npu_rows, W.cols, W.is_signed, x)) {
-                        matmul_vec_fused_f32_range(y_f32, W, x, npu_rows / QB_ROWS, W.rows / QB_ROWS);
-                        if (q4mv_->finish_async(op, y_f32)) {
-                            ran_npu = true;
-                        } else {
-                            matmul_vec_fused_f32_range(y_f32, W, x, 0, npu_rows / QB_ROWS);
-                            return;
-                        }
-                    }
-                } else if (npu_rows > flm::aie2::kQ4MvMaxChunkRows) {
-                    const auto chunks = flm::aie2::plan_q4mv_row_chunks(npu_rows, flm::aie2::kQ4MvMaxChunkRows);
-                    const uint64_t bytes_per_64 = flm::aie2::q4mv_weight_bytes(flm::aie2::kQ4MvRowGroup, W.cols);
-                    const int total_rbs = W.rows / QB_ROWS;
-                    const int host_rb_begin = npu_rows / QB_ROWS;
-                    const int host_rbs_total = total_rbs - host_rb_begin;
-                    int host_rb_cur = host_rb_begin;
-                    bool all_ok = !chunks.empty();
-                    for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                        const int row0 = chunks[ci].first;
-                        const int rows = chunks[ci].second;
-                        const uint64_t chunk_off = w_off + static_cast<uint64_t>(row0 / flm::aie2::kQ4MvRowGroup) * bytes_per_64;
-                        const int host_rb_end = (ci + 1 == chunks.size())
-                            ? total_rbs
-                            : std::min(total_rbs, host_rb_cur + static_cast<int>(
-                                  (static_cast<int64_t>(host_rbs_total) * rows + npu_rows / 2) / npu_rows));
-                        flm::aie2::Q4MatvecEngine::AsyncOp op;
-                        if (!q4mv_->start_async(op, bo, chunk_off, rows, W.cols, W.is_signed, x)) {
-                            matmul_vec_fused_f32_range(y_f32, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
-                            if (host_rb_cur < total_rbs) {
-                                matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, total_rbs);
-                            }
-                            return;
-                        }
-                        if (host_rb_cur < host_rb_end) {
-                            matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, host_rb_end);
-                            host_rb_cur = host_rb_end;
-                        }
-                        if (!q4mv_->finish_async(op, y_f32 + row0)) {
-                            matmul_vec_fused_f32_range(y_f32, W, x, row0 / QB_ROWS, npu_rows / QB_ROWS);
-                            if (host_rb_cur < total_rbs) {
-                                matmul_vec_fused_f32_range(y_f32, W, x, host_rb_cur, total_rbs);
-                            }
-                            return;
-                        }
-                    }
-                    ran_npu = all_ok;
-                }
+                ran_npu = run_hybrid_vector(W, bo, w_off, x,
+                    [&](int lo, int hi) { matmul_vec_fused_f32_range(y_f32, W, x, lo, hi); },
+                    [&](flm::aie2::Q4MatvecEngine::AsyncOp& op, int row) {
+                        return q4mv_->finish_async(op, y_f32 + row);
+                    },
+                    [&] { return q4mv_->matvec_f32(
+                        bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32); });
             }
         }
         if (!ran_npu) {
@@ -6404,6 +6279,56 @@ public:
         linear(y, ldy, W, x, ldx, n, tag, min_tokens_override);
     }
 
+    struct SharedInputGuard {
+        flm::aie2::GemmEngine::SharedAGuard a;
+        flm::aie2::Q4MatvecEngine::SharedXGuard x;
+    };
+
+    [[nodiscard]] SharedInputGuard share_input(const uint16_t* x, int M, int K, int ldx) {
+        return {share_input_a(x, M, K, ldx),
+                M == 1 && q4mv_ ? q4mv_->share_input_x(x, K) : flm::aie2::Q4MatvecEngine::SharedXGuard{}};
+    }
+
+    struct LinearProjection {
+        uint16_t* output;
+        int stride;
+        const qmat& weight;
+        uint64_t weight_offset;
+        const char* tag;
+    };
+
+    void linear_batch_bo(const uint16_t* x, int ldx, int n, const flm::aie2::Q4MvWeightBo& bo,
+                         std::initializer_list<LinearProjection> projections) {
+        if (projections.size() == 0) return;
+        const int K = projections.begin()->weight.cols;
+        if (engine_ && engine_->ready() && n >= prefill_min_) {
+            const int n_npu = choose_npu_prefix_rows(n, prefill_min_, engine_->has_m256(), engine_->has_m128());
+            const auto eligible = [K](const LinearProjection& p) {
+                return p.weight.cols == K && K % QB_COLS == 0 && p.weight.rows % QB_ROWS == 0;
+            };
+            if (n_npu > 0 && std::all_of(projections.begin(), projections.end(), eligible)) {
+                std::vector<flm::aie2::GemmEngine::Projection> batch;
+                batch.reserve(projections.size());
+                for (const auto& p : projections) {
+                    batch.push_back({p.weight.rows, p.output, p.stride,
+                        [&weight = p.weight](uint16_t* dst, int stride, int n0, int k0, int nv, int kv) {
+                            dequant_submatrix_bf16(dst, weight, n0, k0, nv, kv, stride);
+                        }});
+                }
+                if (engine_->gemm_bf16_tiled_batch(n_npu, K, x, ldx, batch)) {
+                    for (const auto& p : projections) {
+                        finish_prefill(p.output, p.stride, p.weight, x, ldx, n, n_npu, p.tag);
+                    }
+                    return;
+                }
+            }
+        }
+        auto shared = share_input(x, n, K, ldx);
+        for (const auto& p : projections) {
+            linear_bo(p.output, p.stride, p.weight, bo, p.weight_offset, x, ldx, n, p.tag);
+        }
+    }
+
     /// \brief Open a shared-A reuse scope on the underlying GemmEngine when active.
     [[nodiscard]] flm::aie2::GemmEngine::SharedAGuard share_input_a(const uint16_t* x, int M, int K, int ldx) {
         return (engine_ && engine_->ready()) ? engine_->share_input_a(x, M, K, ldx)
@@ -6420,9 +6345,8 @@ public:
             matmul_vec_swiglu_fused(out, W_up, W_gate, x);
             return;
         }
-        auto shared_a = use_npu ? engine_->share_input_a(x, n, D, D) : flm::aie2::GemmEngine::SharedAGuard{};
-        linear(up_scratch, I, W_up, x, D, n, "ffn_up");
-        linear(out, I, W_gate, x, D, n, "ffn_gate");
+        linear_batch_bo(x, D, n, {}, {{up_scratch, I, W_up, 0, "ffn_up"},
+                                      {out, I, W_gate, 0, "ffn_gate"}});
         swiglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
     }
 
@@ -6434,9 +6358,8 @@ public:
             matmul_vec_geglu_fused(out, W_up, W_gate, x);
             return;
         }
-        auto shared_a = use_npu ? engine_->share_input_a(x, n, D, D) : flm::aie2::GemmEngine::SharedAGuard{};
-        linear(up_scratch, I, W_up, x, D, n, "ffn_up");
-        linear(out, I, W_gate, x, D, n, "ffn_gate");
+        linear_batch_bo(x, D, n, {}, {{up_scratch, I, W_up, 0, "ffn_up"},
+                                      {out, I, W_gate, 0, "ffn_gate"}});
         geglu_bf16(out, out, up_scratch, static_cast<size_t>(n) * static_cast<size_t>(I));
     }
 
@@ -6521,6 +6444,116 @@ public:
     }
 
 private:
+    void finish_prefill(uint16_t* y, int ldy, const qmat& W, const uint16_t* x, int ldx,
+                        int n, int n_npu, const char* tag) {
+        if (n_npu < n) {
+            matmul(y + static_cast<size_t>(n_npu) * ldy, ldy, W,
+                   x + static_cast<size_t>(n_npu) * ldx, ldx, n - n_npu);
+        }
+        if (verify_) {
+            std::vector<uint16_t> ref(static_cast<size_t>(n) * static_cast<size_t>(W.rows));
+            matmul(ref.data(), W.rows, W, x, ldx, n);
+            double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
+            int nf_y = 0, nf_ref = 0, nf_x = 0;
+            for (int r = 0; r < n; r++) {
+                for (int c = 0; c < W.cols; c++) {
+                    const uint16_t raw_x = x[static_cast<size_t>(r) * ldx + c];
+                    if ((raw_x & 0x7F80u) == 0x7F80u) ++nf_x;
+                }
+                for (int c = 0; c < W.rows; c++) {
+                    const uint16_t raw_y = y[static_cast<size_t>(r) * ldy + c];
+                    const uint16_t raw_r = ref[static_cast<size_t>(r) * W.rows + c];
+                    if ((raw_y & 0x7F80u) == 0x7F80u) ++nf_y;
+                    if ((raw_r & 0x7F80u) == 0x7F80u) ++nf_ref;
+                    const double a = static_cast<double>(bf2f(raw_y));
+                    const double b = static_cast<double>(bf2f(raw_r));
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                    max_abs = std::max(max_abs, std::fabs(a - b));
+                }
+            }
+            const double denom = std::sqrt(na) * std::sqrt(nb) + 1e-30;
+            double cos = (nf_y > 0 || nf_ref > 0) ? -1.0 : (dot / denom);
+            if (!host_is_finite_f64(cos)) cos = -1.0;
+            worst_cosine_ = std::min(worst_cosine_, cos);
+            verified_count_++;
+            if (!(cos >= 0.9999) || profile_) {
+                std::fprintf(stderr, "[aie2-verify] %s %dx%dx%d: cosine=%.8f max_abs=%.6f",
+                             tag, n, W.cols, W.rows, cos, max_abs);
+                if (nf_x || nf_y || nf_ref || !(cos >= 0.9999)) {
+                    std::fprintf(stderr, " (nf_x=%d nf_y=%d nf_ref=%d dot=%g na=%g nb=%g)",
+                                 nf_x, nf_y, nf_ref, dot, na, nb);
+                }
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+
+    flm::aie2::HybridSplitTuner* split_tuner(int N, int K) {
+        if (decode_npu_ratio_) return nullptr;
+        const uint64_t key = (static_cast<uint64_t>(N) << 32) | static_cast<uint32_t>(K);
+        return &split_tuners_[key];
+    }
+
+    int hybrid_rows(int N, int K, int align, int max_rows, flm::aie2::HybridSplitTuner* tuner) const {
+        return flm::aie2::compute_hybrid_npu_rows(
+            N, K, tuner ? tuner->ratio() : *decode_npu_ratio_, decode_min_mb_, align, max_rows);
+    }
+
+    template<typename HostSlice, typename Finish>
+    bool finish_hybrid(flm::aie2::Q4MatvecEngine::AsyncOp& op, flm::aie2::HybridSplitTuner* tuner,
+                       HostSlice&& host_slice, Finish&& finish) {
+        // Before the wait, elapsed time measures CPU work. A blocked wait measures
+        // the portion of device execution extending beyond that slice.
+        const auto start = tuner ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        host_slice();
+        const double cpu_ms = tuner ? std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count() : 0.0;
+        const bool ok = finish();
+        if (ok && tuner) tuner->observe(cpu_ms, op.wait_ms());
+        return ok;
+    }
+
+    template<typename HostSlice, typename Finish, typename RunAll>
+    bool run_hybrid_vector(const qmat& W, const flm::aie2::Q4MvWeightBo& bo, uint64_t offset,
+                           const uint16_t* x, HostSlice&& host_slice, Finish&& finish, RunAll&& run_all) {
+        if (flm::aie2::q4mv_weight_bytes(W.rows, W.cols) < decode_min_mb_ * (1024.0 * 1024.0)) {
+            return false;
+        }
+        const int align = flm::aie2::kQ4MvRowGroup;
+        auto* tuner = split_tuner(W.rows, W.cols);
+        const int npu_rows = hybrid_rows(W.rows, W.cols, align, W.rows, tuner);
+        if (npu_rows == W.rows) return run_all();
+        if (npu_rows == 0) return false;
+
+        const int chunk_limit = flm::aie2::kQ4MvMaxChunkRows;
+        const int total_rbs = W.rows / QB_ROWS;
+        const int host_rbs = (W.rows - npu_rows) / QB_ROWS;
+        const uint64_t bytes_per_group = flm::aie2::q4mv_weight_bytes(align, W.cols);
+        int host_begin = npu_rows / QB_ROWS;
+        const auto run_chunk = [&](int row, int rows) {
+            const uint64_t chunk_offset = offset + static_cast<uint64_t>(row / align) * bytes_per_group;
+            const int host_end = row + rows == npu_rows ? total_rbs
+                : std::min(total_rbs, host_begin + static_cast<int>(
+                      (static_cast<int64_t>(host_rbs) * rows + npu_rows / 2) / npu_rows));
+            flm::aie2::Q4MatvecEngine::AsyncOp op;
+            if (!q4mv_->start_async(op, bo, chunk_offset, rows, W.cols, W.is_signed, x)) return false;
+            const bool ok = finish_hybrid(op, tuner, [&] {
+                if (host_begin < host_end) host_slice(host_begin, host_end);
+            }, [&] { return finish(op, row); });
+            host_begin = host_end;
+            return ok;
+        };
+        if (npu_rows <= chunk_limit) return run_chunk(0, npu_rows);
+        auto shared_x = q4mv_->share_input_x(x, W.cols);
+        const auto chunks = flm::aie2::plan_q4mv_row_chunks(npu_rows, chunk_limit);
+        for (const auto& [row, rows] : chunks) {
+            if (!run_chunk(row, rows)) return false;
+        }
+        return !chunks.empty();
+    }
+
     void linear_gated_bo_impl(uint16_t* out,
                               uint16_t* up_scratch,
                               const qmat& W_up,
@@ -6557,11 +6590,12 @@ private:
             W_up.slice_rb == slice_rows / QB_ROWS && W_gate.slice_rb == slice_rows / QB_ROWS &&
             flm::aie2::q4mv_supports_shape(2 * I, D)) {
             int npu_total_rows = 0;
+            flm::aie2::HybridSplitTuner* tuner = nullptr;
             if (decode_mode_ == DecodeMode::Npu) {
                 npu_total_rows = 2 * I;
             } else if (decode_mode_ == DecodeMode::Hybrid) {
-                npu_total_rows = flm::aie2::compute_hybrid_npu_rows(
-                    2 * I, D, decode_npu_ratio_, decode_min_mb_, pair_rows);
+                tuner = split_tuner(2 * I, D);
+                npu_total_rows = hybrid_rows(2 * I, D, pair_rows, flm::aie2::kQ4MvMaxChunkRows, tuner);
             }
             if (npu_total_rows > 0 && (npu_total_rows % pair_rows) == 0) {
                 const int npu_slices = npu_total_rows / pair_rows;
@@ -6601,10 +6635,11 @@ private:
                 } else {
                     flm::aie2::Q4MatvecEngine::AsyncOp op;
                     if (q4mv_->start_async(op, bo, upgate_off, npu_total_rows, D, W_up.is_signed, x)) {
-                        run_host_range(npu_out_rows / QB_ROWS, I / QB_ROWS);
-                        if (q4mv_->finish_async_view(op, [&](const float* y_map, int /*n_rows*/) {
+                        if (finish_hybrid(op, tuner, [&] {
+                                run_host_range(npu_out_rows / QB_ROWS, I / QB_ROWS);
+                            }, [&] { return q4mv_->finish_async_view(op, [&](const float* y_map, int) {
                                 apply_gated_epilogue(y_map);
-                            })) {
+                            }); })) {
                             ran_npu = true;
                         } else {
                             run_host_range(0, npu_out_rows / QB_ROWS);
@@ -6683,7 +6718,8 @@ private:
     int prefill_min_ = 96;
     DecodeMode decode_mode_ = DecodeMode::Hybrid;
     double decode_min_mb_ = 14.0;
-    double decode_npu_ratio_ = 0.42;
+    std::optional<double> decode_npu_ratio_;
+    std::unordered_map<uint64_t, flm::aie2::HybridSplitTuner> split_tuners_;
     bool verify_ = false;
     bool profile_ = false;
     bool decode_verify_ = false;

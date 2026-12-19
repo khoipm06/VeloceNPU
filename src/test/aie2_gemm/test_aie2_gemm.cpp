@@ -3,6 +3,7 @@
 
 #include "modules/aie2_gemm.hpp"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -442,6 +443,19 @@ void test_resolve_overlay_dir() {
 #endif
 }
 
+void test_unavailable_projection_batch() {
+    GemmEngine eng;
+    const uint16_t x = 0x3F80;
+    std::array<uint16_t, 2> output{0xBEEF, 0xBEEF};
+    bool filled = false;
+    const TileBFillerStrided fill = [&](uint16_t*, int, int, int, int, int) { filled = true; };
+    const std::array<GemmEngine::Projection, 2> batch{{
+        {1, &output[0], 1, fill}, {1, &output[1], 1, fill},
+    }};
+    check_true(!eng.gemm_bf16_tiled_batch(1, 1, &x, 1, batch), "batch rejects unavailable engine");
+    check_true(!filled && output[0] == 0xBEEF && output[1] == 0xBEEF, "unavailable batch preserves outputs");
+}
+
 #if FLM_AIE2_HAS_XRT
 int64_t read_npu_active_ms() {
     std::ifstream f("/sys/class/accel/accel0/device/power/runtime_active_time");
@@ -523,6 +537,69 @@ void verify_silicon_shape(GemmEngine& eng, int M, int K, int N, int extra_ldx = 
     check_true(exact_pct >= 99.0, tag + ": bf16_exact >= 99.0%");
 }
 
+void verify_projection_batch(GemmEngine& eng, int M, int K, const std::array<int, 3>& widths) {
+    const int ldx = K + 5;
+    constexpr uint16_t canary = 0xBEEF;
+    std::mt19937 rng(M + K);
+    std::normal_distribution<float> sample(0.0f, 0.25f);
+    std::vector<uint16_t> x(static_cast<size_t>(M) * ldx, canary);
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < K; ++k) x[static_cast<size_t>(m) * ldx + k] = float_to_bf16_rne_scalar(sample(rng));
+    }
+
+    std::array<std::vector<uint16_t>, 3> weights, single, batched;
+    std::array<GemmEngine::Projection, 3> batch;
+    eng.reset_stats();
+    for (size_t i = 0; i < widths.size(); ++i) {
+        const int N = widths[i];
+        const int stride = N + 7;
+        auto& w = weights[i];
+        w.resize(static_cast<size_t>(N) * K);
+        for (auto& v : w) v = float_to_bf16_rne_scalar(sample(rng));
+        single[i].resize(static_cast<size_t>(M) * stride, canary);
+        batched[i] = single[i];
+        const TileBFillerStrided fill = [&w, K](uint16_t* dst, int ld, int n, int k, int nv, int kv) {
+            for (int r = 0; r < nv; ++r) {
+                std::memcpy(dst + static_cast<size_t>(r) * ld, w.data() + static_cast<size_t>(n + r) * K + k,
+                            static_cast<size_t>(kv) * sizeof(uint16_t));
+            }
+        };
+        batch[i] = {N, batched[i].data(), stride, fill};
+        check_true(eng.gemm_bf16_tiled(M, K, N, x.data(), ldx, single[i].data(), stride, fill),
+                   "standalone projection");
+    }
+    const auto before = eng.stats_snapshot();
+    eng.reset_stats();
+    {
+        auto shared = eng.share_input_a(x.data(), M, K, ldx);
+        check_true(eng.gemm_bf16_tiled_batch(M, K, x.data(), ldx, batch), "multi-projection GEMM");
+    }
+    const auto after = eng.stats_snapshot();
+    check_true(after.calls == 1 && after.dispatches == before.dispatches, "batch preserves tile count");
+    check_true(after.overlay_batches < before.overlay_batches, "shared overlays use one pipeline");
+    check_true(after.a_uploads < before.a_uploads, "batch reuses A uploads");
+
+    for (size_t i = 0; i < widths.size(); ++i) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int m = 0; m < M; ++m) {
+            const size_t row = static_cast<size_t>(m) * batch[i].stride;
+            for (int n = 0; n < widths[i]; ++n) {
+                const double a = bf16_to_float_scalar(single[i][row + n]);
+                const double b = bf16_to_float_scalar(batched[i][row + n]);
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            for (int n = widths[i]; n < batch[i].stride; ++n) {
+                check_true(batched[i][row + n] == canary, "batch preserves output stride padding");
+            }
+        }
+        const double cosine = dot / std::sqrt(na * nb);
+        std::printf("[aie2_gemm] batch %dx%dx%d: cosine=%.8f\n", M, K, widths[i], cosine);
+        check_true(cosine >= 0.999999, "batch cosine against standalone projection");
+    }
+}
+
 void test_live_silicon() {
     if (!std::filesystem::exists("/dev/accel/accel0")) {
         std::cout << "  [skip] /dev/accel/accel0 not present\n";
@@ -537,6 +614,8 @@ void test_live_silicon() {
     check_true(eng.overlay_count() == 5, "all 5 overlays loaded");
 
     const int64_t active_before = read_npu_active_ms();
+    verify_projection_batch(eng, 256, 4096, {2048, 2048, 512});
+    verify_projection_batch(eng, 261, 2311, {641, 517, 259});
     verify_silicon_shape(eng, 1, 1, 1, 7, 13);
     verify_silicon_shape(eng, 17, 300, 129, 11, 19);
     verify_silicon_shape(eng, 73, 500, 700, 16, 16);
@@ -842,6 +921,7 @@ void test_live_silicon() {
 } // namespace
 
 int main() {
+    test_unavailable_projection_batch();
     test_tile_planner();
     test_bf16_conversion_and_accum();
     test_shipped_overlays_present();

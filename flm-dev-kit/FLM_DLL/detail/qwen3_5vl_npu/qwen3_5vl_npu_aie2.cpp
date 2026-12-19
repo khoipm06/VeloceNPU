@@ -972,7 +972,7 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
             const size_t conv_state_elems = static_cast<size_t>(hist) * cfg.Linear_DQKV;
 
             {
-                auto shared_a = s.runner.share_input_a(x_norm.data(), L, cfg.D, cfg.D);
+                auto shared = s.runner.share_input(x_norm.data(), L, cfg.D, cfg.D);
                 // Project QKV into rows [hist .. hist + L)
                 s.layer_mm(li, qm_layer ? qm_layer->linear_qkv : State::kNoBo,
                            lin_qkv.data() + conv_state_elems, cfg.Linear_DQKV,
@@ -1027,7 +1027,7 @@ void Aie2Bridge::forward_layers(const LayerConfig& cfg,
         } else {
             // 2b. Full gated attention block
             {
-                auto shared_a = s.runner.share_input_a(x_norm.data(), L, cfg.D, cfg.D);
+                auto shared = s.runner.share_input(x_norm.data(), L, cfg.D, cfg.D);
                 s.layer_mm(li, qm_layer ? qm_layer->attn_q : State::kNoBo,
                            attn_q.data(), cfg.DQ, lb.proj_weights ? lb.proj_weights + cfg.attn_q_offset : nullptr,
                            x_norm.data(), cfg.D, L, cfg.D, cfg.DQ);

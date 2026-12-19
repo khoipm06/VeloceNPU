@@ -137,11 +137,11 @@ void Aie2Bridge::sync_layer_weight_bo(int layer_idx) {
 }
 
 std::shared_ptr<void> Aie2Bridge::share_input_a(const void* x_bf16, int M, int K, int ldx) {
-    if (!impl_ || !x_bf16 || M <= 1 || K <= 0 || ldx < K) {
+    if (!impl_ || !x_bf16 || M <= 0 || K <= 0 || ldx < K) {
         return {};
     }
-    return std::make_shared<flm::aie2::GemmEngine::SharedAGuard>(
-        impl_->runner.share_input_a(static_cast<const uint16_t*>(x_bf16), M, K, ldx));
+    return std::make_shared<flm::q4nx::Aie2LinearRunner::SharedInputGuard>(
+        impl_->runner.share_input(static_cast<const uint16_t*>(x_bf16), M, K, ldx));
 }
 
 void Aie2Bridge::q41_linear(void* y_bf16,

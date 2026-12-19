@@ -463,11 +463,10 @@ buffer<bf16> lfm2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
         const auto& pbo = s.proj_bos[li];
         if (is_attn_layer(li)) {
             {
-                auto shared_a = (n > 1) ? s.runner->share_input_a(sc.h_buf.data(), n, D, D)
-                                        : flm::aie2::GemmEngine::SharedAGuard{};
-                s.runner->linear_bo(sc.q.data(), DQ, lw.q_proj, pbo, wd.attn_q.offset, sc.h_buf.data(), D, n, "q_proj");
-                s.runner->linear_bo(sc.k.data(), DK, lw.k_proj, pbo, wd.attn_k.offset, sc.h_buf.data(), D, n, "k_proj");
-                s.runner->linear_bo(sc.v.data(), DK, lw.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
+                s.runner->linear_batch_bo(sc.h_buf.data(), D, n, pbo, {
+                    {sc.q.data(), DQ, lw.q_proj, wd.attn_q.offset, "q_proj"},
+                    {sc.k.data(), DK, lw.k_proj, wd.attn_k.offset, "k_proj"},
+                    {sc.v.data(), DK, lw.v_proj, wd.attn_v.offset, "v_proj"}});
             }
 
             const uint8_t* rr_base = reinterpret_cast<const uint8_t*>(rope_rms_weights[li].data());

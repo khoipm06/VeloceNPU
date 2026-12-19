@@ -366,15 +366,18 @@ buffer<bf16> WhisperEncoder::_aie2_forward(buffer<bf16>& mel_feature)
 
         apply_layernorm_f32(reinterpret_cast<bf16*>(x_buf.data()), residual_f32.data(), M,
                             this->attn_norm_weights[layer_idx], this->attn_norm_biases[layer_idx], 1e-5f);
-        {
-            auto shared_a = st.runner ? st.runner->share_input_a(x_buf.data(), M, D, D)
-                                      : flm::aie2::GemmEngine::SharedAGuard{};
+        if (st.runner && M > 1) {
+            st.runner->linear_batch_bo(x_buf.data(), D, M, {}, {
+                {q_buf.data(), DQ, lw.w_q, 0, "enc_q"},
+                {k_buf.data(), DK, lw.w_k, 0, "enc_k"},
+                {v_buf.data(), DV, lw.w_v, 0, "enc_v"}});
+        } else {
             run_linear(q_buf.data(), DQ, lw.w_q, x_buf.data(), D, "enc_q");
-            flm::q4nx::add_bias_rows_bf16(q_buf.data(), DQ, flm::q4nx::u16p(q_biases[layer_idx].data()), M, DQ);
             run_linear(k_buf.data(), DK, lw.w_k, x_buf.data(), D, "enc_k");
             run_linear(v_buf.data(), DV, lw.w_v, x_buf.data(), D, "enc_v");
-            flm::q4nx::add_bias_rows_bf16(v_buf.data(), DV, flm::q4nx::u16p(v_biases[layer_idx].data()), M, DV);
         }
+        flm::q4nx::add_bias_rows_bf16(q_buf.data(), DQ, flm::q4nx::u16p(q_biases[layer_idx].data()), M, DQ);
+        flm::q4nx::add_bias_rows_bf16(v_buf.data(), DV, flm::q4nx::u16p(v_biases[layer_idx].data()), M, DV);
 
         flm::q4nx::gqa_bidirectional_attention_host(
             attn_buf.data(), q_buf.data(), k_buf.data(), v_buf.data(),

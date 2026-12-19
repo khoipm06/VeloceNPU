@@ -382,11 +382,10 @@ buffer<bf16> qwen2_npu::Impl::_aie2_run(const int* ids, int n, bool want_logits)
 
         const auto& pbo = s.proj_bos[li];
         {
-            auto shared_a = (n > 1) ? s.runner->share_input_a(sc.h_buf.data(), n, D, D)
-                                    : flm::aie2::GemmEngine::SharedAGuard{};
-            s.runner->linear_bo(sc.q.data(), DQ, lv.q_proj, pbo, wd.attn_q.offset, sc.h_buf.data(), D, n, "q_proj");
-            s.runner->linear_bo(sc.k.data(), DK, lv.k_proj, pbo, wd.attn_k.offset, sc.h_buf.data(), D, n, "k_proj");
-            s.runner->linear_bo(sc.v.data(), DK, lv.v_proj, pbo, wd.attn_v.offset, sc.h_buf.data(), D, n, "v_proj");
+            s.runner->linear_batch_bo(sc.h_buf.data(), D, n, pbo, {
+                {sc.q.data(), DQ, lv.q_proj, wd.attn_q.offset, "q_proj"},
+                {sc.k.data(), DK, lv.k_proj, wd.attn_k.offset, "k_proj"},
+                {sc.v.data(), DK, lv.v_proj, wd.attn_v.offset, "v_proj"}});
         }
 
         add_bias_rows_bf16(sc.q.data(), DQ, q_bias, n, DQ);
