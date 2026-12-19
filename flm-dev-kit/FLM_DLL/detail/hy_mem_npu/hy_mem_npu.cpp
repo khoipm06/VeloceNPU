@@ -123,6 +123,7 @@ uint32_t hy_mem_npu::Impl::_normalize_max_length(uint32_t requested) {
 }
 
 void hy_mem_npu::Impl::load_weights(Q4NX& q4nx) {
+    if (aie2_bridge) aie2_bridge->clear_decode_weights();
     embedding->init_weights(&q4nx, "model.embed_tokens");
     const bool check_layout = std::getenv("HY_CHECK_LAYOUT") != nullptr;
 

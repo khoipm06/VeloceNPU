@@ -66,9 +66,9 @@ runs:
     # needs the MSVC environment (cl, link, the SDK) that a developer prompt
     # sets up.
     - name: Set up MSVC environment
-      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      with:
-        arch: x64
+      shell: powershell
+      working-directory: ${{ github.workspace }}
+      run: .github\script\ci\setup_msvc.ps1
 
     - name: Install sccache
       uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11

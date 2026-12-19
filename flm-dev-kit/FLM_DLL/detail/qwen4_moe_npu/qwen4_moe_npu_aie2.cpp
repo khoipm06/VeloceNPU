@@ -4,7 +4,7 @@
 #include "qwen4_moe_npu_aie2.hpp"
 
 #include "modules/aie2_gemm.hpp"
-#include "modules/aie2_q4nx_host.hpp"
+#include "modules/aie2_q4mv_cache.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 #include <immintrin.h>
@@ -150,7 +150,8 @@ void vision_host_blocked_matmul(uint16_t* y,
 }  // namespace
 
 struct Aie2Bridge::Impl {
-    std::unique_ptr<flm::aie2::GemmEngine> gemm;
+    flm::q4nx::Aie2LinearRunner runner;
+    flm::q4nx::Q4MvWeightCache decode_weights;
     std::vector<uint16_t> x_bf16;
     std::vector<uint16_t> y_bf16;
     int prefill_min = 16;
@@ -166,11 +167,8 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
                          (std::getenv("VELOCE_QWEN4_MOE_AIE2_PROFILE") != nullptr);
 
     if (npu && npu->get_device()) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        auto engine                   = std::make_unique<flm::aie2::GemmEngine>();
-        if (engine->init(npu->get_device(), overlay_dir, /*verbose=*/false, max_k, max_n)) {
-            impl_->gemm = std::move(engine);
-        }
+        impl_->runner.init(npu, exec_path, "qwen4_moe_npu", impl_->prefill_min, max_k, max_n,
+                           nullptr, true, false, impl_->profile);
     }
 
     std::lock_guard<std::mutex> lock(g_registry_mtx);
@@ -187,13 +185,24 @@ Aie2Bridge::~Aie2Bridge() {
 }
 
 bool Aie2Bridge::ready() const {
-    return impl_ && impl_->gemm && impl_->gemm->ready();
+    return impl_ && (impl_->runner.ready() || impl_->runner.decode_ready());
 }
 
-void Aie2Bridge::qmat_mm(const q4m::qmat& w, const float* x, int T, float* y, int ldy) {
+void Aie2Bridge::qmat_mm(const q4m::qmat& w, const float* x, int T, float* y, int ldy, bool decode) {
     if (T <= 0 || w.N <= 0 || w.K <= 0) return;
 
-    if (impl_ && impl_->gemm && impl_->gemm->ready() && T >= impl_->prefill_min) {
+    if (T == 1 && decode && impl_ && w.fmt == q4m::qfmt::q4k &&
+        impl_->runner.can_decode_on_npu(w.N, w.K)) {
+        impl_->x_bf16.resize(w.K);
+        f32_to_bf16_rows(impl_->x_bf16.data(), x, 1, w.K);
+        if (impl_->decode_weights.try_matvec(impl_->runner, y, impl_->x_bf16.data(),
+                                             w.data, w.N, w.K, 0, "qwen4_moe_q4k",
+                [&](uint8_t* dst) {
+                    return flm::aie2::repack_q4k_4736_to_q4mv_5120(dst, w.data, w.N, w.K);
+                })) return;
+    }
+    auto* gemm = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (gemm && gemm->ready() && T >= impl_->prefill_min) {
         const size_t x_elems = static_cast<size_t>(T) * static_cast<size_t>(w.K);
         const size_t y_elems = static_cast<size_t>(T) * static_cast<size_t>(w.N);
         if (impl_->x_bf16.size() < x_elems) impl_->x_bf16.resize(x_elems);
@@ -209,7 +218,7 @@ void Aie2Bridge::qmat_mm(const q4m::qmat& w, const float* x, int T, float* y, in
             [base, K, N, is_q4k](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 dequant_q4m_qmat_submatrix_bf16(base, K, N, is_q4k, dst, dst_stride, n0, k0, n_valid, k_valid);
             };
-        if (impl_->gemm->gemm_bf16_tiled(
+        if (gemm->gemm_bf16_tiled(
                 T, K, N, impl_->x_bf16.data(), K, impl_->y_bf16.data(), N, filler)) {
             bf16_to_f32_rows(y, ldy, impl_->y_bf16.data(), T, N);
             return;
@@ -236,14 +245,15 @@ void Aie2Bridge::vision_mm(bf16* y,
     const auto* w_blocked = bias + N_pad;
 
     bool ok = false;
-    if (impl_ && impl_->gemm && impl_->gemm->ready() && M >= impl_->vision_min) {
+    auto* gemm = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (gemm && gemm->ready() && M >= impl_->vision_min) {
         const flm::aie2::TileBFillerStrided filler =
             [w_blocked, N_pad, K_pad, tile_n, tile_k](
                 uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 unpack_vision_blocked_bf16_tile(
                     w_blocked, N_pad, K_pad, tile_n, tile_k, dst, dst_stride, n0, k0, n_valid, k_valid);
             };
-        ok = impl_->gemm->gemm_bf16_tiled(M, K_pad, N_pad, x_u16, K_pad, y_u16, N_pad, filler);
+        ok = gemm->gemm_bf16_tiled(M, K_pad, N_pad, x_u16, K_pad, y_u16, N_pad, filler);
     }
     if (!ok) {
         vision_host_blocked_matmul(y_u16, x_u16, w_blocked, M, K_pad, N_pad, tile_n, tile_k);
@@ -263,9 +273,16 @@ void Aie2Bridge::vision_mha(bf16* out,
         cu_seqlens, num_heads, head_dim, H_real, H_pad);
 }
 
+void Aie2Bridge::clear_decode_weights() {
+    if (impl_) impl_->decode_weights.clear();
+}
+
 void Aie2Bridge::flush_profile() {
-    if (!impl_ || !impl_->profile || !impl_->gemm) return;
-    const auto st = impl_->gemm->stats_snapshot();
+    if (!impl_) return;
+    impl_->runner.flush_decode_profile("qwen4_moe_npu");
+    auto* gemm = impl_->runner.gemm_engine();
+    if (!impl_->profile || !gemm) return;
+    const auto st = gemm->stats_snapshot();
     if (st.calls == 0) return;
     const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
     std::fprintf(stderr,
@@ -275,7 +292,7 @@ void Aie2Bridge::flush_profile() {
                  static_cast<unsigned long long>(st.dispatches),
                  st.total_ms, st.wait_ms, st.prep_ms, gflops);
     std::fflush(stderr);
-    impl_->gemm->reset_stats();
+    gemm->reset_stats();
 }
 
 // =============================================================================
@@ -410,15 +427,15 @@ void Aie2MmBackend::moe(int il,
         if (n <= 0) continue;
         const size_t r0 = static_cast<size_t>(first[e]);
         bridge_.qmat_mm(L.gate_exps.rows(e * q4m::FF / q4m::QROWS, q4m::FF),
-                        xe.data() + r0 * q4m::D, n, g.data() + r0 * q4m::FF, q4m::FF);
+                        xe.data() + r0 * q4m::D, n, g.data() + r0 * q4m::FF, q4m::FF, T == 1);
         bridge_.qmat_mm(L.up_exps.rows(e * q4m::FF / q4m::QROWS, q4m::FF),
-                        xe.data() + r0 * q4m::D, n, u.data() + r0 * q4m::FF, q4m::FF);
+                        xe.data() + r0 * q4m::D, n, u.data() + r0 * q4m::FF, q4m::FF, T == 1);
         float* gr       = g.data() + r0 * q4m::FF;
         const float* ur = u.data() + r0 * q4m::FF;
         const size_t sz = static_cast<size_t>(n) * q4m::FF;
         swiglu_f32_inplace(gr, ur, sz);
         bridge_.qmat_mm(L.down_exps.rows(e * q4m::D / q4m::QROWS, q4m::D),
-                        gr, n, dn.data() + r0 * q4m::D, q4m::D);
+                        gr, n, dn.data() + r0 * q4m::D, q4m::D, T == 1);
     }
 
     #pragma omp parallel for num_threads(threads) schedule(static) if (T >= 4)

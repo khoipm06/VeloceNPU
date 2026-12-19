@@ -226,7 +226,7 @@ public:
 
     /// \brief Compute y[T, ldy] (w.N cols) = x[T, w.K] @ W^T using 16-core AIE2 GemmEngine
     ///        when T >= prefill_min and NPU is ready, otherwise host AVX-512 q4m::qmm_host.
-    void qmat_mm(const q4m::qmat& w, const float* x, int T, float* y, int ldy);
+    void qmat_mm(const q4m::qmat& w, const float* x, int T, float* y, int ldy, bool decode = true);
 
     /// \brief Vision encoder blocked BF16 GEMM + bias + optional tanh-GELU.
     void vision_mm(bf16* y,
@@ -249,6 +249,7 @@ public:
                     int H_real,
                     int H_pad);
 
+    void clear_decode_weights();
     void flush_profile();
 
 private:

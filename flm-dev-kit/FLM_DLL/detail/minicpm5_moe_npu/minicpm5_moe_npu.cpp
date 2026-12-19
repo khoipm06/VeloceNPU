@@ -129,6 +129,7 @@ uint32_t minicpm5_moe_npu::Impl::_normalize_max_length(uint32_t requested) {
 }
 
 void minicpm5_moe_npu::Impl::load_weights(Q4NX& q4nx) {
+    if (aie2_bridge) aie2_bridge->clear_decode_weights();
     embedding->init_weights(&q4nx, "model.embed_tokens");
     const bool check_layout = std::getenv("MC5_CHECK_LAYOUT") != nullptr;
 

@@ -737,13 +737,17 @@ void test_live_silicon() {
 
     // Verify exception safety when TileBFiller throws mid-batch (while slot 0 is in flight on NPU).
     {
-        const std::vector<uint16_t> x(128 * 1024, float_to_bf16_rne_scalar(0.5f));
-        std::vector<uint16_t> y(128 * 512, 0);
+        constexpr int M = 128, K = 512, N = 4096;
+        const auto jobs = plan_gemm_tiles(M, K, N, eng.loaded_shapes());
+        check_true(jobs.size() >= 2 && jobs[0].overlay_idx == jobs[1].overlay_idx,
+                   "filler exception test dispatches two tiles on one overlay");
+        const std::vector<uint16_t> x(M * K, float_to_bf16_rne_scalar(0.5f));
+        std::vector<uint16_t> y(M * N, 0);
         int calls = 0;
         bool caught = false;
         try {
             (void)eng.gemm_bf16_tiled(
-                128, 1024, 512, x.data(), 1024, y.data(), 512,
+                M, K, N, x.data(), K, y.data(), N,
                 [&calls](uint16_t* dst, int, int, int n_tile, int k_tile) {
                     if (++calls == 2) {
                         throw std::runtime_error("injected mid-batch filler error");
@@ -756,6 +760,30 @@ void test_live_silicon() {
         check_true(caught, "injected mid-batch filler exception propagated");
         // Engine must recover cleanly after unwinding the in-flight run.
         verify_silicon_shape(eng, 128, 512, 512);
+    }
+
+    // Distinct slice contents detect dropped or aliased DMA ranges when a BO is reused.
+    {
+        constexpr int M = 128, K = 500, N = 480, group = 32;
+        const std::vector<uint16_t> x(M * K, float_to_bf16_rne_scalar(0.5f));
+        std::vector<uint16_t> y(M * N);
+        for (int pass : {0, 1}) {
+            const auto weight = [pass](int row) { return (row / group + 3 * pass) % 7 + 1; };
+            const TileBFillerStrided fill = [&](uint16_t* dst, int stride, int n0, int, int rows, int cols) {
+                for (int row = 0; row < rows; ++row) {
+                    std::fill_n(dst + static_cast<size_t>(row) * stride, cols,
+                                float_to_bf16_rne_scalar(static_cast<float>(weight(n0 + row))));
+                }
+            };
+            const bool ok = eng.gemm_bf16_tiled(M, K, N, x.data(), K, y.data(), N, fill, group, 4);
+            bool exact = ok;
+            for (int row = 0; row < M; ++row) {
+                for (int col = 0; col < N; ++col) {
+                    exact &= y[row * N + col] == float_to_bf16_rne_scalar(0.5f * K * weight(col));
+                }
+            }
+            check_true(exact, "partitioned weight upload matches BF16 reference after BO reuse");
+        }
     }
 
     // Verify multi-strip A-BO pool + B-BO reuse: 1024x2048x4096 = 8 dispatches (4 M-strips x 2 N-tiles),

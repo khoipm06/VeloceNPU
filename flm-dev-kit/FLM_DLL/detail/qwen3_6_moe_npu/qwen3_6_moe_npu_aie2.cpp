@@ -6,7 +6,7 @@
 #include "qwen3_6_moe_model_def.hpp"
 
 #include "modules/aie2_gemm.hpp"
-#include "modules/aie2_q4nx_host.hpp"
+#include "modules/aie2_q4mv_cache.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "utils/debug_utils.hpp"
 
@@ -657,7 +657,8 @@ void apply_vision_bias_gelu(uint16_t* y, const uint16_t* bias, int M, int N_pad,
 }  // namespace
 
 struct Aie2Bridge::Impl {
-    std::unique_ptr<flm::aie2::GemmEngine> gemm;
+    flm::q4nx::Aie2LinearRunner runner;
+    flm::q4nx::Q4MvWeightCache decode_weights;
     int prefill_min = 16;
     int vision_min  = 16;
     bool profile    = false;
@@ -673,6 +674,21 @@ struct Aie2Bridge::Impl {
                 int L,
                 bool apply_silu) {
         if (L <= 0 || K <= 0 || N <= 0) return;
+        if (L == 1 && vblocks == 2 &&
+            decode_weights.try_matvec(runner, y_bf16, x_bf16, base, N, K, is_gate, "qwen3_6_moe_q4k",
+                [&](uint8_t* dst) {
+                    if (interleaved_slice_rows == 0) {
+                        return flm::aie2::repack_q4k_4736_to_q4mv_5120(dst, base, N, K, vblocks);
+                    }
+                    return flm::aie2::repack_q4k_blocks_to_q4mv(dst, N, K, [&](int rb, int cb, uint8_t*) {
+                        return base + q4k_shexp_interleaved_block_offset(
+                            rb, cb, K / kQ4kCols, interleaved_slice_rows, is_gate, vblocks);
+                    });
+                })) {
+            if (apply_silu) silu_inplace_bf16(y_bf16, N);
+            return;
+        }
+        auto* gemm = runner.gemm_engine();
         if (gemm && gemm->ready() && L >= prefill_min) {
             const flm::aie2::TileBFillerStrided filler =
                 [base, K, N, vblocks, interleaved_slice_rows, is_gate](
@@ -699,23 +715,9 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
     impl_->vision_min  = parse_env_int("FLM_AIE2_QWEN3_6_MOE_VISION_MIN", 16, 1, 4096);
     const int max_overlays = parse_env_int("FLM_AIE2_QWEN3_6_MOE_MAX_OVERLAYS", 4, 1, 4);
 
-    const bool host_only = [] {
-        const char* e = std::getenv("FLM_AIE2_PREFILL");
-        return e && std::strcmp(e, "host") == 0;
-    }();
-    if (!host_only && npu != nullptr) {
-        const std::string overlay_dir = flm::aie2::resolve_overlay_dir(exec_path);
-        auto eng = std::make_unique<flm::aie2::GemmEngine>();
-        if (eng->init(npu->get_device(), overlay_dir, impl_->profile,
-                      max_k, max_n, max_overlays, /*prefer_large_first=*/true)) {
-            impl_->gemm = std::move(eng);
-            header_print("FLM", "qwen3_6_moe_npu: AIE2 16-core BF16->FP32 GEMM ("
-                         << impl_->gemm->overlay_count() << " overlays, prefill_min=" << impl_->prefill_min
-                         << ", vision_min=" << impl_->vision_min << ")");
-        } else {
-            header_print("FLM", "qwen3_6_moe_npu: AIE2 overlays unavailable in "
-                         << overlay_dir << ", using AVX-512 host");
-        }
+    if (npu && npu->get_device()) {
+        impl_->runner.init(npu, exec_path, "qwen3_6_moe_npu", impl_->prefill_min, max_k, max_n,
+                           nullptr, true, false, impl_->profile, false, max_overlays, true);
     }
 
     std::lock_guard<std::mutex> lock(g_registry_mtx);
@@ -729,7 +731,7 @@ Aie2Bridge::~Aie2Bridge() {
 }
 
 bool Aie2Bridge::ready() const {
-    return impl_ && impl_->gemm && impl_->gemm->ready();
+    return impl_ && (impl_->runner.ready() || impl_->runner.decode_ready());
 }
 
 void Aie2Bridge::load_linear_weights_host(qwen3_6_moe_desc& desc,
@@ -1299,14 +1301,15 @@ void Aie2Bridge::vision_mm(bf16* y,
     const auto* w_blocked = bias + N_pad;
 
     bool ok = false;
-    if (impl_ && impl_->gemm && impl_->gemm->ready() && M >= impl_->vision_min) {
+    auto* gemm = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (gemm && gemm->ready() && M >= impl_->vision_min) {
         const flm::aie2::TileBFillerStrided filler =
             [w_blocked, N_pad, K_pad, tile_n, tile_k](
                 uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
                 unpack_vision_blocked_bf16_tile(
                     w_blocked, N_pad, K_pad, tile_n, tile_k, dst, dst_stride, n0, k0, n_valid, k_valid);
             };
-        ok = impl_->gemm->gemm_bf16_tiled(M, K_pad, N_pad, x_u16, K_pad, y_u16, N_pad, filler);
+        ok = gemm->gemm_bf16_tiled(M, K_pad, N_pad, x_u16, K_pad, y_u16, N_pad, filler);
     }
     if (!ok) {
         vision_host_blocked_matmul(y_u16, x_u16, w_blocked, M, K_pad, N_pad, tile_n, tile_k);
@@ -1326,9 +1329,16 @@ void Aie2Bridge::vision_mha(bf16* out,
         cu_seqlens, num_heads, head_dim, H_real, H_pad);
 }
 
+void Aie2Bridge::clear_decode_weights() {
+    if (impl_) impl_->decode_weights.clear();
+}
+
 void Aie2Bridge::flush_profile() {
-    if (!impl_ || !impl_->profile || !impl_->gemm) return;
-    const auto st = impl_->gemm->stats_snapshot();
+    if (!impl_) return;
+    impl_->runner.flush_decode_profile("qwen3_6_moe_npu");
+    auto* gemm = impl_->runner.gemm_engine();
+    if (!impl_->profile || !gemm) return;
+    const auto st = gemm->stats_snapshot();
     if (st.calls == 0) return;
     const double gflops = st.total_ms > 0.0 ? (st.total_flops / (st.total_ms * 1e-3) / 1e9) : 0.0;
     std::fprintf(stderr,
@@ -1338,7 +1348,7 @@ void Aie2Bridge::flush_profile() {
                  static_cast<unsigned long long>(st.dispatches),
                  st.total_ms, st.wait_ms, st.prep_ms, gflops);
     std::fflush(stderr);
-    impl_->gemm->reset_stats();
+    gemm->reset_stats();
 }
 
 }  // namespace flm::qwen3_6_moe_aie2

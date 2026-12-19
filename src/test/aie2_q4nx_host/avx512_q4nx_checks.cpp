@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -221,8 +222,15 @@ int run_aie2_q4nx_avx512_tests() {
         {
             const int dst_stride = 2048;
             const uint16_t kCanary = 0xCAFE;
-            std::vector<uint16_t> sub(static_cast<size_t>(256) * dst_stride, kCanary);
-            dequant_submatrix_bf16(sub.data(), W, 0, 0, 256, 1024, dst_stride);
+            constexpr size_t elements = 256 * dst_stride;
+            std::vector<uint16_t> storage_with_alignment(elements + 32, kCanary);
+            void* aligned = storage_with_alignment.data();
+            size_t bytes = storage_with_alignment.size() * sizeof(uint16_t);
+            auto* sub = static_cast<uint16_t*>(std::align(64, elements * sizeof(uint16_t), aligned, bytes));
+            for (int n = 0; n < 256; n += 2 * QB_ROWS) {
+                dequant_submatrix_bf16(sub + static_cast<size_t>(n) * dst_stride, W,
+                                       n, 0, 2 * QB_ROWS, 1024, dst_stride, true);
+            }
             std::vector<float> row_f(static_cast<size_t>(1024) * QB_ROWS + 16);
             bool ok = true;
             for (int rb = 0; rb < 256 / QB_ROWS && ok; ++rb) {
@@ -240,7 +248,7 @@ int run_aie2_q4nx_avx512_tests() {
                     }
                 }
             }
-            check_true(ok, tag + ": L1-staged dequant_submatrix_bf16 dst_stride=2048 bit-exact");
+            check_true(ok, tag + ": partitioned streaming dequantization is bit-exact with strided padding");
         }
 
         // Multi-token cb-tiled matmul (L = 2, 3, 4, 7, 16, 31) with strided ldx/ldy.

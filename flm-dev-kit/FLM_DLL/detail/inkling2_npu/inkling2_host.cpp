@@ -1269,12 +1269,16 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             signal(O_IN);
             npu_in = s.offload && s.offload->attn_in(il, xq, xk, xv, n, Q.data(), K.data(), V.data(), R.data(), Gt.data(), pv);
         }
-        if (!npu_in)
-            qmm({{L.q, xq, D, n, Q.data(), QD},
-                 {L.k, xk, D, n, K.data(), KVD},
-                 {L.v, xv, D, n, V.data(), KVD},
-                 {L.rel, xq, D, n, R.data(), NH * NREL},
-                 {L.gate, xq, D, n, Gt.data(), QD}});
+        if (!npu_in) std::fill_n(pv, 5, bf16_rows{});
+        if (!pv[0].p || !pv[1].p || !pv[2].p || !pv[3].p || !pv[4].p) {
+            std::vector<mm_job> jobs;
+            if (!pv[0].p) jobs.push_back({L.q, xq, D, n, Q.data(), QD});
+            if (!pv[1].p) jobs.push_back({L.k, xk, D, n, K.data(), KVD});
+            if (!pv[2].p) jobs.push_back({L.v, xv, D, n, V.data(), KVD});
+            if (!pv[3].p) jobs.push_back({L.rel, xq, D, n, R.data(), NH * NREL});
+            if (!pv[4].p) jobs.push_back({L.gate, xq, D, n, Gt.data(), QD});
+            qmm(jobs);
+        }
         lap(P_PROJ);
         dense_mm(sinks.data(), L.sink_proj, NH, D, xq, n);
         std::vector<float> dk, dv;
@@ -1287,8 +1291,8 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         lap(P_X_SINK);
         if (tr && !npu_in) { decode_trace(slot, "q", Q.data(), QD); decode_trace(slot, "k", K.data(), KVD); }
         wait(O_CONV);
-        convolve(K.data(), n, KVD, L.k_conv, global ? dk.data() : nullptr, cs + CONV_K, npu_in ? &pv[1] : nullptr);
-        convolve(V.data(), n, KVD, L.v_conv, global ? dv.data() : nullptr, cs + CONV_V, npu_in ? &pv[2] : nullptr);
+        convolve(K.data(), n, KVD, L.k_conv, global ? dk.data() : nullptr, cs + CONV_K, pv[1].p ? &pv[1] : nullptr);
+        convolve(V.data(), n, KVD, L.v_conv, global ? dv.data() : nullptr, cs + CONV_V, pv[2].p ? &pv[2] : nullptr);
         signal(O_CONV);
         lap(P_CONV);
 
@@ -1297,10 +1301,8 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         for (int t = 0; t < n; t++) {
             const int p = q0 + t;
             const float tau = global ? 1.0f + LOG_SCALE_ALPHA * std::log(std::max(1.0f, (float)(p + 1) / LOG_SCALE_FLOOR)) : 1.0f;
-            if (npu_in) {
-                bf16_to_f32(Q.data() + (size_t)t * QD, pv[0].row(t), QD);
-                bf16_to_f32(R.data() + (size_t)t * NH * NREL, pv[3].row(t), NH * NREL);
-            }
+            if (pv[0].p) bf16_to_f32(Q.data() + (size_t)t * QD, pv[0].row(t), QD);
+            if (pv[3].p) bf16_to_f32(R.data() + (size_t)t * NH * NREL, pv[3].row(t), NH * NREL);
             for (int h = 0; h < NH; h++) {
                 float* q = Q.data() + (size_t)t * QD + h * DH;
                 for (int c = 0; c < DH; c++) q[c] *= L.q_clip[h * DH + c];
@@ -1341,7 +1343,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         const bool npu_attention = !(global && s.paged_global) && s.offload &&
                                    s.offload->attention(il, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias,
                                                         Kc, Vc, ring, global ? 0 : SWA, K.data(), V.data(),
-                                                        Gt.data(), npu_in ? &pv[4] : nullptr, O.data(), kv_write);
+                                                        Gt.data(), pv[4].p ? &pv[4] : nullptr, O.data(), kv_write);
         if (npu_attention) {
             lap(P_X_ATTNPU);
         } else if (global && s.paged_global) {
@@ -1356,7 +1358,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 float* g = Gt.data() + (size_t)t * QD;
-                if (npu_in) bf16_to_f32(g, pv[4].row(t), QD);
+                if (pv[4].p) bf16_to_f32(g, pv[4].row(t), QD);
                 for (int c = 0; c < QD; c++) O[(size_t)t * QD + c] *= sigmoid(g[c]);
             }
         } else {
@@ -1377,7 +1379,7 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             #pragma omp parallel for schedule(static)
             for (int t = 0; t < n; t++) {
                 float* g = Gt.data() + (size_t)t * QD;
-                if (npu_in) bf16_to_f32(g, pv[4].row(t), QD);
+                if (pv[4].p) bf16_to_f32(g, pv[4].row(t), QD);
                 for (int c = 0; c < QD; c++) O[(size_t)t * QD + c] *= sigmoid(g[c]);
             }
         }

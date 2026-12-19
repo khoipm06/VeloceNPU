@@ -30,8 +30,8 @@ from aie.utils.compile.jit.compilabledesign import CompilableDesign
 OVERLAY_SPECS: list[tuple[int, int, int, int, int, int]] = [
     (128, 512, 512, 32, 64, 64),
     (128, 2048, 2048, 32, 64, 64),
-    (256, 512, 2048, 64, 64, 32),
-    (256, 2048, 512, 64, 64, 32),
+    (256, 512, 2048, 64, 64, 64),
+    (256, 2048, 512, 64, 64, 64),
     (256, 2048, 2048, 64, 64, 64),
 ]
 

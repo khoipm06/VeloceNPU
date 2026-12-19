@@ -141,6 +141,7 @@ qwen3_6_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, 
 }
 
 void qwen3_6_moe_npu::Impl::load_weights(Q4NX& q4nx){
+    if (aie2_bridge) aie2_bridge->clear_decode_weights();
 
     // read qkv weights
     if(is_vlm){

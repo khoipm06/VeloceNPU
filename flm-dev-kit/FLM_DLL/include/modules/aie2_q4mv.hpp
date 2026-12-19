@@ -440,46 +440,47 @@ inline void repack_q4k_4736_block_to_q4mv_5120(uint8_t* dst_blk, const uint8_t* 
     }
 }
 
-/// \brief Repack a full `[N, K]` Q4_K (`4736 B/block`) matrix stored in `(src_vblocks, src_streams)` layout
-/// into native `vblocks=2` 5120-byte Q4_1 layout ready for `Q4MatvecEngine` (`is_signed = false`).
-inline bool repack_q4k_4736_to_q4mv_5120(uint8_t* dst_vblocks2,
-                                         const uint8_t* src_q4k,
-                                         int N,
-                                         int K,
-                                         int src_vblocks = 1,
-                                         int src_streams = 1) noexcept {
-    if (!dst_vblocks2 || !src_q4k || N <= 0 || K <= 0 ||
-        (N % kQ4MvRowGroup) != 0 || (K % kQ4MvColUnit) != 0 ||
-        src_vblocks <= 0 || src_streams <= 0 || (src_vblocks % src_streams) != 0) {
+/// Repack Q4_K blocks addressed in logical row and column order. The reader may
+/// return its scratch argument after undoing a model-specific block layout.
+template <typename ReadBlock>
+inline bool repack_q4k_blocks_to_q4mv(uint8_t* dst, int N, int K, const ReadBlock& read) noexcept {
+    if (!dst || N <= 0 || K <= 0 || N % kQ4MvRowGroup != 0 || K % kQ4MvColUnit != 0) {
         return false;
     }
-    constexpr size_t kQ4kChunkBytes = 4736u;
     const int n_pairs = N / kQ4MvRowGroup;
     const int n_cb = K / kQ4MvColUnit;
-    const int src_rps = src_vblocks / src_streams;
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (n_pairs >= 4)
 #endif
     for (int pair = 0; pair < n_pairs; ++pair) {
+        alignas(64) uint8_t scratch[4736];
         for (int cb = 0; cb < n_cb; ++cb) {
             for (int half = 0; half < 2; ++half) {
-                const int rb = pair * 2 + half;
-                const size_t src_idx =
-                    static_cast<size_t>(rb / src_vblocks) * static_cast<size_t>(src_vblocks) * static_cast<size_t>(n_cb) +
-                    static_cast<size_t>((rb % src_vblocks) / src_rps) * static_cast<size_t>(src_rps) * static_cast<size_t>(n_cb) +
-                    static_cast<size_t>(cb) * static_cast<size_t>(src_rps) +
-                    static_cast<size_t>(rb % src_rps);
-                const size_t dst_idx = (static_cast<size_t>(pair) * static_cast<size_t>(n_cb) +
-                                        static_cast<size_t>(cb)) * 2u +
-                                       static_cast<size_t>(half);
+                const size_t dst_idx = (static_cast<size_t>(pair) * n_cb + cb) * 2 + half;
                 repack_q4k_4736_block_to_q4mv_5120(
-                    dst_vblocks2 + dst_idx * static_cast<size_t>(kQ4MvBlockBytes),
-                    src_q4k + src_idx * kQ4kChunkBytes);
+                    dst + dst_idx * kQ4MvBlockBytes, read(pair * 2 + half, cb, scratch));
             }
         }
     }
     return true;
+}
+
+/// Repack a full Q4_K matrix into unsigned, two-block-interleaved Q4MV weights.
+inline bool repack_q4k_4736_to_q4mv_5120(uint8_t* dst, const uint8_t* src, int N, int K,
+                                       int src_vblocks = 1, int src_streams = 1) noexcept {
+    if (!src || src_vblocks <= 0 || src_streams <= 0 || src_vblocks % src_streams != 0) {
+        return false;
+    }
+    const int columns = K / kQ4MvColUnit;
+    const int rows_per_stream = src_vblocks / src_streams;
+    return repack_q4k_blocks_to_q4mv(dst, N, K, [&](int rb, int cb, uint8_t*) {
+        const size_t group = static_cast<size_t>(rb / src_vblocks) * src_vblocks;
+        const int stream = (rb % src_vblocks) / rows_per_stream;
+        const size_t index = (group + stream * rows_per_stream) * columns +
+                             static_cast<size_t>(cb) * rows_per_stream + rb % rows_per_stream;
+        return src + index * 4736;
+    });
 }
 
 /// \brief Bit-exact lossless repack of `[N, K]` Q4_0 `16x256` (`2304 B/block`, `vblocks=2`, e.g. Gemma4-12B)

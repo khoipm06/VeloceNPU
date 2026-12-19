@@ -5,7 +5,7 @@
 
 #include "inkling2_host.hpp"
 #include "inkling2_vision.hpp"
-#include "modules/aie2_q4nx_host.hpp"
+#include "modules/aie2_q4mv_cache.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 #include <algorithm>
@@ -102,7 +102,7 @@ public:
                  float* G,
                  inkling2_host::bf16_rows* view) override {
         using namespace inkling2_host;
-        if (T < 16 || !bridge_ || !bridge_->ready() || !w_) {
+        if ((T < 16 && (T != 1 || !view)) || !bridge_ || !bridge_->ready() || !w_) {
             return false;
         }
         const layer_weights& L = w_->layer[il];
@@ -138,6 +138,21 @@ public:
         auto run_mat = [&](const qmat& m, const uint16_t* x_ptr, uint16_t* y_ptr) -> bool {
             return bridge_->qmat_gemm_bf16(m.data, to_aie2_fmt(m.fmt), m.N, m.K, x_ptr, T, y_ptr);
         };
+        if (T == 1) {
+            bool accelerated = false;
+            const auto project = [&](int slot, const qmat& w, const uint16_t* x, uint16_t* y) {
+                if (run_mat(w, x, y)) {
+                    view[slot] = {y, static_cast<size_t>(w.N)};
+                    accelerated = true;
+                }
+            };
+            project(0, L.q, lb.xq_bf16.data(), lb.q.data());
+            project(1, L.k, xk_ptr, lb.k.data());
+            project(2, L.v, xv_ptr, lb.v.data());
+            project(3, L.rel, lb.xq_bf16.data(), lb.r.data());
+            project(4, L.gate, lb.xq_bf16.data(), lb.g.data());
+            return accelerated;
+        }
         if (!run_mat(L.q, lb.xq_bf16.data(), lb.q.data()) ||
             !run_mat(L.k, xk_ptr, lb.k.data()) ||
             !run_mat(L.v, xv_ptr, lb.v.data()) ||
@@ -164,7 +179,7 @@ public:
 
     bool attn_out(int il, const float* O, int T, float* y, inkling2_host::bf16_rows* view) override {
         using namespace inkling2_host;
-        if (T < 16 || !bridge_ || !bridge_->ready() || !w_) {
+        if ((T < 16 && T != 1) || !bridge_ || !bridge_->ready() || !w_) {
             return false;
         }
         const layer_weights& L = w_->layer[il];
@@ -464,6 +479,7 @@ namespace flm::inkling2_aie2 {
 
 struct Aie2Bridge::Impl {
     flm::q4nx::Aie2LinearRunner runner;
+    flm::q4nx::Q4MvWeightCache decode_weights;
     bool ok = false;
 };
 
@@ -471,7 +487,7 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        impl_->ok = impl_->runner.init(npu, exec_path, "inkling2_npu", 96, max_k, max_n, nullptr, false);
+        impl_->ok = impl_->runner.init(npu, exec_path, "inkling2_npu", 96, max_k, max_n);
     }
 #else
     (void)npu;
@@ -502,10 +518,16 @@ bool Aie2Bridge::qmat_gemm_bf16(const uint8_t* data,
                                 const uint16_t* x_bf16,
                                 int M,
                                 uint16_t* y_bf16) {
-    if (!data || !x_bf16 || !y_bf16 || M < 16 || N <= 0 || K <= 0) {
+    if (!impl_ || !data || !x_bf16 || !y_bf16 || N <= 0 || K <= 0) {
         return false;
     }
-    flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
+    if (M == 1) {
+        return fmt == Q4nxFmt::Q4K && impl_->decode_weights.try_matvec(
+            impl_->runner, y_bf16, x_bf16, data, N, K, 0, "inkling2_q4k",
+            [&](uint8_t* dst) { return flm::aie2::repack_q4k_4736_to_q4mv_5120(dst, data, N, K); });
+    }
+    if (M < 16) return false;
+    auto* eng = impl_->runner.gemm_engine();
     if (!eng || !eng->ready()) {
         return false;
     }

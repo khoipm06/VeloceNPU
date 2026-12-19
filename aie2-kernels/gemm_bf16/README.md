@@ -24,8 +24,8 @@ Five fixed-shape overlays stay within the `amdxdna` driver's 6-context concurren
 | --- | --- | --- | --- |
 | `gemm_bf16_128x512x512` | `128 × 512 × 512` | `32 × 64 × 64` | Mandatory universal base tile |
 | `gemm_bf16_128x2048x2048` | `128 × 2048 × 2048` | `32 × 64 × 64` | Fast 128-row large projection tile |
-| `gemm_bf16_256x512x2048` | `256 × 512 × 2048` | `64 × 64 × 32` | Fast K-remainder tile (e.g., `K = 7680`) |
-| `gemm_bf16_256x2048x512` | `256 × 2048 × 512` | `64 × 64 × 32` | Fast N=512 and N-remainder tile |
+| `gemm_bf16_256x512x2048` | `256 × 512 × 2048` | `64 × 64 × 64` | Fast K-remainder tile (e.g., `K = 7680`) |
+| `gemm_bf16_256x2048x512` | `256 × 2048 × 512` | `64 × 64 × 64` | Fast N=512 and N-remainder tile |
 | `gemm_bf16_256x2048x2048` | `256 × 2048 × 2048` | `64 × 64 × 64` | Peak 256-row throughput tile |
 
 ## Rebuilding

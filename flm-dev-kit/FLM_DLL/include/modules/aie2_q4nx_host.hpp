@@ -989,7 +989,8 @@ inline void dequant_block_to_tile_avx512(uint16_t (&tile)[QB_ROWS][QB_COLS], con
     }
 }
 
-inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile, int dst_stride = -1) {
+inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile,
+                                   int dst_stride = -1, bool partitioned = false) {
     if (!dst || !m.valid() || n0 < 0 || k0 < 0 || n_tile <= 0 || k_tile <= 0 ||
         n0 > m.rows - n_tile || k0 > m.cols - k_tile ||
         (n0 % QB_ROWS) != 0 || (n_tile % QB_ROWS) != 0 ||
@@ -1006,24 +1007,30 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
     const int cb_cnt = k_tile / QB_COLS;
     const bool use_bf16 = host_has_avx512_bf16();
 
-    // Use non-temporal streaming stores for large 64-byte-aligned NPU BO weight tiles (>= 512 KB)
-    // to avoid Read-For-Ownership DRAM traffic, prevent L2/L3 cache pollution, and leave zero
-    // dirty cache lines for the subsequent xrt::bo::sync(TO_DEVICE).
+    // NPU upload workers stream aligned tiles even when an individual slice is small.
+    // Standalone callers stream large tiles to avoid reading the destination into cache.
     const bool use_nt_stream =
-        (static_cast<size_t>(n_tile) * static_cast<size_t>(k_tile) >= 262144u) &&
+        (partitioned || static_cast<size_t>(n_tile) * static_cast<size_t>(k_tile) >= 262144u) &&
         ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0u) &&
         ((row_stride & 31u) == 0u);
 
     // Stage each 32x256 block into a 16 KB L1-resident tile before sequential row copies into `dst`
     // to eliminate 4 KB L1D set-associativity conflict misses at large power-of-two `row_stride`.
-    #pragma omp parallel num_threads(host_threads())
-    {
+    const auto fill_blocks = [&](int begin, int end) {
         alignas(64) uint16_t tile[QB_ROWS][QB_COLS];
-        #pragma omp for schedule(static)
-        for (int rbi = 0; rbi < rb_cnt; rbi++) {
+        // Long, wide slices amortize the software prefetches across consecutive blocks.
+        const bool prefetch = end - begin >= 8 && cb_cnt >= 8;
+        for (int rbi = begin; rbi < end; rbi++) {
             const int rb = rb0 + rbi;
             for (int cbi = 0; cbi < cb_cnt; cbi++) {
                 const uint8_t* blk = m.block(rb, cb0 + cbi);
+                if (prefetch && cbi + 1 < cb_cnt) {
+                    const uint8_t* next = m.block(rb, cb0 + cbi + 1);
+                    _mm_prefetch(reinterpret_cast<const char*>(next), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next + 512), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next + 1024), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next + 3072), _MM_HINT_T0);
+                }
 #if FLM_Q4NX_HAS_RUNTIME_BF16
                 if (use_bf16) {
                     dequant_block_to_tile_bf16(tile, blk, m.is_signed);
@@ -1062,7 +1069,19 @@ inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0,
         if (use_nt_stream) {
             _mm_sfence();
         }
+    };
+#ifdef _OPENMP
+    if (!partitioned) {
+        #pragma omp parallel num_threads(host_threads())
+        {
+            const int thread = omp_get_thread_num();
+            const int threads = omp_get_num_threads();
+            fill_blocks(rb_cnt * thread / threads, rb_cnt * (thread + 1) / threads);
+        }
+        return;
     }
+#endif
+    fill_blocks(0, rb_cnt);
 }
 
 inline void prep_x_gsums_bf16(std::vector<float>& x_gsum, const uint16_t* x, int K) {
@@ -1793,7 +1812,8 @@ inline void dequant_block_row(float* dst, const qmat& m, int rb) {
     }
 }
 
-inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile, int dst_stride = -1) {
+inline void dequant_submatrix_bf16(uint16_t* dst, const qmat& m, int n0, int k0, int n_tile, int k_tile,
+                                   int dst_stride = -1, bool = false) {
     if (!dst || !m.valid() || n0 < 0 || k0 < 0 || n_tile <= 0 || k_tile <= 0 ||
         n0 > m.rows - n_tile || k0 > m.cols - k_tile ||
         (n0 % QB_ROWS) != 0 || (n_tile % QB_ROWS) != 0 ||
@@ -6040,6 +6060,16 @@ public:
 
     bool ready() const { return engine_ && engine_->ready(); }
     bool decode_ready() const { return q4mv_ && q4mv_->ready() && decode_mode_ != DecodeMode::Cpu; }
+    bool can_decode_on_npu(int rows, int cols) const {
+        if (!decode_ready() || !flm::aie2::q4mv_supports_shape(rows, cols)) return false;
+        if (decode_mode_ == DecodeMode::Npu) return true;
+        const uint64_t key = (static_cast<uint64_t>(rows) << 32) | static_cast<uint32_t>(cols);
+        const auto tuner = split_tuners_.find(key);
+        const double ratio = decode_npu_ratio_.value_or(tuner == split_tuners_.end()
+            ? flm::aie2::HybridSplitTuner::initial_ratio : tuner->second.ratio());
+        return flm::aie2::compute_hybrid_npu_rows(
+            rows, cols, ratio, decode_min_mb_, flm::aie2::kQ4MvRowGroup, rows) > 0;
+    }
     DecodeMode decode_mode() const { return decode_mode_; }
     int prefill_min() const { return prefill_min_; }
     bool verify_enabled() const { return verify_; }
@@ -6167,8 +6197,8 @@ public:
             const bool ok = (n_npu > 0) && engine_->gemm_bf16_tiled(
                 n_npu, W.cols, W.rows, x, ldx, y, ldy,
                 flm::aie2::TileBFillerStrided([&W](uint16_t* dst, int dst_stride, int n0, int k0, int n_valid, int k_valid) {
-                    dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride);
-                }));
+                    dequant_submatrix_bf16(dst, W, n0, k0, n_valid, k_valid, dst_stride, true);
+                }), QB_ROWS, host_threads());
             if (ok) {
                 finish_prefill(y, ldy, W, x, ldx, n, n_npu, tag);
                 return;
@@ -6184,6 +6214,11 @@ public:
                        uint64_t w_off,
                        const uint16_t* x,
                        const char* tag) {
+        if (!try_linear_vec_bo(y, W, bo, w_off, x, tag)) matmul_vec_fused(y, W, x);
+    }
+
+    bool try_linear_vec_bo(uint16_t* y, const qmat& W, const flm::aie2::Q4MvWeightBo& bo,
+                           uint64_t w_off, const uint16_t* x, const char* tag) {
         bool ran_npu = false;
         if (decode_ready() && bo.valid() && W.vblocks == 2 && W.slice_rb == 0 &&
             flm::aie2::q4mv_supports_shape(W.rows, W.cols)) {
@@ -6199,13 +6234,8 @@ public:
                         bo, w_off, W.rows, W.cols, W.is_signed, x, y); });
             }
         }
-        if (!ran_npu) {
-            matmul_vec_fused(y, W, x);
-            return;
-        }
-        if (decode_verify_) {
-            verify_decode_bf16(y, W, x, tag);
-        }
+        if (ran_npu && decode_verify_) verify_decode_bf16(y, W, x, tag);
+        return ran_npu;
     }
 
     /// \brief Single-token Q4NX matvec (FP32 output) using persistent BO on AIE2 (Hybrid / NPU / CPU).
@@ -6215,6 +6245,13 @@ public:
                            uint64_t w_off,
                            const uint16_t* x,
                            const char* tag) {
+        if (!try_linear_vec_f32_bo(y_f32, W, bo, w_off, x, tag)) {
+            matmul_vec_fused_f32_range(y_f32, W, x, 0, W.rows / QB_ROWS);
+        }
+    }
+
+    bool try_linear_vec_f32_bo(float* y_f32, const qmat& W, const flm::aie2::Q4MvWeightBo& bo,
+                               uint64_t w_off, const uint16_t* x, const char* tag) {
         bool ran_npu = false;
         if (decode_ready() && bo.valid() && W.vblocks == 2 && W.slice_rb == 0 &&
             flm::aie2::q4mv_supports_shape(W.rows, W.cols)) {
@@ -6230,10 +6267,7 @@ public:
                         bo, w_off, W.rows, W.cols, W.is_signed, x, y_f32); });
             }
         }
-        if (!ran_npu) {
-            matmul_vec_fused_f32_range(y_f32, W, x, 0, W.rows / QB_ROWS);
-            return;
-        }
+        if (!ran_npu) return false;
         if (decode_verify_) {
             std::vector<float> ref(static_cast<size_t>(W.rows));
             matmul_vec_fused_f32_range(ref.data(), W, x, 0, W.rows / QB_ROWS);
@@ -6259,6 +6293,7 @@ public:
                 std::fprintf(stderr, "\n");
             }
         }
+        return true;
     }
 
     /// \brief Unified projection: routes L=1 through persistent-BO Q4MatvecEngine and L>1 through GemmEngine.
@@ -6312,8 +6347,8 @@ public:
                 for (const auto& p : projections) {
                     batch.push_back({p.weight.rows, p.output, p.stride,
                         [&weight = p.weight](uint16_t* dst, int stride, int n0, int k0, int nv, int kv) {
-                            dequant_submatrix_bf16(dst, weight, n0, k0, nv, kv, stride);
-                        }});
+                            dequant_submatrix_bf16(dst, weight, n0, k0, nv, kv, stride, true);
+                        }, QB_ROWS, host_threads()});
                 }
                 if (engine_->gemm_bf16_tiled_batch(n_npu, K, x, ldx, batch)) {
                     for (const auto& p : projections) {

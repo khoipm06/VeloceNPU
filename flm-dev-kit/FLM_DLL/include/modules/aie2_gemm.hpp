@@ -112,11 +112,11 @@ struct GemmStats {
 /// N-tail and K-tail high-throughput overlays for non-2048-multiple dims (e.g. K=1024, 3072, 7680, 11008).
 inline std::vector<OverlayShape> default_overlay_catalog() {
     return {
-        {128, 512, 512, 0.148},
-        {256, 2048, 2048, 1.056},
-        {256, 2048, 512, 0.368},
-        {256, 512, 2048, 0.370},
-        {128, 2048, 2048, 0.594},
+        {128, 512, 512, 0.171},
+        {256, 2048, 2048, 0.971},
+        {256, 2048, 512, 0.337},
+        {256, 512, 2048, 0.347},
+        {128, 2048, 2048, 0.616},
     };
 }
 
@@ -586,6 +586,9 @@ public:
         uint16_t* output;
         int stride;
         TileBFillerStrided fill_weights;
+        // When positive, the filler accepts concurrent slices aligned to this row group.
+        int weight_row_group = 0;
+        int weight_threads = 0;
     };
 
     /// \brief RAII scope allowing consecutive GEMM calls on the same immutable input activation
@@ -771,8 +774,10 @@ public:
                          int ldx,
                          uint16_t* Y,
                          int ldy,
-                         const TileBFillerStrided& fill_b) {
-        const Projection projection{N, Y, ldy, fill_b};
+                         const TileBFillerStrided& fill_b,
+                         int weight_row_group = 0,
+                         int weight_threads = 0) {
+        const Projection projection{N, Y, ldy, fill_b, weight_row_group, weight_threads};
         return gemm_bf16_tiled_batch(M, K, X, ldx, std::span(&projection, 1));
     }
 
@@ -1138,9 +1143,8 @@ private:
             const size_t chunk = (((bytes + static_cast<size_t>(nthr) - 1u) / static_cast<size_t>(nthr)) + 63u) & ~size_t{63};
             std::exception_ptr sync_err;
             std::mutex err_mtx;
-            #pragma omp parallel num_threads(nthr)
-            {
-                const int tid = omp_get_thread_num();
+            #pragma omp parallel for num_threads(nthr) schedule(static)
+            for (int tid = 0; tid < nthr; ++tid) {
                 const size_t off = static_cast<size_t>(tid) * chunk;
                 if (off < bytes) {
                     const size_t len = std::min(chunk, bytes - off);
@@ -1159,6 +1163,52 @@ private:
         }
 #endif
         bo.sync(dir, bytes, 0);
+    }
+
+    static void upload_weights(xrt::bo& bo, uint16_t* dst, const ScheduledTile& tile) {
+        const auto& job = tile.job;
+        const size_t row_bytes = static_cast<size_t>(job.k_len) * sizeof(uint16_t);
+        const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
+        const auto fill_rows = [&](int first, int count) {
+            uint16_t* rows = dst + static_cast<size_t>(first) * job.k_len;
+            tile.projection->fill_weights(rows, job.k_len, job.n0 + first, job.k0, count, job.k_valid);
+            if (pad_bytes != 0) {
+                for (int r = 0; r < count; ++r) {
+                    std::memset(rows + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
+                }
+            }
+        };
+
+#if defined(_OPENMP) && (defined(__x86_64__) || defined(_M_X64))
+        const int group = tile.projection->weight_row_group;
+        if (group > 0 && job.n_valid % group == 0 && row_bytes % 64 == 0) {
+            const int groups = job.n_valid / group;
+            const int requested = tile.projection->weight_threads;
+            const int workers = std::min({requested > 0 ? requested : omp_get_max_threads(), 8, groups});
+            std::exception_ptr error;
+            std::mutex error_mutex;
+            #pragma omp parallel num_threads(workers)
+            {
+                const int tid = omp_get_thread_num();
+                const int threads = omp_get_num_threads();
+                const int first = (groups * tid / threads) * group;
+                const int last = (groups * (tid + 1) / threads) * group;
+                try {
+                    fill_rows(first, last - first);
+                    // The filler completes its stores before the worker flushes its own cache lines.
+                    bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (last - first) * row_bytes, first * row_bytes);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                }
+            }
+            if (error) std::rethrow_exception(error);
+            return;
+        }
+#endif
+        fill_rows(0, job.n_valid);
+        // Padding past n_valid only contributes to output columns the caller never reads.
+        sync_bo_parallel(bo, XCL_BO_SYNC_BO_TO_DEVICE, job.n_valid * row_bytes);
     }
 
     std::pair<int, int> prepare_slot(OverlayRuntime& rt,
@@ -1280,18 +1330,7 @@ private:
         }
         if (target_b < 0) {
             target_b = (in_flight_b == 0) ? 1 : 0;
-            uint16_t* b_dst = rt.b_map[target_b];
-            tile.projection->fill_weights(b_dst, job.k_len, job.n0, job.k0, job.n_valid, job.k_valid);
-            if (job.k_valid < job.k_len) {
-                const size_t pad_bytes = static_cast<size_t>(job.k_len - job.k_valid) * sizeof(uint16_t);
-                for (int r = 0; r < job.n_valid; ++r) {
-                    std::memset(b_dst + static_cast<size_t>(r) * job.k_len + job.k_valid, 0, pad_bytes);
-                }
-            }
-            // Rows [n_valid, job.n_len) only affect output columns >= n_valid, which are never read.
-            const size_t valid_b_bytes =
-                static_cast<size_t>(job.n_valid) * static_cast<size_t>(job.k_len) * sizeof(uint16_t);
-            sync_bo_parallel(rt.b_bo[target_b], XCL_BO_SYNC_BO_TO_DEVICE, valid_b_bytes);
+            upload_weights(rt.b_bo[target_b], rt.b_map[target_b], tile);
             b_cache.projection[target_b] = tile.projection;
             b_cache.b_k0[target_b] = job.k0;
             b_cache.b_kv[target_b] = job.k_valid;
@@ -1516,7 +1555,8 @@ private:
         return false;
     }
 
-    bool gemm_bf16_tiled(int, int, int, const uint16_t*, int, uint16_t*, int, const TileBFillerStrided&) {
+    bool gemm_bf16_tiled(int, int, int, const uint16_t*, int, uint16_t*, int, const TileBFillerStrided&,
+                         int = 0, int = 0) {
         return false;
     }
 

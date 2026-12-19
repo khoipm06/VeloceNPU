@@ -3,7 +3,7 @@
 
 #include "minicpm5_moe_npu_aie2.hpp"
 
-#include "modules/aie2_q4nx_host.hpp"
+#include "modules/aie2_q4mv_cache.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 #include <algorithm>
@@ -188,6 +188,7 @@ namespace flm::minicpm5_moe_aie2 {
 
 struct Aie2Bridge::Impl {
     flm::q4nx::Aie2LinearRunner runner;
+    flm::q4nx::Q4MvWeightCache decode_weights;
     bool ok = false;
 };
 
@@ -195,7 +196,7 @@ Aie2Bridge::Aie2Bridge(npu_xclbin_manager* npu, const std::string& exec_path, in
     : impl_(std::make_unique<Impl>()) {
 #if !defined(_WIN32) && !defined(FLM_USE_HRX)
     if (npu && npu->get_device()) {
-        impl_->ok = impl_->runner.init(npu, exec_path, "minicpm5_moe_npu", 96, max_k, max_n, nullptr, false);
+        impl_->ok = impl_->runner.init(npu, exec_path, "minicpm5_moe_npu", 96, max_k, max_n);
     }
 #else
     (void)npu;
@@ -234,6 +235,19 @@ void Aie2Bridge::q4k_mm(void* y_bf16,
     }
     auto* y_ptr       = static_cast<uint16_t*>(y_bf16);
     const auto* x_ptr = static_cast<const uint16_t*>(x_bf16);
+
+    if (L == 1 && impl_ && !is_expert_channels &&
+        impl_->decode_weights.try_matvec(impl_->runner, y_ptr, x_ptr, base, N, K, relaid, "minicpm5_moe_q4k",
+            [&](uint8_t* dst) {
+                if (!relaid) return flm::aie2::repack_q4k_4736_to_q4mv_5120(dst, base, N, K, 2);
+                return flm::aie2::repack_q4k_blocks_to_q4mv(dst, N, K, [&](int rb, int cb, uint8_t* plain) {
+                    const auto offset = minicpm5_q4k_block_offset(rb, cb, K / kQ4kCols, false, 0, 0);
+                    unrelayout_q4k_block(plain, base + offset);
+                    return plain;
+                });
+            })) {
+        return;
+    }
 
     flm::aie2::GemmEngine* eng = impl_ ? impl_->runner.gemm_engine() : nullptr;
     if (eng && eng->ready() && L >= 16) {
@@ -345,6 +359,10 @@ void Aie2Bridge::lm_head_q80(void* logits_bf16,
         }
     }
 #endif
+}
+
+void Aie2Bridge::clear_decode_weights() {
+    if (impl_) impl_->decode_weights.clear();
 }
 
 void Aie2Bridge::flush_profile() {

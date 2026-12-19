@@ -218,6 +218,7 @@ public:
                      int vocab_padded,
                      float rms_eps);
 
+    void clear_decode_weights();
     void flush_profile();
 
 private:

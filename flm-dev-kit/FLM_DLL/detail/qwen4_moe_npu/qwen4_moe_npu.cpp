@@ -210,6 +210,7 @@ qwen4_moe_npu::~qwen4_moe_npu() { delete this->_impl; }
 void qwen4_moe_npu::load_weights(Q4NX& q4nx) {
     (void)q4nx;   // the host model maps model.q4nx itself: nothing is copied
     Impl* d = this->_impl;
+    if (d->aie2_bridge) d->aie2_bridge->clear_decode_weights();
     // on a thread of its own (not std::async: MSVC runs it on a pool thread that lives on): the OpenMP pool the
     // load grows ends with it
     std::exception_ptr err;

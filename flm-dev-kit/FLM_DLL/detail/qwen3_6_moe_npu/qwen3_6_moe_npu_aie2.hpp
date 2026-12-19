@@ -290,6 +290,7 @@ public:
                     int H_real,
                     int H_pad);
 
+    void clear_decode_weights();
     void flush_profile();
 
 private:
