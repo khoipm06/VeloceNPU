@@ -32,7 +32,7 @@ OVERLAY_SPECS: list[tuple[int, int, int, int, int, int]] = [
     (128, 2048, 2048, 32, 64, 64),
     (256, 512, 2048, 64, 64, 32),
     (256, 2048, 512, 64, 64, 32),
-    (256, 2048, 2048, 64, 64, 32),
+    (256, 2048, 2048, 64, 64, 64),
 ]
 
 
@@ -53,6 +53,9 @@ def aie2_gemm_4col_f32(
     n_aie_cols = 4
     n_aie_cores = n_aie_rows * n_aie_cols
     fifo_depth = 2
+    # Two 16 KiB output buffers and double-buffered inputs exceed 64 KiB
+    # after accounting for the core's stack.
+    core_output_depth = 1 if m == n == 64 else fifo_depth
     dtype_in = bfloat16
     dtype_out = np.float32
 
@@ -118,7 +121,7 @@ def aie2_gemm_4col_f32(
             [m * n * i for i in range(n_aie_rows)],
             obj_types=[C_l1_ty] * n_aie_rows,
             names=[f"C_L1L2_{col}_{r_idx}" for r_idx in range(n_aie_rows)],
-            depths=[fifo_depth] * n_aie_rows,
+            depths=[core_output_depth] * n_aie_rows,
             dims_from_stream=[c_from_stream] * n_aie_rows,
         )
         for r_idx in range(n_aie_rows):
