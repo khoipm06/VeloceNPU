@@ -27,6 +27,17 @@ The execution engine is implemented in [flm-dev-kit/FLM_DLL/include/modules/aie2
 
 Each batch times 150 dispatches after three warmup dispatches on a Ryzen 7 8845H. The 64 × 64 × 64 core tile uses a single FP32 output buffer per core.
 
+### Chat Throughput
+
+Median of three Linux XRT runs on a Ryzen 7 8845H with a fresh server, identical prompt text, and 64 greedy output tokens per run. Prompt token counts include the model's chat template. Preparation measures host-side GEMM buffer staging, including weight dequantization and cache synchronization.
+
+| Model | Prompt tokens | Prefill (tok/s) | GEMM wait (ms) | GEMM prep (ms) | Decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lfm3:1.7b` | 494 | 503.89 | 458.3 | 281.3 | 34.64 |
+| `llama3.2:3b` | 519 | 200.35 | 1037.7 | 711.9 | 20.93 |
+| `qwen2.5-it:3b` | 513 | 255.12 | 956.1 | 587.2 | 22.00 |
+| `gemma3:1b` | 493 | 502.37 | 600.5 | 240.6 | 66.45 |
+
 ### Tiling & Pipelining
 
 - **Deterministic Planner (`flm::aie2::plan_gemm_tiles`)**: Decomposes arbitrary positive `(M, K, N)` into minimum-cost tile dispatches across the loaded overlays, preferring exact non-padded tiles when latency is comparable while allowing padded large tiles to replace fragmented `128x512x512` dispatches (e.g. `1024`-wide projections in Qwen3-0.6B), and groups multi-strip jobs by `(overlay_idx, k0, n0, k_valid, n_valid)` so `GemmEngine` reuses a 16-slot read-only `A`-BO pool (for overlays `<= 1 MiB/slot`, covering up to `4,096` tokens without A-tile thrashing), cross-projection RAII `SharedAGuard` scopes (`share_input_a` across `ffn_up`/`ffn_gate`, `q`/`k`/`v`, and Whisper `xattn_k`/`xattn_v` to avoid redundant `memcpy` + KMQ `CLFLUSH` syncs), ping-pong `B` BOs across consecutive M-strips, and zero-memset fused `First`/`Last` K-tile reduction (`plan_k_tile_roles` + runtime `_mm512_cvtne2ps_pbh`) (`cosine = 1.0`, `bf16_exact >= 99.9%` verified on live `/dev/accel/accel0` across shapes from `1×1×1` and `73×500×700` to `1024×2048×4096` and `256×2048×11008`).
